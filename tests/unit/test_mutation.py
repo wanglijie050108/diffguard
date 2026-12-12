@@ -162,3 +162,24 @@ def test_b():
     assert res_flaky.failed_seed is not None
     assert res_ok.passed is True
     assert res_ok.rounds_run == 3
+
+
+def test_mutant_runner_ignores_pytest_collection_usage_exit_codes() -> None:
+    """Regression test: pytest exit code 4/5 (usage/no tests ran) must NOT mark mutant KILLED."""
+    from unittest.mock import MagicMock
+
+    from diffguard.models.execution import SandboxResult
+    from diffguard.sandbox.runner import SandboxExecutionOutput
+
+    gen = MutantGenerator(operators=(BoundaryCompareSwap(),))
+    mutants, _ = gen.generate_for_source("def f(x):\n    return x > 1\n", "src/a.py", [2])
+    assert len(mutants) == 1
+
+    fake_sandbox = MagicMock()
+    fake_sandbox.run_pytest.return_value = SandboxExecutionOutput(
+        result=SandboxResult(exit_code=4, duration_ms=10),
+        raw_failures=[],
+    )
+    summary = MutantRunner(DiffGuardConfig()).run(mutants, fake_sandbox)
+    assert summary.killed == 0
+    assert summary.survived == 1

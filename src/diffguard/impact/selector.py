@@ -26,6 +26,29 @@ def _count_commit_lag(repo_path: Path, indexed_commit: str, head_ref: str) -> in
         return None
 
 
+def _expand_parametrized_node_id(
+    node_id: str,
+    all_tests: list[str],
+    all_tests_set: set[str],
+    allow_uncollected: bool = False,
+) -> list[str]:
+    """Expand unparametrized static test node IDs to collected pytest parametrized IDs.
+
+    When an authoritative `pytest --collect-only` list is present (`all_tests` non-empty)
+    and `allow_uncollected` is False, uncollected/deselected IDs are dropped so pytest
+    never exits with code 4 (`ERROR: not found`).
+    """
+    if node_id in all_tests_set:
+        return [node_id]
+    prefix = f"{node_id}["
+    expanded = [t for t in all_tests if t.startswith(prefix)]
+    if expanded:
+        return expanded
+    if allow_uncollected or not all_tests_set:
+        return [node_id]
+    return []
+
+
 class ImpactSelector:
     """动静结合精准选测引擎：动态行级映射为主 + 静态反向 BFS 为辅 + 三条高危兜底全量回退。"""
 
@@ -49,6 +72,7 @@ class ImpactSelector:
     ) -> ImpactResult:
         """Select minimal regression test subset or fall back safely to full suite."""
         all_tests = self._gather_all_tests()
+        all_tests_set = set(all_tests)
         total_tests = len(all_tests)
 
         fallback_reason = self._check_fallback_conditions(repo_path, file_diffs, head_ref)
@@ -86,15 +110,18 @@ class ImpactSelector:
                         else sym.symbol_name
                     )
                     node_id = f"{fd.file_path}::{qual_id}"
-                    reasons_by_test.setdefault(
-                        node_id,
-                        SelectionReason(
-                            test_node_id=node_id,
-                            source="direct_test_diff",
-                            matched_symbol=node_id,
-                            hop_distance=0,
-                        ),
-                    )
+                    for expanded in _expand_parametrized_node_id(
+                        node_id, all_tests, all_tests_set, allow_uncollected=True
+                    ):
+                        reasons_by_test.setdefault(
+                            expanded,
+                            SelectionReason(
+                                test_node_id=expanded,
+                                source="direct_test_diff",
+                                matched_symbol=node_id,
+                                hop_distance=0,
+                            ),
+                        )
                     matched_test_sym = True
             if not matched_test_sym:
                 # Test helper or fixture inside test file changed -> include all tests in that file
@@ -139,15 +166,16 @@ class ImpactSelector:
 
         bfs_hits = self.call_graph.reverse_bfs(seed_nodes, max_depth=self.max_bfs_depth)
         for tid, (matched_sym, hops) in sorted(bfs_hits.items()):
-            reasons_by_test.setdefault(
-                tid,
-                SelectionReason(
-                    test_node_id=tid,
-                    source="static_call_graph",
-                    matched_symbol=matched_sym,
-                    hop_distance=hops,
-                ),
-            )
+            for expanded in _expand_parametrized_node_id(tid, all_tests, all_tests_set):
+                reasons_by_test.setdefault(
+                    expanded,
+                    SelectionReason(
+                        test_node_id=expanded,
+                        source="static_call_graph",
+                        matched_symbol=matched_sym,
+                        hop_distance=hops,
+                    ),
+                )
 
         selected = sorted(reasons_by_test.keys())
         # Keep reduction_ratio strictly in [0.0, 1.0]
@@ -167,10 +195,9 @@ class ImpactSelector:
         )
 
     def _gather_all_tests(self) -> list[str]:
-        tests: set[str] = set(self.call_graph.get_all_test_node_ids())
-        if self.coverage_index is not None:
-            tests.update(self.coverage_index.all_tests)
-        return sorted(tests)
+        if self.coverage_index is not None and self.coverage_index.all_tests:
+            return sorted(set(self.coverage_index.all_tests))
+        return sorted(set(self.call_graph.get_all_test_node_ids()))
 
     def _check_fallback_conditions(
         self,

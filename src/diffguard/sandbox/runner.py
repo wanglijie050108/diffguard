@@ -104,17 +104,30 @@ def _build_pytest_args(
     cov_target: str,
     fail_fast: bool,
     extra_pytest_args: list[str] | None,
+    targets_file: Path | None = None,
 ) -> list[str]:
-    args: list[str] = [f"--junitxml={junit_path}", "-q"]
+    args: list[str] = [
+        f"--junitxml={junit_path}",
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-q",
+    ]
+    extra_args_list = list(extra_pytest_args or [])
+    if "randomly" not in extra_args_list:
+        args.extend(["-p", "no:randomly"])
     if fail_fast:
         args.append("-x")
     if collect_coverage:
         target = cov_target if (workspace / cov_target).exists() else "."
         args.extend([f"--cov={target}", "--cov-branch"])
-    if extra_pytest_args:
-        args.extend(extra_pytest_args)
+    if extra_args_list:
+        args.extend(extra_args_list)
     if tests:
-        args.extend(tests)
+        if targets_file is not None and len(tests) > 15:
+            targets_file.write_text("\n".join(tests) + "\n", encoding="utf-8")
+            args.append(f"@{targets_file}")
+        else:
+            args.extend(tests)
     return args
 
 
@@ -160,6 +173,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
 
             junit_path = Path(tmp_dir) / "junit.xml"
             cov_file = Path(tmp_dir) / ".coverage"
+            targets_file = Path(tmp_dir) / "targets.txt"
             pytest_args = _build_pytest_args(
                 workspace=workspace,
                 junit_path=str(junit_path),
@@ -168,6 +182,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 cov_target=cov_target,
                 fail_fast=fail_fast,
                 extra_pytest_args=extra_pytest_args,
+                targets_file=targets_file,
             )
 
             env = dict(os.environ)
@@ -176,9 +191,17 @@ class LocalSandboxRunner(BaseSandboxRunner):
             # CRITICAL: prepend isolated workspace paths so editable-installed original code
             # does not shadow mutated files in `workspace`.
             pp_parts = [str(workspace)]
-            src_sub = workspace / self.config.src_dir
-            if src_sub.is_dir():
-                pp_parts.insert(0, str(src_sub))
+            top_src = workspace / "src"
+            if top_src.is_dir():
+                pp_parts.insert(0, str(top_src))
+            elif (
+                "/" not in self.config.src_dir
+                and "\\" not in self.config.src_dir
+                and self.config.src_dir not in (".", "")
+            ):
+                src_sub = workspace / self.config.src_dir
+                if src_sub.is_dir() and str(src_sub) not in pp_parts:
+                    pp_parts.insert(0, str(src_sub))
             if env.get("PYTHONPATH"):
                 pp_parts.append(env["PYTHONPATH"])
             env["PYTHONPATH"] = os.pathsep.join(pp_parts)

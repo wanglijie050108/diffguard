@@ -20,3 +20,7 @@ htmlcov/
 # DiffGuard runtime cache & local secrets
 .diffguard/
 .env
+
+# Cloned benchmark repositories & temporary experiment outputs
+benchmarks/repos/
+benchmarks/results/

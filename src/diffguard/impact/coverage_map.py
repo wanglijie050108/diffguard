@@ -18,7 +18,9 @@ def _clean_context_test_id(raw_context: str) -> str | None:
     if not ctx:
         return None
     if "|" in ctx:
-        ctx = ctx.split("|", 1)[0]
+        head, tail = ctx.rsplit("|", 1)
+        if tail in ("run", "setup", "teardown", ""):
+            ctx = head
     ctx = ctx.strip()
     if "::" not in ctx:
         return None
@@ -123,6 +125,10 @@ class CoverageMapIndex:
         cov_target = src_dir if (resolved_root / src_dir).exists() else "."
         cmd = [
             *cmd_prefix,
+            "-p",
+            "no:randomly",
+            "-W",
+            "ignore::pytest.PytestDeprecationWarning",
             f"--cov={cov_target}",
             "--cov-branch",
             "--cov-context=test",
@@ -132,11 +138,16 @@ class CoverageMapIndex:
         import os
 
         full_env = {**os.environ, **env}
-        # Ensure temp repo's src comes first on PYTHONPATH
-        src_path = resolved_root / src_dir
+        # Ensure temp repo's top-level `src/` (never a package subdir like `src/click`
+        # which could shadow stdlib modules like `types.py`) comes first on PYTHONPATH.
         pp_entries = [str(resolved_root)]
-        if src_path.is_dir():
-            pp_entries.insert(0, str(src_path))
+        top_src = resolved_root / "src"
+        if top_src.is_dir():
+            pp_entries.insert(0, str(top_src))
+        elif "/" not in src_dir and "\\" not in src_dir and src_dir not in (".", ""):
+            src_path = resolved_root / src_dir
+            if src_path.is_dir() and str(src_path) not in pp_entries:
+                pp_entries.insert(0, str(src_path))
         if full_env.get("PYTHONPATH"):
             pp_entries.append(full_env["PYTHONPATH"])
         full_env["PYTHONPATH"] = os.pathsep.join(pp_entries)
@@ -204,7 +215,17 @@ class CoverageMapIndex:
 
 def _collect_pytest_node_ids(repo_root: Path, env: dict[str, str]) -> list[str]:
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q"],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:randomly",
+            "-W",
+            "ignore::pytest.PytestDeprecationWarning",
+            "--collect-only",
+            "-q",
+        ],
         cwd=repo_root,
         env=env,
         capture_output=True,

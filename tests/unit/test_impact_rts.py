@@ -130,3 +130,60 @@ def test_hybrid_rts_dynamic_coverage_and_fallbacks(tmp_path: Path) -> None:
     selector_no_cov = ImpactSelector(call_graph=cg, coverage_index=None)
     res_fb3 = selector_no_cov.select(tmp_path, diffs, head_ref="HEAD")
     assert res_fb3.fallback_full_run is True
+
+
+def test_selector_drops_deselected_static_tests_when_authoritative_list_present(
+    tmp_path: Path,
+) -> None:
+    """Regression test from pallets/click: deselected static tests must not cause exit code 4."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("def calc(x: int) -> int:\n    return x + 1\n")
+    (tmp_path / "tests" / "test_mod.py").write_text(
+        "from src.mod import calc\n"
+        "def test_active():\n    assert calc(1) == 2\n"
+        "def test_deselected():\n    assert calc(2) == 3\n"
+    )
+    cg = CallGraphEngine()
+    cg.build(tmp_path)
+
+    # Simulate pytest --collect-only returning only test_active[a] (test_deselected deselected)
+    cov_idx = CoverageMapIndex(
+        line_to_tests={"src/mod.py": {2: ["tests/test_mod.py::test_active[a]"]}},
+        all_tests=["tests/test_mod.py::test_active[a]"],
+    )
+    selector = ImpactSelector(call_graph=cg, coverage_index=cov_idx)
+
+    from diffguard.models.diff import ChangedSymbol, ChangeType, FileDiff
+
+    diffs = [
+        FileDiff(
+            file_path="src/mod.py",
+            change_type=ChangeType.MODIFIED,
+            added_lines=[2],
+            changed_symbols=[
+                ChangedSymbol(
+                    file_path="src/mod.py",
+                    symbol_name="calc",
+                    symbol_type="function",
+                    start_line=1,
+                    end_line=2,
+                    changed_lines=[2],
+                    change_type=ChangeType.MODIFIED,
+                )
+            ],
+        )
+    ]
+    res = selector.select(tmp_path, diffs)
+    assert res.selected_tests == ["tests/test_mod.py::test_active[a]"]
+    assert "tests/test_mod.py::test_deselected" not in res.selected_tests
+
+
+def test_clean_context_test_id_preserves_pipe_in_parametrize_id() -> None:
+    """Regression test from pallets/click `[TEXT|INTEGER]|run` dynamic context."""
+    from diffguard.impact.coverage_map import _clean_context_test_id
+
+    raw = "tests/test_options.py::test_choice[choices4-[TEXT|INTEGER]]|run"
+    assert (
+        _clean_context_test_id(raw) == "tests/test_options.py::test_choice[choices4-[TEXT|INTEGER]]"
+    )

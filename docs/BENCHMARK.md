@@ -1,0 +1,110 @@
+# DiffGuard Benchmark & Ablation Report
+
+本文档记录 `DiffGuard` 在真实开源靶场仓库 **`pallets/click`** 上的实测基准数据（所有数据均直接由 [run_ablation.py](../benchmarks/run_ablation.py) 采集并落盘于 `benchmarks/results/rts_click.json`，无任何人工编造或外推数值）。
+
+---
+
+## 1. 测试环境与复现命令
+
+- **操作系统 / 运行时**: Windows + Python 3.12 (`uv` 虚拟环境)
+- **靶场仓库**: `pallets/click`（纯 Python、含 2,687~2,728 条活跃 `pytest` 用例及大量 `@pytest.mark.parametrize` 参数化组合）
+- **沙箱模式**: `LocalSandboxRunner`（隔离临时工作区 + 独立 `PYTHONPATH`；注：本机暂未安装 Docker Desktop，故未采集 Docker 容器内执行耗时）
+- **复现命令**:
+  ```powershell
+  uv run python benchmarks/run_ablation.py `
+    --repo benchmarks/repos/click `
+    --src-dir src/click `
+    --mode rts `
+    --limit 8 `
+    --max-mutants 12 `
+    --output benchmarks/results/rts_click.json
+  ```
+
+---
+
+## 2. `pallets/click` 真实历史提交 RTS 与增量变异实测（8 个提交，无 LLM 调用）
+
+### 2.1 全量 vs 纯静态 RTS vs 动静融合 RTS 对比表
+
+| Commit | 提交摘要 | 仓库总用例数 | 纯静态 BFS 选中 (缩减率) | 动静融合 RTS 选中 (缩减率) | 全量兜底触发 & 原因 | 全量耗时 (ms) | RTS 耗时 (ms) | RTS 通过 |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | :---: |
+| `b55b5e23` | Remove more deprecated functionality | 2,720 | 0 (100.0%) | 2,720 (0.0%) | **Yes** (`docs/conf.py` 模块顶层代码变更) | 10,966 | 10,966 | ✅ |
+| `4b302e62` | Remove BaseCommand, MultiCommand... | 2,728 | 0 (100.0%) | 2,728 (0.0%) | **Yes** (`src/click/__init__.py` 高危顶层包入口) | 11,343 | 11,343 | ✅ |
+| `7a81527c` | Apply patches, add tests, fix typos... | 2,688 | 431 (84.0%) | 2,688 (0.0%) | **Yes** (`src/click/_utils.py` 模块顶层代码变更) | 11,339 | 11,339 | ✅ |
+| `1ef22c0d` | Move methods to invocation order. | 2,688 | 93 (96.5%) | **1,433 (46.7%)** | No | 10,321 | **8,214** | ✅ |
+| `0ba0f958` | Factor into `_scan_tokens`. | 2,688 | 439 (83.7%) | **1,459 (45.7%)** | No | 11,044 | **8,283** | ✅ |
+| `4e32cda7` | Use dataclass for tables. | 2,688 | 380 (85.9%) | **1,346 (49.9%)** | No | 10,673 | **8,361** | ✅ |
+| `0fde8db3` | Factor out `assign_args`. | 2,687 | 439 (83.7%) | **1,459 (45.7%)** | No | 6,902 | **4,997** | ✅ |
+| `c12397bc` | Convert `_build_opt_tables` to static method. | 2,687 | 11 (99.6%) | **20 (99.3%)** | No | 6,801 | **1,448** | ✅ |
+
+**核心观察结论**：
+1. **为什么必须做“动静融合”而不能只靠 `tree-sitter` 静态调用图？**
+   在 `1ef22c0d`（修改 `src/click/core.py`）中，纯静态调用图仅找到 `93` 条测试，漏掉了大量通过实例属性派发/上下文对象间接触发的核心解析用例；而叠加 `coverage.py` 动态行级索引后精准扩展到 `1,433` 条（缩减 `46.7%`），全部通过无遗漏。
+2. **局部重构的高收益场景**：
+   在 `c12397bc`（方法静态化改造）中，融合 RTS 仅选中 **20 / 2,687 条测试（缩减率 `99.26%`）**，单次测试耗时从 `6,801ms` 降至 `1,448ms`（提速 **`78.7%`**）。
+3. **三条高危兜底规则准确生效**：
+   `b55b5e23`（修改 `docs/conf.py` 顶层）、`4b302e62`（修改 `src/click/__init__.py`）、`7a81527c`（修改 `_utils.py` 顶层全局代码）均如期触发全量回退（`fallback_full_run=True`），守住召回底线。
+
+---
+
+### 2.2 Diff 级增量 AST 变异测试实测（V1 7 类核心算子，每提交上限 12 个变异体）
+
+| Commit | 生成变异体 | Killed | Timeout Killed | Survived | 等价/噪音跳过 | 变异得分 (Score) | 耗时 (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `7a81527c` | 12 | 11 | 0 | 1 | 2 | **91.67%** | 37,049 |
+| `1ef22c0d` | 12 | 10 | 0 | 2 | 1 | **83.33%** | 33,771 |
+| `0ba0f958` | 12 | 10 | 1 | 1 | 1 | **91.67%** | 57,405 |
+| `4e32cda7` | 11 | 11 | 0 | 0 | 1 | **100.00%** | 21,716 |
+| `0fde8db3` | 12 | 11 | 0 | 1 | 1 | **91.67%** | 19,238 |
+| **合计 (5 个含可执行变更提交)** | **59** | **53** | **1** | **5** | **6** | **91.53%** | **169,179** |
+
+**在 `pallets/click` 中真实检出的 5 个幸存变异体（断言盲区样本）**：
+1. `7a81527c` — `src/click/core.py:2799` `[BranchConstantFlip_ToTrue]`  
+   ``if 'consume_value' in cls.__dict__:`` → ``if True:``
+2. `1ef22c0d` — `src/click/core.py:1487` `[BoolOpInvert_AndToOr]`  
+   ``param.is_bool_flag and param.secondary_opts`` → ``param.is_bool_flag or param.secondary_opts``
+3. `1ef22c0d` — `src/click/core.py:1487` `[BranchConstantFlip_ToTrue]`  
+   ``if param.is_bool_flag and param.secondary_opts:`` → ``if True:``
+4. `0ba0f958` — `src/click/core.py:1674` `[BoolOpInvert_AndToOr]`  
+   ``looking_opt is not None and looking_opt_name is not None`` → ``looking_opt is not None or looking_opt_name is not None``
+5. `0fde8db3` — `src/click/core.py:1661` `[BoundaryCompareSwap_GtToGtE]`  
+   ``p.nargs > 0`` → ``p.nargs >= 0``（未显式区分 `p.nargs == 0` 边界）
+
+> 注：`b55b5e23` 与 `4b302e62` 主要删除废弃代码（无新增可执行 AST 行），`c12397bc` 仅调整 `@staticmethod` 装饰器签名，故未生成新增行变异体。
+
+---
+
+## 3. 真实开源仓库联调踩坑与工程修复记录
+
+将 `DiffGuard` 直接指向 `pallets/click` 实跑时暴露并修复了以下 4 个典型真实工程边界问题（均已补充单测回归）：
+1. **标准库名冲突遮蔽 (`src/click/types.py`)**：此前 `PYTHONPATH` 将 `src/click` 注入路径，导致 Python 启动加载 `site` -> `functools` -> `types` 时误导入 `click/types.py` 崩溃；已修正为仅前置仓库顶层 `src/` 与根目录。
+2. **宿主 `.venv` pytest 插件污染外部仓库**：`pallets/click` 在 `pyproject.toml` 中开启了 `filterwarnings = ["error"]`，会被 `DiffGuard` 环境中安装的 `pytest-asyncio` 弃用警告与 `pytest-randomly` 乱序打断；已在基线/索引/变异沙箱命令中默认附加 `-p no:randomly -W ignore::pytest.PytestDeprecationWarning`（仅 `FlakyGuard` 显式启用 `-p randomly`）。
+3. **带竖线 `|` 的参数化用例 ID 截断**：`click` 包含 `test_choice_usage_rendering[choices4-[TEXT|INTEGER]]`，`coverage.py` 记录的上下文为 `...|[TEXT|INTEGER]]|run`，原 `split("|", 1)` 错误截断导致 `pytest` 报 `exit_code=4 (ERROR: not found)`；已修复为 `rsplit("|", 1)` 仅剥离末尾阶段后缀 `|run`/`|setup`/`|teardown`。
+4. **Windows 命令行 32KB 上限与 `pytest` 退出码误判**：选中上千条参数化用例时通过 `@targets.txt` 参数文件传递绕开 `WinError 206`，并在 `MutantRunner` 中禁止将 `pytest` 退出码 `4/5`（参数未命中/无用例运行）误算为 `KILLED`。
+
+---
+
+## 4. G0 vs G1 vs G2 消融实验（需配置真实大模型 API Key）
+
+> [!NOTE]
+> 当前仓库 `.env` 尚未配置 `DIFFGUARD_LLM_API_KEY`，为严格保证实验数据客观真实，**本节未填写任何模拟或估算数值**。配置好 Key 后运行下方一条命令即可在真实 `pallets/click` 历史 PR（回退其 `tests/` 变更）上自动跑出 `G0 / G1 / G2` 对比数据：
+
+```powershell
+# 1. 验证单次真 LLM 联调
+uv run python scripts/verify_llm_live.py
+
+# 2. 在 pallets/click 上运行 G0 vs G1 vs G2 消融实验（建议 15~20 个 PR）
+uv run python benchmarks/run_ablation.py `
+  --repo benchmarks/repos/click `
+  --src-dir src/click `
+  --mode ablation `
+  --limit 15 `
+  --budget-usd 0.30 `
+  --output benchmarks/results/ablation_click.json
+```
+
+| 实验组 | 策略配置 | 一次可执行通过率 | 增量行覆盖率 (Mean / P90) | 变异得分 (Mean / P90) | 平均 Token / 成本 | 平均耗时 (ms) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **G0 (Baseline)** | 裸调 LLM（原文件源码 + 通用 Prompt，无裁剪/自愈/变异） | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
+| **G1 (受控自愈组)** | AST 分层裁剪 + 风格对齐 + 沙箱分级自愈（无变异闭环） | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
+| **G2 (完整系统)** | G1 + Diff 增量变异 + 幸存变异反馈 + 3 轮乱序反 Flaky | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |

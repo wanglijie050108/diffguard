@@ -65,6 +65,16 @@ class MutantRunner:
                         "duration_ms": res.duration_ms,
                     }
                 )
+            # pytest exit codes: 0=all passed, 1=test failures (KILLED),
+            # 2=interrupted/import error (KILLED), 3=internal error,
+            # 4=CLI usage/not found, 5=no tests collected
+            if res.exit_code in (4, 5):
+                return m.model_copy(
+                    update={
+                        "status": MutantStatus.SURVIVED,
+                        "duration_ms": res.duration_ms,
+                    }
+                )
             if res.exit_code != 0:
                 killing_test = (
                     exec_out.raw_failures[0]["test_name"]
