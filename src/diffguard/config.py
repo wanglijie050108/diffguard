@@ -1,0 +1,68 @@
+"""Global configuration and budget thresholds via Pydantic Settings."""
+
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class DiffGuardConfig(BaseSettings):
+    """DiffGuard 全局配置（支持环境变量 `DIFFGUARD_*` 与 `.env` 自动加载）。"""
+
+    model_config = SettingsConfigDict(
+        env_prefix="DIFFGUARD_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- LLM 与分级路由配置 ---
+    llm_api_key: str = Field(default="", description="OpenAI-compatible API key")
+    llm_base_url: str = Field(
+        default="https://api.openai.com/v1",
+        description="OpenAI-compatible base URL",
+    )
+    tier1_model: str = Field(
+        default="gpt-4o-mini",
+        description="Tier-1 lightweight model for drafts and simple syntax repair",
+    )
+    tier2_model: str = Field(
+        default="gpt-4o",
+        description="Tier-2 strong reasoning model for hard repairs, oracle review, and mutants",
+    )
+    tier1_input_cost_per_1m: float = 0.15
+    tier1_output_cost_per_1m: float = 0.60
+    tier2_input_cost_per_1m: float = 2.50
+    tier2_output_cost_per_1m: float = 10.00
+    max_cost_usd_per_pr: float = Field(default=0.50, ge=0.0)
+    enable_prompt_cache: bool = True
+
+    # --- 上下文与受控自愈状态机配置 ---
+    context_token_budget: int = Field(default=6000, ge=500)
+    max_repair_rounds: int = Field(default=3, ge=0)
+    max_mutation_rounds: int = Field(default=2, ge=0)
+
+    # --- 模块一：精准选测 (RTS) 配置 ---
+    max_bfs_depth: int = Field(default=4, ge=1)
+    max_index_commit_lag: int = Field(default=50, ge=1)
+    src_dir: str = "src"
+
+    # --- 安全沙箱配置 ---
+    sandbox_mode: Literal["auto", "docker", "local"] = "auto"
+    sandbox_image: str = "diffguard-sandbox:latest"
+    sandbox_timeout_sec: int = Field(default=30, ge=1)
+    sandbox_mem_limit: str = "512m"
+    sandbox_nano_cpus: int = 1_000_000_000
+    sandbox_pids_limit: int = 128
+
+    # --- 增量变异与反 Flaky 配置 ---
+    mutation_workers: int = Field(default=4, ge=1)
+    mutation_include_v15: bool = True
+    flaky_rounds: int = Field(default=3, ge=1)
+    flaky_seeds: list[int] = Field(default_factory=lambda: [101, 202, 303])
+
+    # --- 门禁阈值配置 ---
+    min_line_coverage_pass: float = Field(default=0.80, ge=0.0, le=1.0)
+    min_line_coverage_fail: float = Field(default=0.50, ge=0.0, le=1.0)
+    min_mutation_score_pass: float = Field(default=0.75, ge=0.0, le=1.0)
+    min_mutation_score_fail: float = Field(default=0.50, ge=0.0, le=1.0)

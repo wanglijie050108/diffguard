@@ -8,3 +8,15 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Test, coverage, lint & typecheck caches
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# DiffGuard runtime cache & local secrets
+.diffguard/
+.env

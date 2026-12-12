@@ -1,21 +1,18 @@
-from rich.console import Console
-from rich.panel import Panel
+"""DiffGuard — 代码变更驱动的精准测试选择、受控 AI 自愈与增量变异门禁引擎。"""
 
-console = Console()
+__version__ = "0.1.0"
 
 
 def hello(target: str = "DiffGuard") -> str:
-    """返回纯文本问候语（方便单元测试直接断言返回值）。"""
+    """Return a greeting string (kept for smoke-test compatibility)."""
     return f"Hello, {target}!"
 
 
 def main() -> None:
-    """CLI 入口：用 rich 渲染带边框的彩色状态面板。"""
-    msg = hello()
-    console.print(
-        Panel.fit(
-            f"[bold green]✓ {msg}[/bold green]\n[cyan]Stage 0 工程骨架已就绪！[/cyan]",
-            title="[bold yellow]DiffGuard[/bold yellow]",
-            border_style="green",
-        )
-    )
+    """Delegate package entrypoint to the Typer CLI application."""
+    from diffguard.cli.main import app
+
+    app()
+
+
+__all__ = ["__version__", "hello", "main"]

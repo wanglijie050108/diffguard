@@ -1,0 +1,205 @@
+"""Unit tests for Module 3: FailureClassifier, ModelRouter, and ControlledHealingAgent."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from diffguard.agent import (
+    BaseLLMClient,
+    BudgetExceededError,
+    ControlledHealingAgent,
+    FailureClassifier,
+    LLMResponse,
+    ModelRouter,
+    TaskComplexity,
+)
+from diffguard.config import DiffGuardConfig
+from diffguard.context.slicer import ContextBundle
+from diffguard.models.execution import FailureCategory, SandboxResult
+from diffguard.sandbox import LocalSandboxRunner
+
+
+class ScriptedLLMClient(BaseLLMClient):
+    """Deterministic fake LLM client returning scripted JSON responses."""
+
+    def __init__(self, responses: list[tuple[str, float]]) -> None:
+        self.responses = list(responses)
+        self.calls: list[str] = []
+
+    async def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: str,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        self.calls.append(model)
+        if not self.responses:
+            raise RuntimeError("No scripted responses left")
+        payload_json, cost = self.responses.pop(0)
+        return LLMResponse(
+            content=payload_json,
+            model=model,
+            prompt_tokens=100,
+            completion_tokens=50,
+            estimated_cost_usd=cost,
+        )
+
+
+def test_classifier_test_oracle_isolation_and_repairable_categories() -> None:
+    clf = FailureClassifier()
+    sb = SandboxResult(exit_code=1, duration_ms=10)
+
+    # 1. ImportError -> repairable=True
+    d1 = clf.classify(
+        sb,
+        "tests/test_gen.py",
+        [{"test_name": "test_gen", "message": "ModuleNotFoundError", "traceback": "ImportError"}],
+    )
+    assert d1[0].category == FailureCategory.SYNTAX_OR_IMPORT
+    assert d1[0].repairable is True
+
+    # 2. FixtureLookupError -> repairable=True
+    d2 = clf.classify(
+        sb,
+        "tests/test_gen.py",
+        [
+            {
+                "test_name": "test_gen",
+                "message": "fixture 'db_session' not found",
+                "traceback": "FixtureLookupError",
+            }
+        ],
+    )
+    assert d2[0].category == FailureCategory.FIXTURE_OR_ENV
+    assert d2[0].repairable is True
+
+    # 3. AssertionError -> repairable=False (Test Oracle Lock!)
+    d3 = clf.classify(
+        sb,
+        "tests/test_gen.py",
+        [
+            {
+                "test_name": "test_gen::test_x",
+                "message": "AssertionError: assert 20 == 80",
+                "traceback": "E   assert 20 == 80",
+            }
+        ],
+    )
+    assert d3[0].category == FailureCategory.ASSERTION_MISMATCH
+    assert d3[0].repairable is False
+    assert d3[0].suspected_source_bug is True
+
+
+@pytest.mark.asyncio
+async def test_router_tier_selection_and_budget_fuse() -> None:
+    cfg = DiffGuardConfig(tier1_model="m-mini", tier2_model="m-pro", max_cost_usd_per_pr=0.05)
+    client = ScriptedLLMClient(
+        [
+            ('{"test_code": "def test_a(): assert True", "explanation": "ok"}', 0.06),
+            ('{"test_code": "def test_b(): assert True", "explanation": "ok"}', 0.01),
+        ]
+    )
+    router = ModelRouter(client, cfg)
+    assert router.select_model(TaskComplexity.DRAFT_GENERATION) == "m-mini"
+    assert router.select_model(TaskComplexity.MUTATION_BOUNDARY) == "m-pro"
+
+    await router.invoke(TaskComplexity.DRAFT_GENERATION, "sys", "usr")
+    with pytest.raises(BudgetExceededError):
+        await router.invoke(TaskComplexity.MUTATION_BOUNDARY, "sys", "usr")
+
+
+@pytest.mark.asyncio
+async def test_agent_repairs_import_error_then_passes(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+
+    bad_draft = json.dumps(
+        {
+            "test_code": (
+                "from src.nonexistent import add\ndef test_add():\n    assert add(1, 2) == 3\n"
+            ),
+            "explanation": "draft with wrong import",
+        }
+    )
+    fixed_test = json.dumps(
+        {
+            "test_code": "from src.calc import add\ndef test_add():\n    assert add(1, 2) == 3\n",
+            "explanation": "fixed import path",
+        }
+    )
+    cfg = DiffGuardConfig(
+        sandbox_mode="local", max_repair_rounds=3, tier1_model="mini", tier2_model="pro"
+    )
+    client = ScriptedLLMClient([(bad_draft, 0.01), (fixed_test, 0.01)])
+    agent = ControlledHealingAgent(router=ModelRouter(client, cfg), config=cfg)
+
+    ctx = ContextBundle(
+        file_path="src/calc.py",
+        p0_diff_and_targets="def add(a, b): return a + b",
+        p1_callee_signatures="",
+        p2_style_examples="",
+        prompt_text="def add(a, b): return a + b",
+    )
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        outcome = await agent.generate_and_heal(ctx, "tests/test_diffguard_calc.py", sandbox)
+
+    assert outcome.accepted is True
+    assert client.calls == ["mini", "mini"]
+    assert any(t.state == "REPAIR" for t in outcome.traces)
+
+
+@pytest.mark.asyncio
+async def test_agent_halts_immediately_on_assertion_error(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    # Buggy source: returns 20 instead of 80
+    (tmp_path / "src" / "discount.py").write_text(
+        "def apply_discount(price: int) -> int:\n    return int(price * 0.2)\n",
+        encoding="utf-8",
+    )
+
+    test_payload = json.dumps(
+        {
+            "test_code": (
+                "from src.discount import apply_discount\n"
+                "def test_discount():\n    assert apply_discount(100) == 80\n"
+            ),
+            "explanation": "expects 20% off = 80",
+        }
+    )
+    oracle_review = json.dumps(
+        {
+            "likely_source_bug": True,
+            "confidence": 0.92,
+            "analysis": "Source multiplied by 0.2 instead of 0.8.",
+        }
+    )
+
+    cfg = DiffGuardConfig(
+        sandbox_mode="local", max_repair_rounds=3, tier1_model="mini", tier2_model="pro"
+    )
+    client = ScriptedLLMClient([(test_payload, 0.01), (oracle_review, 0.02)])
+    agent = ControlledHealingAgent(router=ModelRouter(client, cfg), config=cfg)
+
+    ctx = ContextBundle(
+        file_path="src/discount.py",
+        p0_diff_and_targets="",
+        p1_callee_signatures="",
+        p2_style_examples="",
+        prompt_text="apply_discount",
+    )
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        outcome = await agent.generate_and_heal(ctx, "tests/test_diffguard_discount.py", sandbox)
+
+    assert outcome.accepted is False
+    assert len(outcome.suspected_bugs) == 1
+    assert outcome.suspected_bugs[0].category == FailureCategory.ASSERTION_MISMATCH
+    assert not any(t.state == "REPAIR" for t in outcome.traces)
+    # Tier-2 called ONLY for oracle review, never to rewrite assert
+    assert client.calls == ["mini", "pro"]

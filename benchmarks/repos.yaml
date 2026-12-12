@@ -1,0 +1,24 @@
+# DiffGuard Benchmark Target Repositories (TDD Section 7.1)
+# V1.0 focuses on pure-Python libraries with minimal external middleware dependencies.
+
+targets:
+  - name: click
+    repo: https://github.com/pallets/click.git
+    tier: v1_core
+    src_dir: src/click
+    test_cmd: pytest
+    notes: "Clean pure-Python CLI framework with rich branching logic."
+
+  - name: httpx
+    repo: https://github.com/encode/httpx.git
+    tier: v1_core
+    src_dir: httpx
+    test_cmd: pytest
+    notes: "Modern async/sync HTTP client with strict pytest fixtures and mocking."
+
+  - name: starlette
+    repo: https://github.com/encode/starlette.git
+    tier: v1_5_advanced
+    src_dir: starlette
+    test_cmd: pytest
+    notes: "Tests decorator-driven routing & dynamic dispatch recall for hybrid RTS."

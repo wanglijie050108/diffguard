@@ -1,0 +1,22 @@
+# DiffGuard Sandbox Base Image
+# Non-root, isolated Python 3.12 container for executing untrusted AI-generated tests & mutants.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN pip install --upgrade pip && \
+    pip install pytest pytest-cov pytest-randomly coverage
+
+# Create non-root user (UID/GID 1000) matching DockerSandboxRunner configuration
+RUN groupadd -g 1000 sandbox && \
+    useradd -u 1000 -g 1000 -m -s /bin/bash sandbox
+
+RUN mkdir -p /workspace /tmp/sandbox_out && \
+    chown -R sandbox:sandbox /tmp/sandbox_out
+
+USER 1000:1000
+WORKDIR /workspace
+
+CMD ["sleep", "infinity"]

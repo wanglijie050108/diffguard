@@ -1,0 +1,90 @@
+name: Reusable DiffGuard PR Gate
+
+on:
+  workflow_call:
+    inputs:
+      base_ref:
+        description: "Base commit/branch for diff comparison"
+        required: false
+        type: string
+        default: ""
+      head_ref:
+        description: "Head commit/branch for diff comparison"
+        required: false
+        type: string
+        default: "HEAD"
+      budget_usd:
+        description: "Maximum LLM cost budget per PR in USD"
+        required: false
+        type: string
+        default: "0.50"
+      no_ai:
+        description: "Disable AI test generation and run RTS + mutation gate only"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      DIFFGUARD_LLM_API_KEY:
+        required: false
+      DIFFGUARD_LLM_BASE_URL:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  diffguard-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install DiffGuard
+        run: uv tool install diffguard || pip install diffguard
+
+      - name: Build RTS baseline index
+        run: diffguard index --repo . --test-cmd "pytest"
+
+      - name: Run DiffGuard quality gate
+        env:
+          DIFFGUARD_LLM_API_KEY: ${{ secrets.DIFFGUARD_LLM_API_KEY }}
+          DIFFGUARD_LLM_BASE_URL: ${{ secrets.DIFFGUARD_LLM_BASE_URL }}
+        run: |
+          BASE_SHA="${{ inputs.base_ref }}"
+          if [ -z "$BASE_SHA" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+          fi
+          NO_AI_FLAG=""
+          if [ "${{ inputs.no_ai }}" = "true" ]; then
+            NO_AI_FLAG="--no-ai"
+          fi
+          diffguard run \
+            --repo . \
+            --base "$BASE_SHA" \
+            --head "${{ inputs.head_ref }}" \
+            --budget-usd "${{ inputs.budget_usd }}" \
+            --report-out diffguard_report.md \
+            --export-patch ai_tests.patch \
+            $NO_AI_FLAG
+
+      - name: Upload patch artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diffguard-artifacts
+          path: |
+            diffguard_report.md
+            ai_tests.patch
+          if-no-files-found: ignore
+
+      - name: Comment PR with DiffGuard report
+        if: always() && github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          path: diffguard_report.md

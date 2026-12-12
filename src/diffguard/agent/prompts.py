@@ -1,0 +1,111 @@
+"""Structured Pydantic output schemas and prompt templates for the healing agent."""
+
+from pydantic import BaseModel, Field
+
+from diffguard.context.slicer import ContextBundle
+from diffguard.models.execution import FailureDiagnosis
+from diffguard.models.mutation import Mutant
+
+
+class GeneratedTestPayload(BaseModel):
+    """LLM 必须严格遵守的测试用例输出 JSON 契约。"""
+
+    test_code: str = Field(description="Complete, runnable pytest module source code")
+    explanation: str = Field(default="", description="Brief explanation of covered cases")
+
+
+class OracleReviewPayload(BaseModel):
+    """Tier-2 强模型对 AssertionError 的辅助语义研判输出（仅作置信度标注，不改断言）。"""
+
+    likely_source_bug: bool
+    confidence: float = Field(ge=0.0, le=1.0)
+    analysis: str
+
+
+SYSTEM_PROMPT_TEST_GEN = """You are DiffGuard, an expert Python software test engineer.
+Your job is to write clean, deterministic, high-signal pytest unit tests targeting PR changes.
+
+Strict engineering rules:
+1. Return ONLY a JSON object matching the schema: {"test_code": "...", "explanation": "..."}.
+2. Never use wall-clock time (`datetime.now()`), unseeded randomness, or external network calls.
+3. Match the repository's existing fixture and mock conventions shown in the context.
+4. Assert exact expected values, types, and exception paths (no weak `assert res is not None`).
+5. Never alter assertions to hide bugs; report real discrepancies honestly."""
+
+
+def build_generate_prompt(context: ContextBundle) -> str:
+    return (
+        "Generate a standalone pytest test file for the PR changes described below.\n"
+        "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        f"{context.prompt_text}"
+    )
+
+
+def build_repair_prompt(
+    context: ContextBundle,
+    previous_test_code: str,
+    diagnoses: list[FailureDiagnosis],
+) -> str:
+    diag_lines = [
+        f"- [{d.category.value}] {d.failed_test_name}: {d.error_summary}\n{d.traceback_tail}"
+        for d in diagnoses
+    ]
+    return (
+        "The previously generated pytest file failed due to test-side setup/syntax/import/mock "
+        "issues.\nFix ONLY those test-side issues while preserving exact assertions.\n"
+        "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        "### Previous Test Code\n```python\n"
+        f"{previous_test_code}\n```\n\n"
+        "### Sandbox Failure Diagnoses\n"
+        + "\n".join(diag_lines)
+        + "\n\n### Original Target Context\n"
+        + context.prompt_text
+    )
+
+
+def build_mutation_reinforce_prompt(
+    context: ContextBundle,
+    current_test_code: str,
+    survived_mutants: list[Mutant],
+) -> str:
+    mutant_descriptions = [
+        (
+            f"- Mutant `{m.mutant_id}` in `{m.file_path}` line {m.line_no} "
+            f"(operator `{m.operator_name}`):\n"
+            f"  Original: `{m.original_code}`\n"
+            f"  Mutated : `{m.mutated_code}`"
+        )
+        for m in survived_mutants
+    ]
+    return (
+        "The following AST mutants in the PR diff SURVIVED existing tests, indicating missing "
+        "boundary or branch assertions.\n"
+        "Update `test_code` by adding targeted assertions that kill every survived mutant "
+        "while keeping all existing tests passing.\n"
+        "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        "### Survived Mutants\n"
+        + "\n".join(mutant_descriptions)
+        + "\n\n### Current Test Code\n```python\n"
+        + current_test_code
+        + "\n```\n\n### Target Context\n"
+        + context.prompt_text
+    )
+
+
+def build_oracle_review_prompt(
+    context: ContextBundle,
+    test_code: str,
+    diagnoses: list[FailureDiagnosis],
+) -> str:
+    diag_text = "\n".join(
+        f"- {d.failed_test_name}: {d.error_summary}\n{d.traceback_tail}" for d in diagnoses
+    )
+    return (
+        "An AssertionError or runtime crash occurred during sandbox execution.\n"
+        "Assess whether this likely indicates a genuine bug in the PR source code or a "
+        "misunderstanding in the generated test. Do NOT rewrite the test.\n"
+        'Return JSON: {"likely_source_bug": bool, "confidence": 0.0..1.0, "analysis": "..."}.\n\n'
+        f"### Diagnoses\n{diag_text}\n\n"
+        f"### Test Code\n```python\n{test_code}\n```\n\n"
+        f"### Target Context\n{context.prompt_text}"
+    )
