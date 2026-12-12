@@ -8,7 +8,9 @@
 
 - **操作系统 / 运行时**: Windows + Python 3.12 (`uv` 虚拟环境)
 - **靶场仓库**: `pallets/click`（纯 Python、含 2,687~2,728 条活跃 `pytest` 用例及大量 `@pytest.mark.parametrize` 参数化组合）
-- **沙箱模式**: `LocalSandboxRunner`（隔离临时工作区 + 独立 `PYTHONPATH`；注：本机暂未安装 Docker Desktop，故未采集 Docker 容器内执行耗时）
+- **沙箱模式**:
+  - `pallets/click` 8 提交 RTS/变异基线跑分：`LocalSandboxRunner`（隔离临时工作区 + 独立 `PYTHONPATH`）
+  - Docker 安全沙箱真机验收：`DockerSandboxRunner`（Docker Engine `29.10.1` / WSL2 + `diffguard-sandbox:latest`）
 - **复现命令**:
   ```powershell
   uv run python benchmarks/run_ablation.py `
@@ -84,7 +86,24 @@
 
 ---
 
-## 4. G0 vs G1 vs G2 消融实验（需配置真实大模型 API Key）
+## 4. 真实 Docker 安全沙箱真机验收结果（Docker Engine `29.10.1` / WSL2）
+
+通过 [verify_docker_sandbox.py](../scripts/verify_docker_sandbox.py) 构建 [Dockerfile.sandbox](../Dockerfile.sandbox)（镜像 `diffguard-sandbox:latest`，基于 `python:3.12-slim`，非 root `1000:1000`）并对 `DockerSandboxRunner` 进行了真机验证：
+
+| 验证项 | 验证内容 | 实测结果 |
+| :--- | :--- | :---: |
+| **1. 容器内正常测试执行** | 预热休眠容器 + `docker exec` 执行 `pytest`（覆盖率采集） | ✅ 通过 (`1,146ms` / `1,154ms`) |
+| **2. 只读挂载防篡改** | 宿主机源码挂载至 `/workspace:ro`，容器内尝试写入文件触发 `OSError` | ✅ 通过 |
+| **3. 网络隔离 (`network_disabled=True`)** | 容器内尝试 `socket.create_connection(('1.1.1.1', 80))` 被内核网络命名空间阻断 | ✅ 通过 |
+| **4. 硬超时强杀与容器自愈** | 执行 `time.sleep(10)` 配合 `timeout_sec=2`，`container.kill()` 触发 `exit_code=137`，引擎准确识别 `timed_out=True` 并回收重建 | ✅ 通过 |
+| **5. 跨系统覆盖率与并发变异** | Linux 容器内生成的 `.coverage` 回传 Windows 宿主机计算增量覆盖率（`66.7%`，精确指出第 3 行未覆盖）及并发变异（2 killed, 3 survived） | ✅ 通过 |
+| **6. 容器残留检查** | `docker ps -a --filter ancestor=diffguard-sandbox:latest` | ✅ 0 个残留容器 |
+
+> **真实联调修复记录**：初跑 Check 4 时发现 `docker-py` 在 `container.kill()` 后 `exec_run` 会返回 `exit_code=137` 而非抛出异常，导致 `timed_out` 未置 `True` 且容器退出；已在 [runner.py](../src/diffguard/sandbox/runner.py) 中补充 `threading.Event` 超时标记、容器锁与强杀后自动移除重建逻辑，并新增单测回归。
+
+---
+
+## 5. G0 vs G1 vs G2 消融实验（需配置真实大模型 API Key）
 
 > [!NOTE]
 > 当前仓库 `.env` 尚未配置 `DIFFGUARD_LLM_API_KEY`，为严格保证实验数据客观真实，**本节未填写任何模拟或估算数值**。配置好 Key 后运行下方一条命令即可在真实 `pallets/click` 历史 PR（回退其 `tests/` 变更）上自动跑出 `G0 / G1 / G2` 对比数据：

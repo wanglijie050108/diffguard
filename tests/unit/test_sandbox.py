@@ -115,3 +115,29 @@ def test_docker_sandbox_runner_hardened_configuration(tmp_path: Path) -> None:
     assert run_kwargs["user"] == "1000:1000"
     assert run_kwargs["volumes"][str(tmp_path.resolve())]["mode"] == "ro"
     mock_container.remove.assert_called_once_with(force=True)
+
+
+def test_docker_sandbox_runner_detects_timeout_sigkill_exit_137(tmp_path: Path) -> None:
+    """Regression test: container.kill() causing exec_run exit_code=137 sets timed_out=True."""
+    import time
+
+    (tmp_path / "src").mkdir()
+    mock_container = MagicMock()
+
+    def _slow_exec_run(cmd, workdir, environment, demux):
+        time.sleep(1.5)
+        return MagicMock(exit_code=137, output=(b"", b""))
+
+    mock_container.exec_run.side_effect = _slow_exec_run
+    mock_client = MagicMock()
+    mock_client.containers.run.return_value = mock_container
+
+    cfg = DiffGuardConfig(sandbox_mode="docker", sandbox_timeout_sec=1)
+    runner = DockerSandboxRunner(tmp_path, cfg, docker_client=mock_client)
+    with runner:
+        out = runner.run_pytest(tests=["tests/test_x.py"], timeout_sec=1)
+
+    assert out.result.timed_out is True
+    assert out.result.exit_code == 124
+    mock_container.kill.assert_called_once()
+    mock_container.remove.assert_called_once_with(force=True)

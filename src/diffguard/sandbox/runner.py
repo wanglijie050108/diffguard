@@ -289,6 +289,7 @@ class DockerSandboxRunner(BaseSandboxRunner):
         self._client = docker_client
         self._container: Any | None = None
         self._host_out_dir: Path | None = None
+        self._container_lock = threading.Lock()
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -298,25 +299,27 @@ class DockerSandboxRunner(BaseSandboxRunner):
         return self._client
 
     def start(self) -> None:
-        if self._container is not None:
-            return
-        client = self._get_client()
-        self._host_out_dir = Path(tempfile.mkdtemp(prefix="diffguard_docker_out_"))
-        self._container = client.containers.run(
-            image=self.config.sandbox_image,
-            command=["sleep", "infinity"],
-            detach=True,
-            network_disabled=True,
-            mem_limit=self.config.sandbox_mem_limit,
-            nano_cpus=self.config.sandbox_nano_cpus,
-            pids_limit=self.config.sandbox_pids_limit,
-            user="1000:1000",
-            working_dir="/workspace",
-            volumes={
-                str(self.repo_path): {"bind": "/workspace", "mode": "ro"},
-                str(self._host_out_dir): {"bind": "/tmp/sandbox_out", "mode": "rw"},
-            },
-        )
+        with self._container_lock:
+            if self._container is not None:
+                return
+            client = self._get_client()
+            if self._host_out_dir is None:
+                self._host_out_dir = Path(tempfile.mkdtemp(prefix="diffguard_docker_out_"))
+            self._container = client.containers.run(
+                image=self.config.sandbox_image,
+                command=["sleep", "infinity"],
+                detach=True,
+                network_disabled=True,
+                mem_limit=self.config.sandbox_mem_limit,
+                nano_cpus=self.config.sandbox_nano_cpus,
+                pids_limit=self.config.sandbox_pids_limit,
+                user="1000:1000",
+                working_dir="/workspace",
+                volumes={
+                    str(self.repo_path): {"bind": "/workspace", "mode": "ro"},
+                    str(self._host_out_dir): {"bind": "/tmp/sandbox_out", "mode": "rw"},
+                },
+            )
 
     def stop(self) -> None:
         if self._container is not None:
@@ -342,7 +345,8 @@ class DockerSandboxRunner(BaseSandboxRunner):
     ) -> SandboxExecutionOutput:
         if self._container is None:
             self.start()
-        assert self._container is not None
+        container = self._container
+        assert container is not None
         assert self._host_out_dir is not None
 
         run_id = uuid.uuid4().hex
@@ -356,6 +360,17 @@ class DockerSandboxRunner(BaseSandboxRunner):
         container_junit = f"/tmp/sandbox_out/{run_id}/junit.xml"
         container_cov = f"/tmp/sandbox_out/{run_id}/.coverage"
 
+        pp_entries = [container_ws]
+        if (host_ws_dir / "src").is_dir():
+            pp_entries.insert(0, f"{container_ws}/src")
+        elif (
+            "/" not in self.config.src_dir
+            and "\\" not in self.config.src_dir
+            and self.config.src_dir not in (".", "")
+            and (host_ws_dir / self.config.src_dir).is_dir()
+        ):
+            pp_entries.insert(0, f"{container_ws}/{self.config.src_dir}")
+
         pytest_args = _build_pytest_args(
             workspace=host_ws_dir,
             junit_path=container_junit,
@@ -368,18 +383,23 @@ class DockerSandboxRunner(BaseSandboxRunner):
 
         effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
         timed_out = False
-        timer = threading.Timer(effective_timeout, self._kill_on_timeout)
+        timeout_event = threading.Event()
+        timer = threading.Timer(
+            effective_timeout,
+            self._kill_on_timeout,
+            args=(container, timeout_event),
+        )
         timer.start()
         t0 = time.perf_counter()
 
         try:
-            exec_res = self._container.exec_run(
+            exec_res = container.exec_run(
                 cmd=["pytest", *pytest_args],
                 workdir=container_ws,
                 environment={
                     "COVERAGE_FILE": container_cov,
                     "PYTHONDONTWRITEBYTECODE": "1",
-                    "PYTHONPATH": f"{container_ws}/{self.config.src_dir}:{container_ws}",
+                    "PYTHONPATH": ":".join(pp_entries),
                 },
                 demux=True,
             )
@@ -401,6 +421,16 @@ class DockerSandboxRunner(BaseSandboxRunner):
             stderr = str(exc)
         finally:
             timer.cancel()
+            if timeout_event.is_set():
+                timed_out = True
+                exit_code = 124
+                with self._container_lock:
+                    if self._container is container and container is not None:
+                        try:
+                            container.remove(force=True)
+                        except Exception:  # pragma: no cover - defensive cleanup
+                            pass
+                        self._container = None
 
         duration_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -438,12 +468,12 @@ class DockerSandboxRunner(BaseSandboxRunner):
             coverage_data_path=cov_path,
         )
 
-    def _kill_on_timeout(self) -> None:
-        if self._container is not None:
-            try:
-                self._container.kill()
-            except Exception:  # pragma: no cover - defensive timeout cleanup
-                pass
+    def _kill_on_timeout(self, container: Any, timeout_event: threading.Event) -> None:
+        timeout_event.set()
+        try:
+            container.kill()
+        except Exception:  # pragma: no cover - defensive timeout cleanup
+            pass
 
 
 def is_docker_available() -> bool:
