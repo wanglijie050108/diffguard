@@ -27,6 +27,7 @@ class Mutant(BaseModel):
     status: MutantStatus
     killing_test: str | None = None
     duration_ms: int = 0
+    suspected_equivalent_reason: str | None = None
 
 
 class MutationSummary(BaseModel):

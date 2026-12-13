@@ -280,3 +280,176 @@ def test_gate_evaluator_medium_oracle_confidence_emits_warn() -> None:
     status, reasons = ev.evaluate(True, 0.95, 0.90, high_mut, [med_bug])
     assert status == GateStatus.WARN
     assert any("medium-confidence" in r for r in reasons)
+
+
+def test_gate_evaluator_critical_path_tiered_thresholds() -> None:
+    cfg = DiffGuardConfig(
+        critical_path_patterns=["src/pay/*", "src/auth/*.py"],
+        critical_min_line_coverage_pass=0.90,
+        critical_min_line_coverage_fail=0.70,
+        critical_min_mutation_score_pass=0.85,
+        critical_min_mutation_score_fail=0.65,
+    )
+    ev = GateEvaluator(cfg)
+    mut = MutationSummary(
+        total_generated=10, killed=8, survived=2, timeout_killed=0, skipped=0, mutation_score=0.80
+    )
+
+    # Normal module: 82% line cov (>=80%) & 80% mut (>=75%) -> PASS
+    normal_status, _ = ev.evaluate(True, 0.82, 0.80, mut, [], changed_files=["src/utils.py"])
+    assert normal_status == GateStatus.PASS
+
+    # Critical module: 82% < 90% and 80% < 85% -> WARN with critical module tag
+    crit_warn, warn_reasons = ev.evaluate(
+        True, 0.82, 0.80, mut, [], changed_files=["src/pay/checkout.py"]
+    )
+    assert crit_warn == GateStatus.WARN
+    assert any("[critical module: src/pay/checkout.py]" in r for r in warn_reasons)
+
+    # Critical module below critical fail threshold (68% < 70%) -> FAIL
+    crit_fail, fail_reasons = ev.evaluate(
+        True, 0.68, 0.80, mut, [], changed_files=["src/auth/token.py"]
+    )
+    assert crit_fail == GateStatus.FAIL
+    assert any("below fail threshold 70.0%" in r for r in fail_reasons)
+
+
+class _MutantEchoLLM(BaseLLMClient):
+    """Test double that injects a failing assertion + claims the survived mutant as equivalent."""
+
+    def __init__(self, draft_payload: str, oracle_review_payload: str) -> None:
+        self._draft_payload = draft_payload
+        self._oracle_review_payload = oracle_review_payload
+        self._calls = 0
+
+    async def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: str,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        import re
+
+        self._calls += 1
+        if self._calls == 1:
+            content = self._draft_payload
+        elif "### Survived Mutants" in user_prompt:
+            m = re.search(r"Mutant `([^`]+)`", user_prompt)
+            mid = m.group(1) if m else "unknown"
+            content = json.dumps(
+                {
+                    "test_code": (
+                        "from src.calc import discount\n\n"
+                        "def test_bad_guess():\n"
+                        "    assert discount(100, True, False) == 999\n"
+                    ),
+                    "explanation": "attempted reinforcement + equivalent claim",
+                    "equivalent_mutants": [
+                        {
+                            "mutant_id": mid,
+                            "reason": "Provably identical under documented domain assumptions.",
+                        }
+                    ],
+                }
+            )
+        else:
+            content = self._oracle_review_payload
+        return LLMResponse(
+            content=content,
+            model=model,
+            prompt_tokens=10,
+            completion_tokens=10,
+            estimated_cost_usd=0.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_safe_reinforcement_preserves_pass_and_surfaces_equivalent_claims(
+    tmp_path: Path,
+) -> None:
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    _git("init")
+    _git("config", "user.email", "t@e.com")
+    _git("config", "user.name", "T")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src" / "calc.py").write_text(
+        "def base() -> int:\n    return 1\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from src.calc import base\ndef test_base():\n    assert base() == 1\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "base")
+
+    # 5 changed lines: 4 covered (80% >= PASS) and 1 uncovered (triggers Step 4 draft generation)
+    (tmp_path / "src" / "calc.py").write_text(
+        "def base() -> int:\n"
+        "    return 1\n\n"
+        "def discount(price: int, vip: bool, coupon: bool) -> int:\n"
+        "    if vip and coupon:\n"
+        "        return price - 20\n"
+        "    return price\n\n"
+        "def extra_note() -> str:\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from src.calc import base, discount\n\n"
+        "def test_base():\n"
+        "    assert base() == 1\n\n"
+        "def test_discount_both():\n"
+        "    assert discount(100, True, True) == 80\n"
+        "    assert discount(100, False, False) == 100\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "pr")
+
+    draft_ok = json.dumps(
+        {
+            "test_code": (
+                "from src.calc import extra_note\n\n"
+                "def test_extra_note():\n    assert extra_note() == 'ok'\n"
+            ),
+            "explanation": "covers extra_note",
+        }
+    )
+    oracle_review = json.dumps(
+        {
+            "likely_source_bug": True,
+            "confidence": 0.90,
+            "analysis": "Non-differential reinforcement draft assertion mismatch.",
+        }
+    )
+    cfg = DiffGuardConfig(
+        sandbox_mode="local",
+        mutation_include_v15=False,
+        mutation_workers=1,
+        max_mutation_rounds=2,
+        flaky_rounds=1,
+    )
+    verdict = await PipelineOrchestrator(
+        config=cfg,
+        llm_client=_MutantEchoLLM(draft_ok, oracle_review),
+    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD"))
+
+    # Pre-reinforcement already PASS (80% baseline cov + 6/7=85.7% mut) -> stays PASS!
+    assert verdict.status == GateStatus.PASS
+    assert verdict.suspected_bugs == []
+    assert any(t.state == "SAFE_REINFORCEMENT_DISCARDED" for t in verdict.traces)
+    assert verdict.mutation_summary is not None
+    assert verdict.mutation_summary.survived >= 1
+    assert verdict.mutation_summary.mutation_score < 1.0
+    assert any(
+        m.suspected_equivalent_reason == "Provably identical under documented domain assumptions."
+        for m in verdict.mutation_summary.survived_mutants
+    )
+    md = render_markdown_report(verdict)
+    assert "Suspected Equivalent Mutants" in md
+    assert "Provably identical under documented domain assumptions." in md

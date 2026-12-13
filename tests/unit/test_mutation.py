@@ -9,6 +9,7 @@ from diffguard.mutation import (
     BoolOpInvert,
     BoundaryCompareSwap,
     BranchConstantFlip,
+    CollectionMembershipDrop,
     EqualitySwap,
     ExceptionSwallow,
     FlakyGuard,
@@ -183,3 +184,51 @@ def test_mutant_runner_ignores_pytest_collection_usage_exit_codes() -> None:
     summary = MutantRunner(DiffGuardConfig()).run(mutants, fake_sandbox)
     assert summary.killed == 0
     assert summary.survived == 1
+
+
+def test_unreachable_orelse_skips_branch_flip_to_true_without_comments() -> None:
+    gen = MutantGenerator(operators=(BranchConstantFlip(),))
+    unreachable_cases = [
+        "def f(x):\n    if x == 'a':\n        return 1\n    else:\n        assert False\n",
+        "def f(x):\n    if x == 'a':\n        return 1\n    else:\n        assert_never(x)\n",
+        (
+            "def f(x):\n    if x == 'a':\n        return 1\n"
+            "    else:\n        raise AssertionError('bad')\n"
+        ),
+        (
+            "def f(x):\n    if x == 'a':\n        return 1\n"
+            "    else:\n        raise NotImplementedError\n"
+        ),
+    ]
+    for src in unreachable_cases:
+        muts, _ = gen.generate_for_source(src, "src/m.py", [2])
+        ops = {m.mutant.operator_name for m in muts}
+        assert "BranchConstantFlip_ToTrue" not in ops
+        assert "BranchConstantFlip_ToFalse" in ops
+
+    # Normal defensive `else: raise ValueError(...)` must NOT be skipped blindly
+    value_err_src = (
+        "def f(x):\n    if x == 'a':\n        return 1\n"
+        "    else:\n        raise ValueError('bad')\n"
+    )
+    muts_val, _ = gen.generate_for_source(value_err_src, "src/m.py", [2])
+    ops_val = {m.mutant.operator_name for m in muts_val}
+    assert {"BranchConstantFlip_ToTrue", "BranchConstantFlip_ToFalse"} <= ops_val
+
+
+def test_collection_membership_drop_operator() -> None:
+    gen = MutantGenerator(operators=(CollectionMembershipDrop(),))
+    src = (
+        "def check(s, tag):\n"
+        "    ok = s in ('socks5', 'socks5h')\n"
+        "    bad = tag not in {'a', 'b'}\n"
+        "    single = s in ('only',)\n"
+        "    return ok and not bad and single\n"
+    )
+    muts, _ = gen.generate_for_source(src, "src/net.py", [2, 3, 4])
+    mut_codes = {m.mutant.mutated_code for m in muts}
+    assert "s in ('socks5',)" in mut_codes
+    assert "s in ('socks5h',)" in mut_codes
+    assert any("tag not in {'b'}" == c or "tag not in {'a'}" == c for c in mut_codes)
+    # 1-element tuple on line 4 must generate 0 mutants
+    assert all(m.mutant.line_no != 4 for m in muts)

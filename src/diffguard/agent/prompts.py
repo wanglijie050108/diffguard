@@ -7,11 +7,22 @@ from diffguard.models.execution import FailureDiagnosis
 from diffguard.models.mutation import Mutant
 
 
+class EquivalentMutantClaim(BaseModel):
+    """LLM 对某个幸存变异体提出的疑似等价逻辑证明（仅作人工展示，不自动豁免门禁）。"""
+
+    mutant_id: str
+    reason: str
+
+
 class GeneratedTestPayload(BaseModel):
     """LLM 必须严格遵守的测试用例输出 JSON 契约。"""
 
     test_code: str = Field(description="Complete, runnable pytest module source code")
     explanation: str = Field(default="", description="Brief explanation of covered cases")
+    equivalent_mutants: list[EquivalentMutantClaim] = Field(
+        default_factory=list,
+        description="Optional claims of provably equivalent survived mutants for human review",
+    )
 
 
 class OracleReviewPayload(BaseModel):
@@ -147,9 +158,15 @@ def build_mutation_reinforce_prompt(
     return (
         "The following AST mutants in the PR diff SURVIVED existing tests, indicating missing "
         "boundary or branch assertions.\n"
-        "Update `test_code` by adding targeted assertions that kill every survived mutant "
+        "Update `test_code` by adding targeted assertions that kill every killable mutant "
         "while keeping all existing tests passing.\n"
-        "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        "If any survived mutant is provably semantically equivalent across ALL valid inputs "
+        "(e.g., identical boundary return values or an unreachable defensive branch already "
+        "validated upstream), do NOT fabricate a broken test; report it in the optional JSON "
+        'field `"equivalent_mutants": [{"mutant_id": "...", "reason": "..."}]` with concrete '
+        "logical proof for human review.\n"
+        "Output valid JSON with keys `test_code`, `explanation`, and optional "
+        "`equivalent_mutants`.\n\n"
         f"{constraints}\n\n"
         "### Survived Mutants\n"
         + "\n".join(mutant_descriptions)

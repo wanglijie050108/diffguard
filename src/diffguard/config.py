@@ -73,3 +73,14 @@ class DiffGuardConfig(BaseSettings):
     min_line_coverage_fail: float = Field(default=0.50, ge=0.0, le=1.0)
     min_mutation_score_pass: float = Field(default=0.75, ge=0.0, le=1.0)
     min_mutation_score_fail: float = Field(default=0.50, ge=0.0, le=1.0)
+    critical_path_patterns: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Glob patterns for high-risk modules requiring stricter gate thresholds "
+            "(e.g., ['src/pay/*', 'src/auth/*'])"
+        ),
+    )
+    critical_min_line_coverage_pass: float = Field(default=0.90, ge=0.0, le=1.0)
+    critical_min_line_coverage_fail: float = Field(default=0.70, ge=0.0, le=1.0)
+    critical_min_mutation_score_pass: float = Field(default=0.85, ge=0.0, le=1.0)
+    critical_min_mutation_score_fail: float = Field(default=0.65, ge=0.0, le=1.0)

@@ -92,6 +92,25 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             )
         lines.append("")
 
+        eq_mutants = [
+            m for m in verdict.mutation_summary.survived_mutants if m.suspected_equivalent_reason
+        ]
+        if eq_mutants:
+            lines.extend(
+                [
+                    "### 🔍 Suspected Equivalent Mutants (AI Claim — Not Excluded from Score)",
+                    "",
+                    "| File | Line | Mutant ID | Claimed Logical Proof |",
+                    "| :--- | :--- | :--- | :--- |",
+                ]
+            )
+            for m in eq_mutants:
+                reason_safe = (m.suspected_equivalent_reason or "").replace("|", "\\|").strip()
+                lines.append(
+                    f"| `{m.file_path}` | `{m.line_no}` | `{m.mutant_id}` | {reason_safe} |"
+                )
+            lines.append("")
+
     if verdict.accepted_test_patches:
         lines.append("### 📦 Exported Test Patches")
         for p in verdict.accepted_test_patches:

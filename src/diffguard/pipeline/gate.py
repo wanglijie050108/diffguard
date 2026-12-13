@@ -1,9 +1,30 @@
 """PR quality gate evaluator combining coverage, mutation score, and suspected bugs."""
 
+import fnmatch
+from pathlib import PurePosixPath
+
 from diffguard.config import DiffGuardConfig
 from diffguard.models.execution import FailureDiagnosis
 from diffguard.models.mutation import MutationSummary
 from diffguard.models.pipeline import GateStatus
+
+
+def _match_critical_files(changed_files: list[str], patterns: list[str]) -> list[str]:
+    """Return sorted unique changed source paths matching any critical glob pattern."""
+    if not changed_files or not patterns:
+        return []
+    matched: set[str] = set()
+    for path in changed_files:
+        norm = path.replace("\\", "/").lstrip("./")
+        posix = PurePosixPath(norm)
+        for raw_pat in patterns:
+            pat = raw_pat.replace("\\", "/").lstrip("./")
+            if not pat:
+                continue
+            if fnmatch.fnmatch(norm, pat) or posix.match(pat):
+                matched.add(norm)
+                break
+    return sorted(matched)
 
 
 class GateEvaluator:
@@ -19,9 +40,36 @@ class GateEvaluator:
         incremental_branch_coverage: float,
         mutation_summary: MutationSummary | None,
         suspected_bugs: list[FailureDiagnosis],
+        changed_files: list[str] | None = None,
     ) -> tuple[GateStatus, list[str]]:
         reasons: list[str] = []
         status = GateStatus.PASS
+
+        critical_hits = _match_critical_files(
+            changed_files or [], self.config.critical_path_patterns
+        )
+        if critical_hits:
+            line_cov_pass = max(
+                self.config.min_line_coverage_pass, self.config.critical_min_line_coverage_pass
+            )
+            line_cov_fail = max(
+                self.config.min_line_coverage_fail, self.config.critical_min_line_coverage_fail
+            )
+            mut_pass = max(
+                self.config.min_mutation_score_pass,
+                self.config.critical_min_mutation_score_pass,
+            )
+            mut_fail = max(
+                self.config.min_mutation_score_fail,
+                self.config.critical_min_mutation_score_fail,
+            )
+            critical_tag = f" [critical module: {', '.join(critical_hits)}]"
+        else:
+            line_cov_pass = self.config.min_line_coverage_pass
+            line_cov_fail = self.config.min_line_coverage_fail
+            mut_pass = self.config.min_mutation_score_pass
+            mut_fail = self.config.min_mutation_score_fail
+            critical_tag = ""
 
         if not baseline_passed:
             status = GateStatus.FAIL
@@ -55,18 +103,18 @@ class GateEvaluator:
                     "anomaly(ies) for manual check without blocking merge."
                 )
 
-        if incremental_line_coverage < self.config.min_line_coverage_fail:
+        if incremental_line_coverage < line_cov_fail:
             status = GateStatus.FAIL
             reasons.append(
                 f"Incremental line coverage {incremental_line_coverage:.1%} is below "
-                f"fail threshold {self.config.min_line_coverage_fail:.1%}."
+                f"fail threshold {line_cov_fail:.1%}.{critical_tag}"
             )
-        elif incremental_line_coverage < self.config.min_line_coverage_pass:
+        elif incremental_line_coverage < line_cov_pass:
             if status != GateStatus.FAIL:
                 status = GateStatus.WARN
             reasons.append(
                 f"Incremental line coverage {incremental_line_coverage:.1%} is below "
-                f"pass threshold {self.config.min_line_coverage_pass:.1%}."
+                f"pass threshold {line_cov_pass:.1%}.{critical_tag}"
             )
 
         if mutation_summary is not None:
@@ -77,24 +125,24 @@ class GateEvaluator:
             )
             if valid > 0:
                 score = mutation_summary.mutation_score
-                if score < self.config.min_mutation_score_fail:
+                if score < mut_fail:
                     status = GateStatus.FAIL
                     reasons.append(
                         f"Mutation score {score:.1%} is below fail threshold "
-                        f"{self.config.min_mutation_score_fail:.1%}."
+                        f"{mut_fail:.1%}.{critical_tag}"
                     )
-                elif score < self.config.min_mutation_score_pass:
+                elif score < mut_pass:
                     if status != GateStatus.FAIL:
                         status = GateStatus.WARN
                     reasons.append(
                         f"Mutation score {score:.1%} is below pass threshold "
-                        f"{self.config.min_mutation_score_pass:.1%}."
+                        f"{mut_pass:.1%}.{critical_tag}"
                     )
 
         if not reasons:
             reasons.append(
                 f"All quality gates passed (inc_line_cov={incremental_line_coverage:.1%}, "
-                f"inc_branch_cov={incremental_branch_coverage:.1%})."
+                f"inc_branch_cov={incremental_branch_coverage:.1%}).{critical_tag}"
             )
 
         return status, reasons

@@ -18,7 +18,7 @@ from diffguard.impact.selector import ImpactSelector
 from diffguard.models.diff import ChangeType, FileDiff
 from diffguard.models.execution import FailureCategory, FailureDiagnosis
 from diffguard.models.mutation import MutationSummary
-from diffguard.models.pipeline import AgentStepTrace, GateVerdict, RunConfig
+from diffguard.models.pipeline import AgentStepTrace, GateStatus, GateVerdict, RunConfig
 from diffguard.mutation.flaky_guard import FlakyGuard
 from diffguard.mutation.generator import MutantGenerator
 from diffguard.mutation.runner import MutantRunner
@@ -62,6 +62,33 @@ def _load_base_file_overrides(
         if proc.returncode == 0:
             overrides[fd.file_path] = proc.stdout
     return overrides
+
+
+def _record_step_suspected_bugs(
+    suspected_bugs: list[FailureDiagnosis],
+    new_bugs: list[FailureDiagnosis],
+    traces: list[AgentStepTrace],
+    already_passed: bool,
+) -> None:
+    """Preserve PASS gates during optional reinforcement by keeping only true regressions."""
+    if not already_passed:
+        suspected_bugs.extend(new_bugs)
+        return
+    kept = [b for b in new_bugs if b.differential_verified is True]
+    dropped = len(new_bugs) - len(kept)
+    suspected_bugs.extend(kept)
+    if dropped > 0:
+        traces.append(
+            AgentStepTrace(
+                step_index=len(traces) + 1,
+                state="SAFE_REINFORCEMENT_DISCARDED",
+                model_used="gate_guard",
+                note=(
+                    f"Discarded {dropped} non-regression anomaly(ies) during optional "
+                    "reinforcement to preserve PASS gate"
+                ),
+            )
+        )
 
 
 class PipelineOrchestrator:
@@ -111,6 +138,13 @@ class PipelineOrchestrator:
         total_cost_usd = 0.0
         mutation_summary: MutationSummary | None = None
         baseline_passed = True
+        changed_source_files = [
+            fd.file_path
+            for fd in file_diffs
+            if not fd.is_test_file and fd.change_type != ChangeType.DELETED
+        ]
+        equivalent_claims: dict[str, str] = {}
+        evaluator = GateEvaluator(config=effective_config)
 
         with create_sandbox_runner(repo_path, effective_config) as sandbox:
             # 3. Baseline RTS execution + Incremental Coverage
@@ -237,14 +271,29 @@ class PipelineOrchestrator:
                 )
 
                 # 6. Mutation-Guided Reinforcement Loop
+                pre_status, _ = evaluator.evaluate(
+                    baseline_passed=baseline_passed,
+                    incremental_line_coverage=inc_cov.line_coverage,
+                    incremental_branch_coverage=inc_cov.branch_coverage,
+                    mutation_summary=mutation_summary,
+                    suspected_bugs=suspected_bugs,
+                    changed_files=changed_source_files,
+                )
+                already_passed = pre_status == GateStatus.PASS
+                max_rounds = (
+                    min(1, effective_config.max_mutation_rounds)
+                    if already_passed
+                    else effective_config.max_mutation_rounds
+                )
+
                 if (
                     ai_active
                     and agent is not None
                     and slicer is not None
                     and mutation_summary.survived_mutants
-                    and effective_config.max_mutation_rounds > 0
+                    and max_rounds > 0
                 ):
-                    for _round in range(effective_config.max_mutation_rounds):
+                    for _round in range(max_rounds):
                         if not mutation_summary.survived_mutants:
                             break
                         updated_any = False
@@ -282,7 +331,12 @@ class PipelineOrchestrator:
                                     base_file_overrides=base_file_overrides,
                                 )
                                 traces.extend(outcome.traces)
-                                suspected_bugs.extend(outcome.suspected_bugs)
+                                _record_step_suspected_bugs(
+                                    suspected_bugs=suspected_bugs,
+                                    new_bugs=outcome.suspected_bugs,
+                                    traces=traces,
+                                    already_passed=already_passed,
+                                )
                                 if outcome.accepted and outcome.test_code:
                                     candidate_tests[gen_path] = outcome.test_code
                                     updated_any = True
@@ -303,7 +357,13 @@ class PipelineOrchestrator:
                                 base_file_overrides=base_file_overrides,
                             )
                             traces.extend(reinforce_out.traces)
-                            suspected_bugs.extend(reinforce_out.suspected_bugs)
+                            equivalent_claims.update(reinforce_out.equivalent_claims)
+                            _record_step_suspected_bugs(
+                                suspected_bugs=suspected_bugs,
+                                new_bugs=reinforce_out.suspected_bugs,
+                                traces=traces,
+                                already_passed=already_passed,
+                            )
                             if reinforce_out.accepted and reinforce_out.test_code:
                                 candidate_tests[gen_path] = reinforce_out.test_code
                                 updated_any = True
@@ -317,6 +377,11 @@ class PipelineOrchestrator:
                             extra_test_files=candidate_tests if candidate_tests else None,
                             skipped_equivalent_count=skipped_eq,
                         )
+
+                    if equivalent_claims:
+                        for m in mutation_summary.survived_mutants:
+                            if m.mutant_id in equivalent_claims:
+                                m.suspected_equivalent_reason = equivalent_claims[m.mutant_id]
 
             # 7. Anti-Flaky Guard (pytest-randomly 3x)
             flaky_guard = FlakyGuard(config=effective_config)
@@ -361,13 +426,13 @@ class PipelineOrchestrator:
                 total_cost_usd = router.total_cost_usd
 
         # 9. Gate Verdict + Reporters
-        evaluator = GateEvaluator(config=effective_config)
         gate_status, gate_reasons = evaluator.evaluate(
             baseline_passed=baseline_passed,
             incremental_line_coverage=inc_cov.line_coverage,
             incremental_branch_coverage=inc_cov.branch_coverage,
             mutation_summary=mutation_summary,
             suspected_bugs=suspected_bugs,
+            changed_files=changed_source_files,
         )
 
         exported_patches: list[Path] = []

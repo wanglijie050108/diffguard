@@ -47,6 +47,7 @@ class AgentOutcome(BaseModel):
     test_file_path: str
     test_code: str | None = None
     suspected_bugs: list[FailureDiagnosis] = Field(default_factory=list)
+    equivalent_claims: dict[str, str] = Field(default_factory=dict)
     traces: list[AgentStepTrace] = Field(default_factory=list)
     termination_reason: str = ""
 
@@ -366,6 +367,11 @@ class ControlledHealingAgent:
             )
             payload = GeneratedTestPayload.model_validate_json(extract_json_object(resp.content))
             candidate_code = payload.test_code
+            eq_claims = {
+                c.mutant_id.strip(): c.reason.strip()
+                for c in payload.equivalent_mutants
+                if c.mutant_id.strip() and c.reason.strip()
+            }
         except BudgetExceededError as exc:
             traces.append(
                 AgentStepTrace(
@@ -399,6 +405,32 @@ class ControlledHealingAgent:
                 termination_reason=f"Mutation reinforcement error: {exc}",
             )
 
+        if eq_claims and (
+            not candidate_code.strip() or candidate_code.strip() == current_test_code.strip()
+        ):
+            traces.append(
+                AgentStepTrace(
+                    step_index=1,
+                    state=AgentState.MUTATION_GUIDED_GEN.value,
+                    model_used=resp.model,
+                    prompt_tokens=resp.prompt_tokens,
+                    completion_tokens=resp.completion_tokens,
+                    estimated_cost_usd=resp.estimated_cost_usd,
+                    sandbox_exit_code=None,
+                    note=(
+                        f"Reported {len(eq_claims)} suspected equivalent mutant(s) for human review"
+                    ),
+                )
+            )
+            return AgentOutcome(
+                accepted=False,
+                test_file_path=test_file_path,
+                test_code=current_test_code,
+                equivalent_claims=eq_claims,
+                traces=traces,
+                termination_reason="Reported suspected equivalent mutants without test changes",
+            )
+
         exec_out = sandbox.run_pytest(
             tests=[test_file_path],
             extra_files={test_file_path: candidate_code},
@@ -422,6 +454,7 @@ class ControlledHealingAgent:
                 accepted=True,
                 test_file_path=test_file_path,
                 test_code=candidate_code,
+                equivalent_claims=eq_claims,
                 traces=traces,
                 termination_reason="Mutation-reinforced tests passed in sandbox",
             )
@@ -445,6 +478,7 @@ class ControlledHealingAgent:
                 test_file_path=test_file_path,
                 test_code=current_test_code,
                 suspected_bugs=graded_bugs,
+                equivalent_claims=eq_claims,
                 traces=traces,
                 termination_reason="Reinforced test failed in sandbox; kept previous passing test",
             )
@@ -453,6 +487,7 @@ class ControlledHealingAgent:
             test_file_path=test_file_path,
             test_code=current_test_code,
             suspected_bugs=[],
+            equivalent_claims=eq_claims,
             traces=traces,
             termination_reason="Reinforced test failed in sandbox; kept previous passing test",
         )

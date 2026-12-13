@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -17,6 +18,7 @@ from diffguard.agent import (
 from diffguard.config import DiffGuardConfig
 from diffguard.context.slicer import ContextBundle
 from diffguard.models.execution import FailureCategory, SandboxResult
+from diffguard.models.mutation import Mutant, MutantStatus
 from diffguard.sandbox import LocalSandboxRunner
 
 
@@ -432,3 +434,79 @@ def test_classifier_async_runner_and_offline_network_errors() -> None:
     assert d_oracle[0].category == FailureCategory.ASSERTION_MISMATCH
     assert d_oracle[0].repairable is False
     assert d_oracle[0].suspected_source_bug is True
+
+
+@pytest.mark.asyncio
+async def test_reinforce_for_mutants_equivalent_claims_early_return_and_filtering() -> None:
+    ctx = ContextBundle(
+        file_path="src/a.py",
+        p0_diff_and_targets="",
+        p1_callee_signatures="",
+        p2_style_examples="",
+        prompt_text="clamp",
+    )
+    mutant = Mutant(
+        mutant_id="m1",
+        file_path="src/a.py",
+        line_no=2,
+        operator_name="BoundaryCompareSwap_LtEToLt",
+        original_code="x <= 0",
+        mutated_code="x < 0",
+        status=MutantStatus.SURVIVED,
+    )
+    current_code = "def test_ok():\n    assert True\n"
+    cfg = DiffGuardConfig(sandbox_mode="local", tier1_model="mini", tier2_model="pro")
+
+    # Sub-case A: empty candidate test_code + mixed valid/blank equivalent claims
+    payload_empty = json.dumps(
+        {
+            "test_code": "   ",
+            "explanation": "equivalent boundary",
+            "equivalent_mutants": [
+                {"mutant_id": " m1 ", "reason": " Both return 0 at x=0 "},
+                {"mutant_id": "   ", "reason": "no id"},
+                {"mutant_id": "m2", "reason": "   "},
+            ],
+        }
+    )
+    fake_sandbox_a = MagicMock()
+    agent_a = ControlledHealingAgent(
+        router=ModelRouter(ScriptedLLMClient([(payload_empty, 0.01)]), cfg),
+        config=cfg,
+    )
+    out_empty = await agent_a.reinforce_for_mutants(
+        ctx, current_code, "tests/test_a.py", [mutant], fake_sandbox_a
+    )
+    fake_sandbox_a.run_pytest.assert_not_called()
+    assert out_empty is not None
+    assert out_empty.accepted is False
+    assert out_empty.test_code == current_code
+    assert out_empty.equivalent_claims == {"m1": "Both return 0 at x=0"}
+    assert len(out_empty.traces) == 1
+    assert out_empty.traces[0].step_index == 1
+    assert out_empty.traces[0].state == "MUTATION_GUIDED_GEN"
+    assert out_empty.traces[0].sandbox_exit_code is None
+
+    # Sub-case B: unchanged non-empty candidate test_code + valid claim
+    payload_same = json.dumps(
+        {
+            "test_code": current_code,
+            "explanation": "equivalent boundary",
+            "equivalent_mutants": [
+                {"mutant_id": "m1", "reason": "Equivalent at boundary"},
+            ],
+        }
+    )
+    fake_sandbox_b = MagicMock()
+    agent_b = ControlledHealingAgent(
+        router=ModelRouter(ScriptedLLMClient([(payload_same, 0.01)]), cfg),
+        config=cfg,
+    )
+    out_same = await agent_b.reinforce_for_mutants(
+        ctx, current_code, "tests/test_a.py", [mutant], fake_sandbox_b
+    )
+    fake_sandbox_b.run_pytest.assert_not_called()
+    assert out_same.accepted is False
+    assert out_same.test_code == current_code
+    assert out_same.equivalent_claims == {"m1": "Equivalent at boundary"}
+    assert out_same.traces[0].step_index == 1
