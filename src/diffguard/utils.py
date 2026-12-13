@@ -69,3 +69,17 @@ def build_generated_test_path(file_path: str, src_dir: str = "src") -> str:
 
     slug = re.sub(r"[^0-9a-zA-Z_]+", "_", rel).strip("_") or "module"
     return f"tests/test_diffguard_{slug}.py"
+
+
+def format_duration_ms(duration_ms: int) -> str:
+    """Format a millisecond duration into a compact human-readable label."""
+    if duration_ms < 0:
+        raise ValueError("duration_ms must be non-negative")
+    if duration_ms < 1000:
+        return f"{duration_ms}ms"
+    seconds = duration_ms / 1000.0
+    if seconds < 60.0:
+        return f"{seconds:.2f}s"
+    minutes = int(seconds // 60)
+    rem_seconds = seconds - minutes * 60
+    return f"{minutes}m {rem_seconds:.1f}s"
