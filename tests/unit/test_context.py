@@ -248,3 +248,50 @@ def test_async_and_external_io_detection_with_prompt_constraints(tmp_path: Path)
     )
     assert "Misunderstood status_code fallback." in regen_prompt
     assert "network_disabled=True" in regen_prompt
+
+
+def test_style_miner_io_mock_word_boundary_no_aioresponses_collision(tmp_path: Path) -> None:
+    aio_repo = tmp_path / "aio_repo"
+    (aio_repo / "src").mkdir(parents=True)
+    (aio_repo / "tests").mkdir()
+    (aio_repo / "tests" / "test_client.py").write_text(
+        "from aioresponses import aioresponses\n\n"
+        "async def test_fetch():\n"
+        "    with aioresponses() as mocked:\n"
+        "        mocked.get('https://example.test', status=200)\n",
+        encoding="utf-8",
+    )
+    aio_style = StyleMiner().mine(aio_repo, "src/client.py")
+    assert "aioresponses" in aio_style.io_mock_idioms
+    assert "responses" not in aio_style.io_mock_idioms
+
+    resp_repo = tmp_path / "resp_repo"
+    (resp_repo / "src").mkdir(parents=True)
+    (resp_repo / "tests").mkdir()
+    (resp_repo / "tests" / "test_client.py").write_text(
+        "import responses\n\n"
+        "@responses.activate\n"
+        "def test_fetch():\n"
+        "    responses.get('https://example.test', status=200)\n",
+        encoding="utf-8",
+    )
+    resp_style = StyleMiner().mine(resp_repo, "src/client.py")
+    assert "responses" in resp_style.io_mock_idioms
+    assert "aioresponses" not in resp_style.io_mock_idioms
+
+    patch_repo = tmp_path / "patch_repo"
+    (patch_repo / "src").mkdir(parents=True)
+    (patch_repo / "tests").mkdir()
+    (patch_repo / "tests" / "test_client.py").write_text(
+        "from unittest.mock import patch\n\n"
+        "def my_mocker_helper():\n"
+        "    return 1\n\n"
+        "@patch('app.fetch')\n"
+        "def test_fetch(mock_fetch):\n"
+        "    assert my_mocker_helper() == 1\n",
+        encoding="utf-8",
+    )
+    patch_style = StyleMiner().mine(patch_repo, "src/client.py")
+    assert "unittest.mock" in patch_style.io_mock_idioms
+    assert "pytest-mock (mocker)" not in patch_style.io_mock_idioms
+    assert patch_style.mock_style == "unittest.mock"

@@ -44,6 +44,7 @@ jobs:
       install_from_local: true
       src_dir: "src/diffguard"
       sandbox_mode: "local"
+      sandbox_timeout_sec: "120"
       max_mutants: "20"
       budget_usd: "0.30"
     secrets: inherit

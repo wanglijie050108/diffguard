@@ -1,6 +1,7 @@
 """Repository test style and fixture miner for Few-Shot alignment."""
 
 import ast
+import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -21,15 +22,15 @@ class RepositoryStyle(BaseModel):
     reference_test_files: list[str] = Field(default_factory=list)
 
 
-_IO_MOCK_IDIOM_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("MockTransport",), "httpx.MockTransport"),
-    (("AsyncMock",), "unittest.mock.AsyncMock"),
-    (("monkeypatch",), "monkeypatch"),
-    (("respx",), "respx"),
-    (("responses",), "responses"),
-    (("aioresponses",), "aioresponses"),
-    (("mocker",), "pytest-mock (mocker)"),
-    (("unittest.mock", "@patch", "MagicMock"), "unittest.mock"),
+_IO_MOCK_IDIOM_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bMockTransport\b"), "httpx.MockTransport"),
+    (re.compile(r"\bAsyncMock\b"), "unittest.mock.AsyncMock"),
+    (re.compile(r"\bmonkeypatch\b"), "monkeypatch"),
+    (re.compile(r"\brespx\b"), "respx"),
+    (re.compile(r"\bresponses\b"), "responses"),
+    (re.compile(r"\baioresponses\b"), "aioresponses"),
+    (re.compile(r"\bmocker\b"), "pytest-mock (mocker)"),
+    (re.compile(r"(?:\bunittest\.mock\b|@patch\b|\bMagicMock\b)"), "unittest.mock"),
 )
 
 
@@ -43,8 +44,8 @@ def _detect_async_framework(text: str) -> tuple[str, str]:
 
 def _detect_io_mock_idioms(text: str) -> list[str]:
     idioms: list[str] = []
-    for tokens, label in _IO_MOCK_IDIOM_RULES:
-        if any(tok in text for tok in tokens):
+    for pattern, label in _IO_MOCK_IDIOM_RULES:
+        if pattern.search(text):
             idioms.append(label)
     return idioms
 
@@ -111,10 +112,10 @@ def _extract_test_functions(
     lines = source.splitlines()
     async_examples: list[str] = []
     sync_examples: list[str] = []
-    uses_mocker = "mocker" in source
-    uses_unittest_mock = "unittest.mock" in source or "@patch" in source or "MagicMock" in source
     async_info = _detect_async_framework(source)
     io_idioms = _detect_io_mock_idioms(source)
+    uses_mocker = "pytest-mock (mocker)" in io_idioms
+    uses_unittest_mock = "unittest.mock" in io_idioms
 
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(

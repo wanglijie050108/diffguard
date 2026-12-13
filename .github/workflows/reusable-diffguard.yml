@@ -23,6 +23,11 @@ on:
         required: false
         type: string
         default: "local"
+      sandbox_timeout_sec:
+        description: "Sandbox pytest timeout in seconds"
+        required: false
+        type: string
+        default: "120"
       max_mutants:
         description: "Maximum mutants per run (0 = unlimited)"
         required: false
@@ -88,6 +93,7 @@ jobs:
       - name: Run DiffGuard quality gate
         env:
           DIFFGUARD_SANDBOX_MODE: ${{ inputs.sandbox_mode }}
+          DIFFGUARD_SANDBOX_TIMEOUT_SEC: ${{ inputs.sandbox_timeout_sec }}
           DIFFGUARD_SRC_DIR: ${{ inputs.src_dir }}
           DIFFGUARD_MAX_MUTANTS_PER_RUN: ${{ inputs.max_mutants }}
           DIFFGUARD_LLM_API_KEY: ${{ secrets.DIFFGUARD_LLM_API_KEY }}
