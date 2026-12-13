@@ -25,6 +25,14 @@ flowchart LR
 
 ---
 
+## 实景效果：GitHub PR 云端自动审查
+
+以下为 [PR #1](https://github.com/wanglijie050108/diffguard/pull/1) 真实触发 GitHub Actions 云端流水线的机器人报告截图：全仓 59 条测试仅选测 **1 条（缩减 98.3%）**，由 DeepSeek 自动补齐漏测分支，仅花费 **`$0.0006`** 将增量行/分支覆盖率与变异得分全部拉满至 **`100.0%`（20/20 击杀）**，同时导出 `ai_tests.patch` 供一键应用：
+
+![DiffGuard GitHub PR Quality Gate Report](docs/assets/pr-gate-report.png)
+
+---
+
 ## 核心能力与 V1.0 ~ V2.0 演进亮点
 
 1. **Diff 解析与符号定位 (`diff_engine/`)**
