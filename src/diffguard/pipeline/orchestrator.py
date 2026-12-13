@@ -24,7 +24,7 @@ from diffguard.mutation.generator import MutantGenerator
 from diffguard.mutation.runner import MutantRunner
 from diffguard.pipeline.gate import GateEvaluator
 from diffguard.reporters.markdown import render_markdown_report
-from diffguard.reporters.patch_exporter import export_test_patch
+from diffguard.reporters.patch_exporter import export_test_patch, render_test_patch
 from diffguard.sandbox.coverage_parser import (
     IncrementalCoverageResult,
     compute_incremental_coverage,
@@ -436,6 +436,7 @@ class PipelineOrchestrator:
         )
 
         exported_patches: list[Path] = []
+        generated_patch_content = render_test_patch(accepted_tests) if accepted_tests else None
         if run_config.export_patch_path and accepted_tests:
             patch_path = export_test_patch(accepted_tests, run_config.export_patch_path)
             exported_patches.append(patch_path)
@@ -448,6 +449,7 @@ class PipelineOrchestrator:
             incremental_branch_coverage=inc_cov.branch_coverage,
             mutation_summary=mutation_summary,
             accepted_test_patches=exported_patches,
+            generated_patch_content=generated_patch_content,
             flaky_rejected_count=flaky_rejected_count,
             suspected_bugs=suspected_bugs,
             total_tokens=total_tokens,

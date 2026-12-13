@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from diffguard.config import DiffGuardConfig
@@ -38,6 +38,26 @@ class RunAcceptedResponse(BaseModel):
     run_id: str
     job_status: str
     detail_url: str
+
+
+def is_git_repo(path: Path) -> bool:
+    """Return True if `path` is a directory inside a Git working tree."""
+    if not path.is_dir():
+        return False
+    return any((candidate / ".git").exists() for candidate in (path, *path.parents))
+
+
+def validate_git_repo_path(repo_path: str) -> Path:
+    """Resolve `repo_path` and verify it exists and lies inside a Git repository."""
+    resolved = Path(repo_path).resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"Repository path does not exist or is not a directory: {resolved}")
+    if not is_git_repo(resolved):
+        raise ValueError(
+            f"Not a Git repository (no .git found at or above {resolved}). "
+            "Start `diffguard serve` inside your Git repo or provide a valid repository path."
+        )
+    return resolved
 
 
 def verify_github_signature(secret: str, body: bytes, signature_header: str | None) -> bool:
@@ -97,8 +117,14 @@ def create_app(
                 store.mark_failed(run_id, str(exc))
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok", "db_path": str(resolved_db)}
+    def health() -> dict[str, Any]:
+        cwd = Path.cwd().resolve()
+        return {
+            "status": "ok",
+            "db_path": str(resolved_db),
+            "cwd": str(cwd),
+            "cwd_is_git_repo": is_git_repo(cwd),
+        }
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
@@ -136,6 +162,13 @@ def create_app(
         req: TriggerRunRequest,
         background_tasks: BackgroundTasks,
     ) -> RunAcceptedResponse:
+        try:
+            validate_git_repo_path(req.repo_path)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         run_id = await _queue_run(req, background_tasks)
         return RunAcceptedResponse(
             run_id=run_id,
@@ -161,6 +194,22 @@ def create_app(
         if store.get_run(run_id) is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         return store.get_mutants(run_id)
+
+    @app.get("/api/v1/runs/{run_id}/patch")
+    def download_run_patch(run_id: str) -> PlainTextResponse:
+        if store.get_run(run_id) is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        patch_text = store.get_patch(run_id)
+        if not patch_text:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No AI test patch available for run '{run_id}'",
+            )
+        return PlainTextResponse(
+            content=patch_text,
+            media_type="text/x-diff; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="diffguard-{run_id}.patch"'},
+        )
 
     @app.post("/api/v1/webhooks/github")
     async def github_webhook(

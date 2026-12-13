@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +14,22 @@ from diffguard.cli.main import app as cli_app
 from diffguard.config import DiffGuardConfig
 from diffguard.models.mutation import Mutant, MutantStatus, MutationSummary
 from diffguard.models.pipeline import AgentStepTrace, GateStatus, GateVerdict, ImpactResult
-from diffguard.server import RunStore, create_app, verify_github_signature
+from diffguard.reporters.patch_exporter import render_test_patch
+from diffguard.server import RunStore, create_app, is_git_repo, verify_github_signature
 
 
-def _sample_verdict(run_id: str = "run_demo") -> GateVerdict:
+def _sample_verdict(run_id: str = "run_demo", with_patch: bool = True) -> GateVerdict:
+    patch_text = (
+        "diff --git a/tests/test_ai.py b/tests/test_ai.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/tests/test_ai.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def test_ai():\n"
+        "+    assert True\n"
+        if with_patch
+        else None
+    )
     return GateVerdict(
         run_id=run_id,
         status=GateStatus.WARN,
@@ -48,6 +61,7 @@ def _sample_verdict(run_id: str = "run_demo") -> GateVerdict:
                 )
             ],
         ),
+        generated_patch_content=patch_text,
         total_tokens=1500,
         total_cost_usd=0.0123,
         traces=[
@@ -104,6 +118,10 @@ def test_run_store_lifecycle_and_stats(tmp_path: Path) -> None:
     assert detail["job_status"] == "COMPLETED"
     assert detail["gate_status"] == "WARN"
     assert detail["report_markdown"] == "# Report"
+    assert detail["has_patch"] is True
+    assert "diff --git a/tests/test_ai.py" in (detail["patch_content"] or "")
+    assert store.get_patch("r1") == detail["patch_content"]
+    assert store.get_patch("missing") is None
     assert detail["verdict"]["run_id"] == "r1"
 
     traces = store.get_traces("r1")
@@ -123,6 +141,9 @@ def test_run_store_lifecycle_and_stats(tmp_path: Path) -> None:
 
     runs = store.list_runs(limit=10)
     assert [r["run_id"] for r in runs] == ["r2", "r1"]
+    assert runs[0]["has_patch"] is False
+    assert runs[1]["has_patch"] is True
+    assert store.get_patch("r2") is None
 
     stats = store.get_summary_stats()
     assert stats["total_runs"] == 2
@@ -131,7 +152,70 @@ def test_run_store_lifecycle_and_stats(tmp_path: Path) -> None:
     assert stats["total_cost_usd"] == 0.0123
 
 
+def test_run_store_migrates_legacy_schema_without_patch_content(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        """
+        CREATE TABLE pipeline_runs (
+            run_id TEXT PRIMARY KEY,
+            repo_path TEXT NOT NULL,
+            base_ref TEXT NOT NULL,
+            head_ref TEXT NOT NULL,
+            pr_number INTEGER,
+            job_status TEXT NOT NULL,
+            gate_status TEXT,
+            selected_tests INTEGER NOT NULL DEFAULT 0,
+            total_tests INTEGER NOT NULL DEFAULT 0,
+            reduction_ratio REAL NOT NULL DEFAULT 0.0,
+            inc_line_cov REAL NOT NULL DEFAULT 0.0,
+            inc_branch_cov REAL NOT NULL DEFAULT 0.0,
+            mutation_score REAL,
+            flaky_rejected_count INTEGER NOT NULL DEFAULT 0,
+            suspected_bugs_count INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            total_cost_usd REAL NOT NULL DEFAULT 0.0,
+            error_message TEXT,
+            verdict_json TEXT,
+            report_markdown TEXT,
+            created_at TEXT NOT NULL,
+            finished_at TEXT
+        )
+        """
+    )
+    conn.close()
+
+    store = RunStore(db_file)
+    store.save_completed_verdict(
+        verdict=_sample_verdict("legacy_run"),
+        repo_path=str(tmp_path),
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+        report_markdown="# Legacy",
+    )
+    assert store.get_patch("legacy_run") is not None
+
+
+def test_render_test_patch_empty_and_non_empty() -> None:
+    assert render_test_patch({}) == ""
+    patch = render_test_patch({"tests/test_demo.py": "def test_ok():\n    assert 1 == 1\n"})
+    assert "diff --git a/tests/test_demo.py b/tests/test_demo.py" in patch
+    assert "+def test_ok():" in patch
+
+
 def test_fastapi_dashboard_and_runs_api(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    (repo_root / ".git").mkdir(parents=True)
+    subdir = repo_root / "pkg"
+    subdir.mkdir()
+    non_git_dir = tmp_path / "not_git"
+    non_git_dir.mkdir()
+
+    assert is_git_repo(repo_root) is True
+    assert is_git_repo(subdir) is True
+    assert is_git_repo(non_git_dir) is False
+    assert is_git_repo(tmp_path / "does_not_exist") is False
+
     db_file = tmp_path / "web.db"
     cfg = DiffGuardConfig(sandbox_mode="local")
     verdict = _sample_verdict()
@@ -146,15 +230,35 @@ def test_fastapi_dashboard_and_runs_api(tmp_path: Path) -> None:
     h = client.get("/health")
     assert h.status_code == 200
     assert h.json()["status"] == "ok"
+    assert isinstance(h.json()["cwd_is_git_repo"], bool)
+    assert "cwd" in h.json()
 
     dash = client.get("/")
     assert dash.status_code == 200
     assert "DiffGuard Quality Gate Console" in dash.text
     assert "/api/v1/runs" in dash.text
+    assert "downloadPatchBtn" in dash.text
+    assert "repoWarn" in dash.text
 
+    # Invalid / non-git repo paths must be rejected with 400
+    bad_missing = client.post(
+        "/api/v1/runs",
+        json={"repo_path": str(tmp_path / "missing_repo"), "no_ai": True},
+    )
+    assert bad_missing.status_code == 400
+    assert "does not exist" in bad_missing.json()["detail"]
+
+    bad_non_git = client.post(
+        "/api/v1/runs",
+        json={"repo_path": str(non_git_dir), "no_ai": True},
+    )
+    assert bad_non_git.status_code == 400
+    assert "Not a Git repository" in bad_non_git.json()["detail"]
+
+    # Subdirectory inside a git repo succeeds
     post_res = client.post(
         "/api/v1/runs",
-        json={"repo_path": str(tmp_path), "base_ref": "HEAD~1", "head_ref": "HEAD", "no_ai": True},
+        json={"repo_path": str(subdir), "base_ref": "HEAD~1", "head_ref": "HEAD", "no_ai": True},
     )
     assert post_res.status_code == 202
     run_id = post_res.json()["run_id"]
@@ -165,7 +269,23 @@ def test_fastapi_dashboard_and_runs_api(tmp_path: Path) -> None:
     body = get_res.json()
     assert body["job_status"] == "COMPLETED"
     assert body["gate_status"] == "WARN"
+    assert body["has_patch"] is True
     assert body["verdict"]["run_id"] == run_id
+
+    patch_res = client.get(f"/api/v1/runs/{run_id}/patch")
+    assert patch_res.status_code == 200
+    assert f'filename="diffguard-{run_id}.patch"' in patch_res.headers["content-disposition"]
+    assert "+def test_ai():" in patch_res.text
+
+    # Run without generated patch returns 404 on /patch
+    app.state.store.save_completed_verdict(
+        verdict=_sample_verdict("no_patch_run", with_patch=False),
+        repo_path=str(repo_root),
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+        report_markdown="# Empty patch",
+    )
+    assert client.get("/api/v1/runs/no_patch_run/patch").status_code == 404
 
     traces_res = client.get(f"/api/v1/runs/{run_id}/traces")
     assert traces_res.status_code == 200
@@ -178,6 +298,7 @@ def test_fastapi_dashboard_and_runs_api(tmp_path: Path) -> None:
     assert client.get("/api/v1/runs/missing").status_code == 404
     assert client.get("/api/v1/runs/missing/traces").status_code == 404
     assert client.get("/api/v1/runs/missing/mutants").status_code == 404
+    assert client.get("/api/v1/runs/missing/patch").status_code == 404
 
 
 def test_github_webhook_hmac_verification_and_pr_dispatch(tmp_path: Path) -> None:

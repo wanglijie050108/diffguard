@@ -62,6 +62,7 @@ class RunStore:
                     error_message TEXT,
                     verdict_json TEXT,
                     report_markdown TEXT,
+                    patch_content TEXT,
                     created_at TEXT NOT NULL,
                     finished_at TEXT
                 );
@@ -99,6 +100,11 @@ class RunStore:
                 CREATE INDEX IF NOT EXISTS idx_mutants_run_id ON mutants(run_id);
                 """
             )
+            existing_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(pipeline_runs)").fetchall()
+            }
+            if "patch_content" not in existing_cols:
+                conn.execute("ALTER TABLE pipeline_runs ADD COLUMN patch_content TEXT")
 
     def create_queued_run(
         self,
@@ -149,6 +155,7 @@ class RunStore:
         head_ref: str,
         report_markdown: str,
         pr_number: int | None = None,
+        patch_content: str | None = None,
     ) -> None:
         now = _utc_now_iso()
         verdict_json = json.dumps(verdict.model_dump(mode="json"), ensure_ascii=False)
@@ -157,6 +164,8 @@ class RunStore:
             if verdict.mutation_summary is not None
             else None
         )
+        raw_patch = patch_content if patch_content is not None else verdict.generated_patch_content
+        resolved_patch = raw_patch if raw_patch else None
 
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -166,13 +175,15 @@ class RunStore:
                     job_status, gate_status, selected_tests, total_tests, reduction_ratio,
                     inc_line_cov, inc_branch_cov, mutation_score, flaky_rejected_count,
                     suspected_bugs_count, total_tokens, total_cost_usd,
-                    error_message, verdict_json, report_markdown, created_at, finished_at
+                    error_message, verdict_json, report_markdown, patch_content,
+                    created_at, finished_at
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     'COMPLETED', ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?,
-                    NULL, ?, ?, ?, ?
+                    NULL, ?, ?, ?,
+                    ?, ?
                 )
                 ON CONFLICT(run_id) DO UPDATE SET
                     job_status = 'COMPLETED',
@@ -190,6 +201,7 @@ class RunStore:
                     error_message = NULL,
                     verdict_json = excluded.verdict_json,
                     report_markdown = excluded.report_markdown,
+                    patch_content = excluded.patch_content,
                     finished_at = excluded.finished_at
                 """,
                 (
@@ -211,6 +223,7 @@ class RunStore:
                     verdict.total_cost_usd,
                     verdict_json,
                     report_markdown,
+                    resolved_patch,
                     now,
                     now,
                 ),
@@ -298,6 +311,17 @@ class RunStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_patch(self, run_id: str) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT patch_content FROM pipeline_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        patch_val = row["patch_content"]
+        return str(patch_val) if patch_val else None
+
     def get_summary_stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -352,6 +376,7 @@ class RunStore:
             "total_tokens": row["total_tokens"],
             "total_cost_usd": row["total_cost_usd"],
             "error_message": row["error_message"],
+            "has_patch": bool(row["patch_content"]),
             "created_at": row["created_at"],
             "finished_at": row["finished_at"],
         }
@@ -359,4 +384,5 @@ class RunStore:
             raw_verdict = row["verdict_json"]
             data["verdict"] = json.loads(raw_verdict) if raw_verdict else None
             data["report_markdown"] = row["report_markdown"]
+            data["patch_content"] = row["patch_content"]
         return data

@@ -53,6 +53,7 @@ class GateVerdict(BaseModel):
     incremental_branch_coverage: float = Field(ge=0.0, le=1.0)
     mutation_summary: MutationSummary | None = None
     accepted_test_patches: list[Path] = Field(default_factory=list)
+    generated_patch_content: str | None = None
     flaky_rejected_count: int = 0
     suspected_bugs: list[FailureDiagnosis] = Field(default_factory=list)
     total_tokens: int = 0

@@ -124,6 +124,16 @@ def render_dashboard_html() -> str:
     .diff-orig { color: #fca5a5; }
     .diff-mut { color: #86efac; }
     .muted { color: var(--muted); }
+    .warn-banner {
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.55);
+      color: #fde68a;
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 13px;
+    }
+    .msg-error { color: #fca5a5 !important; }
+    .msg-ok { color: #86efac !important; }
   </style>
 </head>
 <body>
@@ -158,6 +168,8 @@ def render_dashboard_html() -> str:
       </div>
     </section>
 
+    <div id="repoWarn" class="warn-banner" style="display:none;"></div>
+
     <section class="card">
       <h2 style="margin:0 0 12px 0;font-size:15px;">Trigger New Quality Gate Run</h2>
       <form id="triggerForm" class="form-grid">
@@ -181,6 +193,8 @@ def render_dashboard_html() -> str:
       </form>
       <div id="triggerMsg" class="muted" style="margin-top:8px;font-size:12px;"></div>
     </section>
+
+    <div id="repoWarn" class="warn-banner" style="display:none;"></div>
 
     <section class="card">
       <h2 style="margin:0 0 12px 0;font-size:15px;">Pipeline Run History</h2>
@@ -206,6 +220,9 @@ def render_dashboard_html() -> str:
     <section class="card" id="detailCard" style="display:none;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
         <h2 style="margin:0;font-size:15px;" id="detailTitle">Run Details</h2>
+        <a class="btn btn-primary" id="downloadPatchBtn" style="display:none;" download>
+          Download ai_tests.patch
+        </a>
       </div>
       <div class="tabs">
         <button class="tab active" data-tab="overview" type="button">Overview &amp; Report</button>
@@ -231,13 +248,26 @@ def render_dashboard_html() -> str:
     const pct = (v) => v === null || v === undefined ? "N/A" : (Number(v) * 100).toFixed(1) + "%";
 
     async function loadDashboard() {
-      const [statsRes, runsRes] = await Promise.all([
+      const [healthRes, statsRes, runsRes] = await Promise.all([
+        fetch("/health"),
         fetch("/api/v1/stats"),
         fetch("/api/v1/runs?limit=50")
       ]);
+      const health = await healthRes.json();
       const stats = await statsRes.json();
       const runs = await runsRes.json();
       state.runs = runs;
+
+      const warnEl = document.getElementById("repoWarn");
+      if (health && health.cwd_is_git_repo === false) {
+        warnEl.style.display = "block";
+        warnEl.innerHTML =
+          `<strong>Directory Warning:</strong> Server cwd <code>${esc(health.cwd)}</code> ` +
+          "is not a Git repo. Enter a valid Git repo path below or restart " +
+          "<code>diffguard serve</code> inside your repository.";
+      } else {
+        warnEl.style.display = "none";
+      }
 
       document.getElementById("kTotal").textContent = stats.total_runs;
       document.getElementById("kPass").textContent = pct(stats.pass_rate);
@@ -281,6 +311,9 @@ def render_dashboard_html() -> str:
 
     async function selectRun(runId) {
       state.selectedId = runId;
+      document.querySelectorAll("#runsBody tr[data-id]").forEach((tr) => {
+        tr.classList.toggle("selected", tr.dataset.id === runId);
+      });
       document.getElementById("detailCard").style.display = "block";
       document.getElementById("detailTitle").textContent = "Run " + runId;
       const [dRes, tRes, mRes] = await Promise.all([
@@ -291,6 +324,14 @@ def render_dashboard_html() -> str:
       state.detail = await dRes.json();
       state.traces = await tRes.json();
       state.mutants = await mRes.json();
+      const patchBtn = document.getElementById("downloadPatchBtn");
+      if (state.detail && state.detail.has_patch) {
+        patchBtn.href = `/api/v1/runs/${encodeURIComponent(runId)}/patch`;
+        patchBtn.download = `diffguard-${runId}.patch`;
+        patchBtn.style.display = "inline-block";
+      } else {
+        patchBtn.style.display = "none";
+      }
       renderTab();
     }
 
@@ -356,6 +397,7 @@ def render_dashboard_html() -> str:
     document.getElementById("triggerForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const msgEl = document.getElementById("triggerMsg");
+      msgEl.className = "muted";
       msgEl.textContent = "Submitting...";
       const payload = {
         repo_path: document.getElementById("fRepo").value,
@@ -370,10 +412,14 @@ def render_dashboard_html() -> str:
         body: JSON.stringify(payload),
       });
       const out = await res.json();
-      msgEl.textContent = res.ok ? `Queued run ${out.run_id}` : `Error: ${JSON.stringify(out)}`;
       if (res.ok) {
+        msgEl.className = "msg-ok";
+        msgEl.textContent = `Queued run ${out.run_id}`;
         state.selectedId = out.run_id;
         loadDashboard();
+      } else {
+        msgEl.className = "msg-error";
+        msgEl.textContent = `Error: ${out.detail || JSON.stringify(out)}`;
       }
     });
 

@@ -19,7 +19,7 @@ from diffguard.impact.selector import ImpactSelector
 from diffguard.models.pipeline import GateStatus, RunConfig
 from diffguard.pipeline.orchestrator import PipelineOrchestrator
 from diffguard.reporters.markdown import render_markdown_report
-from diffguard.server.app import create_app
+from diffguard.server.app import create_app, is_git_repo
 from diffguard.server.db import RunStore
 
 app = typer.Typer(
@@ -202,6 +202,12 @@ def serve(
     """Start DiffGuard V2.0 FastAPI + SQLite dashboard and GitHub webhook server."""
     cfg = DiffGuardConfig()
     resolved_db = (db or Path(cfg.server_db_path)).resolve()
+    cwd = Path.cwd().resolve()
+    if not is_git_repo(cwd):
+        console.print(
+            "[yellow]Warning: current directory is not a Git repository "
+            f"({cwd}). Triggered runs with repo_path='.' will be rejected.[/yellow]"
+        )
     console.print(
         Panel.fit(
             f"[bold green]DiffGuard V2.0 Server Starting[/bold green]\n"

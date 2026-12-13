@@ -25,11 +25,17 @@ flowchart LR
 
 ---
 
-## 实景效果：GitHub PR 云端自动审查
+## 实景效果：云端 PR 审查 & V2.0 独立看板
 
+### 1. GitHub PR 云端自动审查
 以下为 [PR #1](https://github.com/wanglijie050108/diffguard/pull/1) 真实触发 GitHub Actions 云端流水线的机器人报告截图：全仓 59 条测试仅选测 **1 条（缩减 98.3%）**，由 DeepSeek 自动补齐漏测分支，仅花费 **`$0.0006`** 将增量行/分支覆盖率与变异得分全部拉满至 **`100.0%`（20/20 击杀）**，同时导出 `ai_tests.patch` 供一键应用：
 
 ![DiffGuard GitHub PR Quality Gate Report](docs/assets/pr-gate-report.png)
+
+### 2. V2.0 本地/团队独立质量控制台（`diffguard serve`）
+以下为本地运行 `diffguard serve` 后的暗黑看板实景截图：聚合 KPI 指标、历史流水线列表、**`Download ai_tests.patch` 一键下载补丁**，以及 `Agent FSM Trace` 完整可观测轨迹（真实记录了 `deepseek-chat` 初稿误判 → `deepseek-reasoner` 差分鉴谎 `ORACLE_DISMISSED` → `REGENERATE_AFTER_DISMISS` 全新重生成并 `ACCEPTED` 通过的过程）：
+
+![DiffGuard V2.0 Web Console](docs/assets/dashboard-console.png)
 
 ---
 
@@ -53,8 +59,8 @@ flowchart LR
    - **无注释等价过滤 + 透明人工核验**：自动跳过 Docstring、`logger`/`print`、类型注解、`__repr__`/`__str__`，以及 `else: assert False` / `assert_never` / `AssertionError` / `NotImplementedError` 不可达分支的 `ToTrue` 假雷；支持 AI 汇报 `equivalent_mutants` 证明并在报告独立展示（绝不自动免除扣分）。
    - **安全补强与风险分级门禁**：已达 `PASS` 后的变异补强实行“只增不减”策略，失败草稿绝不反噬降级原 `PASS`；支持 `critical_path_patterns` 为高危核心目录自动抬高覆盖率与变异门槛；所有 AI 测试均须通过 3 轮 `pytest-randomly` 乱序防 Flaky 门禁。
 6. **V2.0 轻量平台与 GitHub Webhook (`server/` & `cli/`)**
-   - `diffguard run` 自动将运行指标、Agent 轨迹与变异体结果落盘至本地 SQLite WAL；
-   - `diffguard serve` 一键启动 **FastAPI + OpenAPI `/docs` + 零外部依赖网页看板 + HMAC-SHA256 校验的 GitHub PR Webhook**。
+   - `diffguard run` 自动将运行指标、Agent 轨迹、变异体结果及补丁内容落盘至本地 SQLite WAL；
+   - `diffguard serve` 一键启动 **FastAPI + OpenAPI `/docs` + 零外部依赖网页看板（含 Git 仓库防呆校验与 `ai_tests.patch` 一键下载）+ HMAC-SHA256 校验的 GitHub PR Webhook**。
 
 ---
 
