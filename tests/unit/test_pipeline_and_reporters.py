@@ -1,6 +1,7 @@
 """Unit tests for GateEvaluator, Markdown reporter, git patch exporter, and CLI."""
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -122,8 +123,9 @@ def test_cli_help_and_serve_and_select(tmp_path: Path) -> None:
 
     serve_res = runner.invoke(app, ["serve", "--help"])
     assert serve_res.exit_code == 0
-    assert "--port" in serve_res.stdout
-    assert "--db" in serve_res.stdout
+    plain_serve_help = re.sub(r"\x1b\[[0-9;]*m", "", serve_res.stdout)
+    assert "--port" in plain_serve_help
+    assert "--db" in plain_serve_help
 
     # Run `diffguard index` and `diffguard select` on a real tmp git repo
     def _git(*args: str) -> None:
