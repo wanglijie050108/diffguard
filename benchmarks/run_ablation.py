@@ -426,6 +426,7 @@ async def run_ablation_for_commit(
     budget_usd: float,
     max_mutants: int = 12,
     subject: str = "",
+    groups: tuple[str, ...] = ("G0", "G1", "G2"),
 ) -> list[AblationMetrics]:
     """Run G0 vs G1 vs G2 on one historical commit with its PR test changes reverted."""
     worktree_parent = Path(tempfile.mkdtemp(prefix="diffguard_ablate_"))
@@ -492,26 +493,30 @@ async def run_ablation_for_commit(
                     )
                     return []
 
-        g0 = await _run_g0_bare_llm(
-            wt_dir,
-            f"{commit}~1",
-            commit,
-            src_dir,
-            base_cfg,
-            baseline_targets=baseline_targets,
-            fallback_full_run=impact.fallback_full_run,
-            max_mutants=max_mutants,
-            subject=subject,
-        )
-        print(
-            f"   G0: pass={g0.executable_passed}, line_cov={g0.incremental_line_coverage:.1%}, "
-            f"mut={g0.mutation_score:.1%}, tok={g0.total_tokens}, "
-            f"${g0.total_cost_usd:.4f}, {g0.duration_ms}ms",
-            flush=True,
-        )
+        results: list[AblationMetrics] = []
+        if "G0" in groups:
+            g0 = await _run_g0_bare_llm(
+                wt_dir,
+                f"{commit}~1",
+                commit,
+                src_dir,
+                base_cfg,
+                baseline_targets=baseline_targets,
+                fallback_full_run=impact.fallback_full_run,
+                max_mutants=max_mutants,
+                subject=subject,
+            )
+            print(
+                f"   G0: pass={g0.executable_passed}, line_cov={g0.incremental_line_coverage:.1%}, "
+                f"mut={g0.mutation_score:.1%}, tok={g0.total_tokens}, "
+                f"${g0.total_cost_usd:.4f}, {g0.duration_ms}ms",
+                flush=True,
+            )
+            results.append(g0)
 
-        results = [g0]
         for group, mut_rounds, flaky_rounds in (("G1", 0, 1), ("G2", 2, 3)):
+            if group not in groups:
+                continue
             t0 = time.perf_counter()
             cfg = base_cfg.model_copy(
                 update={
@@ -624,6 +629,18 @@ def main() -> None:
     )
     parser.add_argument("--budget-usd", type=float, default=0.50, help="Budget per PR in USD")
     parser.add_argument(
+        "--commits",
+        type=str,
+        default="",
+        help="Optional comma-separated commit SHAs/prefixes to evaluate explicitly",
+    )
+    parser.add_argument(
+        "--groups",
+        type=str,
+        default="G0,G1,G2",
+        help="Comma-separated ablation groups to run (subset of G0,G1,G2)",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=Path("benchmarks/results/benchmark_output.json"),
@@ -670,10 +687,23 @@ def main() -> None:
             "Configure .env first or run --mode rts."
         )
 
-    pool_limit = max(args.limit * 4, 40)
-    commits = discover_candidate_commits(
-        resolved_repo, src_dir=args.src_dir, limit=pool_limit, require_test_changes=True
-    )
+    selected_groups = tuple(g.strip().upper() for g in args.groups.split(",") if g.strip())
+    if args.commits.strip():
+        commits = []
+        for token in args.commits.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            full_sha = _git(resolved_repo, "rev-parse", tok).strip()
+            subj = _git(resolved_repo, "log", "-1", "--format=%s", full_sha).strip()
+            commits.append((full_sha, subj))
+        target_limit = len(commits)
+    else:
+        pool_limit = max(args.limit * 4, 40)
+        commits = discover_candidate_commits(
+            resolved_repo, src_dir=args.src_dir, limit=pool_limit, require_test_changes=True
+        )
+        target_limit = args.limit
 
     def _save_checkpoint(rows: list[AblationMetrics]) -> None:
         summary = summarize_ablation(rows)
@@ -690,10 +720,10 @@ def main() -> None:
         all_rows: list[AblationMetrics] = []
         completed_commits = 0
         for idx, (sha, subj) in enumerate(commits, start=1):
-            if completed_commits >= args.limit:
+            if completed_commits >= target_limit:
                 break
             print(
-                f"[{completed_commits + 1}/{args.limit} | cand {idx}/{len(commits)}] "
+                f"[{completed_commits + 1}/{target_limit} | cand {idx}/{len(commits)}] "
                 f"Ablating {sha[:8]}: {subj}",
                 flush=True,
             )
@@ -704,6 +734,7 @@ def main() -> None:
                 budget_usd=args.budget_usd,
                 max_mutants=args.max_mutants,
                 subject=subj,
+                groups=selected_groups,
             )
             if not rows:
                 continue

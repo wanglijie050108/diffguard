@@ -166,3 +166,78 @@ uv run --no-sync python -u benchmarks/run_ablation.py `
    - 在 `0fde8db3`（内部方法重构）中，原有回归测试已达 `100.0%` 行覆盖率，**G1** 直接 `PASS`（`$0.0000`）；但有 `1` 个变异体幸存（`91.7%`），因此 **G2** 进入变异补强闭环尝试补充边界测试，生成的测试在断言内部 `assign_args` 行为时失败并触发 **`SUSPECTED_BUG_FOUND`（Test Oracle Lock）**，系统按设计拒绝篡改断言并返回 `FAIL`。
    - 在 `9016a2b6`（跨 3 个模块的重构与去循环导入）中，**G1 与 G2** 均成功合入 2 份 AI 测试（其中 G2 触发了一次 `REPAIR -> ACCEPTED` 自动修复），并将变异得分从 G0 的 `91.7%` 提升至 **`100.0%`**；但在剩余模块生成时触发了 Test Oracle Lock 并路由至 `Tier-2 deepseek-reasoner` 做 `ORACLE_REVIEW`（也导致该单提交成本集中到 `$0.1182~$0.1787`），最终门禁标记 `FAIL`。
    - 这一现象真实印证了 `ADR-004` 与 `ADR-005` 的权衡：严格不改断言与高能力 Tier-2 复核能彻底杜绝“AI 偷偷放宽断言欺骗绿灯”，但在复杂内部重构提交中会产生更高的 Tier-2 审查成本与保守拦截。
+
+---
+
+## 6. V1.0 vs V1.1 工业级强化前后实测对比验证
+
+针对真实企业工程落地的 5 项核心升级（参见 `ADR-007`），通过 [verify_v11_improvements.py](../scripts/verify_v11_improvements.py) 与 [run_ablation.py](../benchmarks/run_ablation.py) 进行了 5 组前后对照实测（原始数据落盘于 `benchmarks/results/v11_experiments.json` 与 `benchmarks/results/ablation_click_v11.json`）：
+
+```powershell
+# 实验 1~4：Docker 依赖镜像、工作区复用池、CallGraph 消歧、多包 + 类/DTO 切片真 LLM 实测
+uv run --no-sync python -u scripts/verify_v11_improvements.py
+
+# 实验 5：同一批 pallets/click 5 个历史提交 V1.1 版 G1/G2 正面对照
+uv run --no-sync python -u benchmarks/run_ablation.py `
+  --repo benchmarks/repos/click `
+  --src-dir src/click `
+  --mode ablation `
+  --commits 0fde8db3,9016a2b6,7e2545f4,34e513b4,88477208 `
+  --groups G1,G2 `
+  --max-mutants 12 `
+  --budget-usd 0.30 `
+  --output benchmarks/results/ablation_click_v11.json
+```
+
+### 6.1 实验 1：Docker 依赖与包元数据自动分层缓存（`DockerSandboxRunner`, `network_disabled=True`）
+
+| 测试工程 | V1.0 裸镜像结果 | V1.1 冷构建 + 离线执行 | V1.1 热缓存复用启动 |
+| :--- | :--- | :--- | :--- |
+| **含 PyPI 依赖 `six>=1.16` + `dg-sample==0.2.0`** | ❌ `exit=2`（`collection failure`，缺 `six` 与元数据） | ✅ **`exit=0`** (`1/1 passed`，构建+启动 `8,009ms`，执行 `1,069ms`) | ✅ **`exit=0`**（`start=298ms`，**提速 26.9x**） |
+| **`pallets/click` `tests/test_basic.py` (120 用例)** | ✅ `exit=0` (`120/120 passed`, `2,683ms`) | ✅ **`exit=0`**（过滤非测试 linter 后冷构建 `5,029ms`，执行 `1,892ms`） | ✅ **`exit=0`**（`start=295ms`，**提速 17.0x**） |
+
+### 6.2 实验 2：工作区复用池 vs 每次整库硬拷贝（`pallets/click` `179` 文件，16 次并发沙箱运行，4 Workers）
+
+| 方案 | 整库拷贝次数 | 累计拷贝文件数 | 累计纯拷贝 I/O 耗时 (ms) | 总墙钟耗时 (ms) | 用例通过 |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **V1.0 每次独立复制 (`_copy_repo_tree`)** | 16 | 2,864 | 3,469 | 8,349 | ✅ (16/16) |
+| **V1.1 `_WorkspacePool` (4 槽单文件还原)** | **4 (-75.0%)** | **716 (-75.0%)** | **777 (4.46x 更低)** | **7,104 (`1.18x`)** | ✅ (16/16) |
+
+> **说明**：`pallets/click` 仓库仅 `179` 个文件，总墙钟时间主要消耗在 `16` 次 `pytest` 解释器冷启动；但纯拷贝 I/O 耗时实测已降低 **4.46 倍（`3,469ms -> 777ms`）**，在数千文件规模的业务仓库中收益会成倍放大。
+
+### 6.3 实验 3：Import 作用域静态 Call Graph & 内置方法降噪（`pallets/click`, 2,057 节点）
+
+- **全仓调用边规模**：从 V1.0 的 **`9,699` 条边** 裁剪至 V1.1 的 **`6,292` 条边（消除 `35.13%` 噪音边）**。
+- **`src/click/` 符号平均静态误选测试数（313 个有命中符号）**：从 **`166.2` 条** 降至 **`108.6` 条（`-34.7%`）**。
+- **典型高频同名噪音降幅样本**：
+
+| 源码符号 | V1.0 静态误选数 | V1.1 静态误选数 | 消歧/降噪幅度 |
+| :--- | ---: | ---: | :---: |
+| `src/click/testing.py::BytesIOCopy.flush` | 464 | **9** | **-98.1%** |
+| `src/click/_termui_impl.py::_PagerWriter.flush` | 464 | **38** | **-91.8%** |
+| `src/click/_termui_impl.py::_PagerWriter.write` | 451 | **28** | **-93.8%** |
+| `src/click/_winconsole.py::_WindowsConsoleWriter.write` | 451 | **35** | **-92.2%** |
+| `src/click/termui.py::prompt` | 418 | **5** | **-98.8%** |
+
+### 6.4 实验 4：多包 `utils.py` 防重名 + 所属类 `__init__`/DTO/夹具切片（真 LLM 实测）
+
+模拟同一 PR 同时修改 `src/auth/utils.py`、`src/pay/utils.py` 与 `src/orders/service.py::OrderService.checkout(req: CheckoutRequest)`（依赖未修改的 `OrderService.__init__(merchant_code, surcharge_cents)` 与跨文件 `@dataclass CheckoutRequest`、`conftest.py` 夹具）：
+
+| 对比维度 | V1.0（仅方法体 + stem 命名） | V1.1（类骨架/DTO/夹具切片 + 包路径命名） |
+| :--- | :---: | :---: |
+| **生成测试保留数 / 目标模块数** | `2 / 3`（`auth/utils` 与 `pay/utils` **撞名覆盖 `1` 份**） | **`3 / 3`**（`auth_utils` / `pay_utils` / `orders_service`，**0 碰撞**） |
+| **增量行覆盖率** | `68.75%` | **`100.0%`**（+31.25 pct） |
+| **门禁结果 & 成本** | 覆盖不足 | **`PASS`**（0 轮返工，`3,373` tokens / `$0.001135`） |
+
+### 6.5 实验 5：`pallets/click` 同批 5 提交 G1/G2 复测（V1.0 vs V1.1）
+
+| 指标 | V1.0 (G1 / G2) | V1.1 (G1 / G2) | 变化说明 |
+| :--- | :---: | :---: | :--- |
+| **G1+G2 误报 Oracle-Lock 拦截总数** | **3 次** (`9016a2b6` G1/G2 + `0fde8db3` G2) | **0 次** (`0/5` + `0/5`) | **误报拦截清零（-100%）** |
+| **G1 平均成本 / 平均耗时** | `$0.0360` / `49,882ms` | **`$0.0168` (-53.3%)** / **`39,497ms` (-20.8%)** | 差分鉴谎大幅压减 Tier-2 开销与耗时 |
+| **G2 门禁通过率** | `60.0%` (3/5) | **`80.0%`** (4/5, **+20 pct**) | `0fde8db3` 与 `9016a2b6` 均转绿 |
+
+**逐提交亮点与如实短板记录**：
+1. **`0fde8db3`（G2 质与态双提升）**：V1.0 G2 因 AI 误解内部 `assign_args` 误报 `FAIL`（变异得分 `91.7%`）；V1.1 G2 不仅通过（`PASS`），还在增强上下文帮助下成功击杀幸存变异体，将变异得分从 **`91.7%` 提升至 `100.0%`**（`GENERATE_DRAFT -> ACCEPTED -> MUTATION_GUIDED_GEN`）。
+2. **`9016a2b6`（G1/G2 双双转绿降本）**：V1.0 G1 与 G2 均因剩余模块误报 Oracle Lock 失败（耗时 `140.3s` / `129.4s`，成本 `$0.1787` / `$0.1182`）；V1.1 下 G1 与 G2 **全部转为 `PASS`**，单提交成本分别降至 **`$0.0388`（-78.3%）** 与 **`$0.0269`（-77.2%）**，耗时缩短 **`41.0%` / `34.4%`**。
+3. **如实暴露的新短板（`7e2545f4`）**：本次 V1.1 复测中 `deepseek-chat` 在 `7e2545f4` 上产出的初稿出现断言误判，V1.1 差分鉴谎正确将其判定为 `ORACLE_DISMISSED` 并安全丢弃（未误报 Source Bug）；但由于当前状态机在 `ORACLE_DISMISSED` 后直接终止而不是携带“非 Bug 反馈”重生成一次，导致该提交退回至基线低变异得分 `12.5%` 而触发变异门槛 `FAIL`（而 V1.0 那次恰好首次采样直接命中）。这一发现指明了下一阶段的直接优化方向：对 `ORACLE_DISMISSED` 增加 1 轮带修正提示的重新生成机会。

@@ -20,7 +20,45 @@ _MANIFEST_FILES = (
     "requirements-dev.txt",
     "requirements-test.txt",
 )
-_TEST_GROUP_NAMES = frozenset({"test", "tests", "testing", "dev"})
+_PRIMARY_TEST_GROUPS = frozenset({"test", "tests", "testing"})
+_IGNORED_DEV_TOOLS = frozenset(
+    {
+        "ruff",
+        "mypy",
+        "pyright",
+        "black",
+        "flake8",
+        "isort",
+        "pre_commit",
+        "pre_commit_uv",
+        "tox",
+        "tox_uv",
+        "nox",
+        "sphinx",
+        "myst_parser",
+        "sphinx_tabs",
+        "sphinx_autobuild",
+        "pallets_sphinx_themes",
+        "sphinxcontrib_log_cabinet",
+    }
+)
+_PREINSTALLED_SANDBOX_PKGS = frozenset({"pytest", "pytest_cov", "pytest_randomly", "coverage"})
+
+
+def _should_include_spec(spec: str) -> bool:
+    core = spec.split(";", 1)[0].strip()
+    if not core:
+        return False
+    match = re.match(r"^([A-Za-z0-9._-]+)", core)
+    if not match:
+        return True
+    pkg = _normalize_dist_name(match.group(1))
+    if pkg in _IGNORED_DEV_TOOLS:
+        return False
+    has_pin = any(op in core for op in ("==", ">=", "<=", "~=", "!=", "<", ">", "@"))
+    if pkg in _PREINSTALLED_SANDBOX_PKGS and not has_pin:
+        return False
+    return True
 
 
 def _parse_requirements_file(path: Path) -> list[str]:
@@ -79,15 +117,27 @@ def compute_dependency_fingerprint(
             data = {}
 
         project = data.get("project", {})
+        opt_deps = project.get("optional-dependencies", {}) if isinstance(project, dict) else {}
+        dep_groups = data.get("dependency-groups", {})
+
+        has_primary_test_group = any(
+            isinstance(grp, str) and grp.lower() in _PRIMARY_TEST_GROUPS
+            for mapping in (opt_deps, dep_groups)
+            if isinstance(mapping, dict)
+            for grp in mapping
+        )
+        allowed_groups = (
+            _PRIMARY_TEST_GROUPS if has_primary_test_group else (*_PRIMARY_TEST_GROUPS, "dev")
+        )
+
         if isinstance(project, dict):
             raw_deps = project.get("dependencies", [])
             if isinstance(raw_deps, list):
                 specs.extend(str(item).strip() for item in raw_deps if str(item).strip())
 
-            opt_deps = project.get("optional-dependencies", {})
             if isinstance(opt_deps, dict):
                 for group, items in opt_deps.items():
-                    if group.lower() in _TEST_GROUP_NAMES and isinstance(items, list):
+                    if str(group).lower() in allowed_groups and isinstance(items, list):
                         specs.extend(str(item).strip() for item in items if str(item).strip())
 
             proj_name = project.get("name")
@@ -96,10 +146,9 @@ def compute_dependency_fingerprint(
                 proj_ver = str(raw_ver).strip() if isinstance(raw_ver, str) else "0.0.0"
                 pkg_meta = (proj_name.strip(), proj_ver or "0.0.0")
 
-        dep_groups = data.get("dependency-groups", {})
         if isinstance(dep_groups, dict):
             for group, items in dep_groups.items():
-                if group.lower() in _TEST_GROUP_NAMES and isinstance(items, list):
+                if str(group).lower() in allowed_groups and isinstance(items, list):
                     for item in items:
                         if isinstance(item, str) and item.strip():
                             specs.append(item.strip())
@@ -109,7 +158,7 @@ def compute_dependency_fingerprint(
         if req_file.is_file():
             specs.extend(_parse_requirements_file(req_file))
 
-    dedup_specs = list(dict.fromkeys(specs))
+    dedup_specs = [s for s in dict.fromkeys(specs) if _should_include_spec(s)]
     for manifest in present_manifests:
         hasher.update(manifest.name.encode("utf-8"))
         try:
