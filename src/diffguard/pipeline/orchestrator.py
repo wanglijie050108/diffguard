@@ -187,13 +187,15 @@ class PipelineOrchestrator:
             # 5. Diff-Level Incremental AST Mutation Testing
             generator = MutantGenerator(include_v15=effective_config.mutation_include_v15)
             mutants, skipped_eq = generator.generate_for_diffs(repo_path, file_diffs)
+            if effective_config.max_mutants_per_run > 0:
+                mutants = mutants[: effective_config.max_mutants_per_run]
             mutant_runner = MutantRunner(config=effective_config)
 
             if mutants:
                 mutation_summary = mutant_runner.run(
                     mutants=mutants,
                     sandbox=sandbox,
-                    selected_tests=impact.selected_tests,
+                    selected_tests=baseline_targets,
                     extra_test_files=candidate_tests if candidate_tests else None,
                     skipped_equivalent_count=skipped_eq,
                 )
@@ -271,7 +273,7 @@ class PipelineOrchestrator:
                         mutation_summary = mutant_runner.run(
                             mutants=mutants,
                             sandbox=sandbox,
-                            selected_tests=impact.selected_tests,
+                            selected_tests=baseline_targets,
                             extra_test_files=candidate_tests if candidate_tests else None,
                             skipped_equivalent_count=skipped_eq,
                         )
@@ -296,7 +298,11 @@ class PipelineOrchestrator:
 
             # 8. Final incremental coverage with accepted AI tests included
             if accepted_tests:
-                final_targets = list(baseline_targets or []) + list(accepted_tests.keys())
+                final_targets: list[str] | None = (
+                    None
+                    if (baseline_targets is None and impact.fallback_full_run)
+                    else list(baseline_targets or []) + list(accepted_tests.keys())
+                )
                 final_out = sandbox.run_pytest(
                     tests=final_targets,
                     extra_files=accepted_tests,

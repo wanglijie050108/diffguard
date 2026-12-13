@@ -58,6 +58,7 @@ class DiffGuardConfig(BaseSettings):
     # --- 增量变异与反 Flaky 配置 ---
     mutation_workers: int = Field(default=4, ge=1)
     mutation_include_v15: bool = True
+    max_mutants_per_run: int = Field(default=0, ge=0)
     flaky_rounds: int = Field(default=3, ge=1)
     flaky_seeds: list[int] = Field(default_factory=lambda: [101, 202, 303])
 

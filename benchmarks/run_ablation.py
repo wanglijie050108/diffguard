@@ -85,6 +85,9 @@ class AblationMetrics:
     total_tokens: int
     total_cost_usd: float
     duration_ms: int
+    subject: str = ""
+    ai_tests_accepted: int = 0
+    notes: str = ""
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -113,7 +116,7 @@ def discover_candidate_commits(
         "log",
         "--no-merges",
         "-n",
-        "100",
+        "150",
         "--pretty=format:%H%x09%s",
         "--",
         src_dir,
@@ -296,6 +299,10 @@ async def _run_g0_bare_llm(
     head_ref: str,
     src_dir: str,
     cfg: DiffGuardConfig,
+    baseline_targets: list[str] | None = None,
+    fallback_full_run: bool = True,
+    max_mutants: int = 12,
+    subject: str = "",
 ) -> AblationMetrics:
     """G0 Baseline: raw modified file source -> single LLM call, no AST slicing/repair/mutation."""
     t0 = time.perf_counter()
@@ -312,6 +319,7 @@ async def _run_g0_bare_llm(
     generated_tests: dict[str, str] = {}
     tokens = 0
     cost = 0.0
+    notes_parts: list[str] = []
 
     for fd in target_diffs[:2]:
         src_file = wt_dir / fd.file_path
@@ -323,41 +331,66 @@ async def _run_g0_bare_llm(
             'Return JSON: {"test_code": "...", "explanation": "..."}.\n\n'
             f"```python\n{raw_src}\n```"
         )
-        resp = await llm.complete_json(SYSTEM_PROMPT_TEST_GEN, prompt, cfg.tier1_model)
-        tokens += resp.prompt_tokens + resp.completion_tokens
-        cost += resp.estimated_cost_usd
         try:
+            resp = await llm.complete_json(SYSTEM_PROMPT_TEST_GEN, prompt, cfg.tier1_model)
+            tokens += resp.prompt_tokens + resp.completion_tokens
+            cost += resp.estimated_cost_usd
             payload = GeneratedTestPayload.model_validate_json(extract_json_object(resp.content))
             generated_tests[f"tests/test_g0_{Path(fd.file_path).stem}.py"] = payload.test_code
-        except Exception:
-            pass
+        except Exception as exc:
+            notes_parts.append(f"gen_err({fd.file_path}): {str(exc)[:100]}")
 
     executable_passed = False
     inc_line = 0.0
     inc_branch = 0.0
-    mut_score = 0.0
+    mut_score = 1.0
 
     with LocalSandboxRunner(wt_dir, cfg) as sandbox:
         if generated_tests:
-            out = sandbox.run_pytest(
+            gen_out = sandbox.run_pytest(
                 tests=list(generated_tests.keys()),
                 extra_files=generated_tests,
+                collect_coverage=False,
+            )
+            executable_passed = gen_out.result.exit_code == 0 and not gen_out.result.timed_out
+            if not executable_passed:
+                err_msg = (
+                    gen_out.raw_failures[0].get("message", "")
+                    if gen_out.raw_failures
+                    else f"exit={gen_out.result.exit_code}"
+                )
+                notes_parts.append(f"pytest_fail: {err_msg[:120]}")
+
+        extra_for_eval = generated_tests if executable_passed else None
+        cov_targets: list[str] | None
+        if baseline_targets is None and fallback_full_run:
+            cov_targets = None
+        else:
+            cov_targets = list(baseline_targets or []) + (
+                list(generated_tests.keys()) if executable_passed else []
+            )
+
+        if cov_targets is None or cov_targets:
+            cov_out = sandbox.run_pytest(
+                tests=cov_targets,
+                extra_files=extra_for_eval,
                 collect_coverage=True,
                 cov_target=src_dir,
             )
-            executable_passed = out.result.exit_code == 0
-            if out.coverage_data_path:
-                inc = compute_incremental_coverage(out.coverage_data_path, wt_dir, file_diffs)
+            if cov_out.coverage_data_path:
+                inc = compute_incremental_coverage(cov_out.coverage_data_path, wt_dir, file_diffs)
                 inc_line = inc.line_coverage
                 inc_branch = inc.branch_coverage
 
         gen = MutantGenerator(include_v15=False)
         mutants, skipped = gen.generate_for_diffs(wt_dir, file_diffs)
+        mutants = mutants[:max_mutants]
         if mutants:
             summary = MutantRunner(cfg).run(
-                mutants[:20],
+                mutants,
                 sandbox,
-                extra_test_files=generated_tests if executable_passed else None,
+                selected_tests=baseline_targets,
+                extra_test_files=extra_for_eval,
                 skipped_equivalent_count=skipped,
             )
             mut_score = summary.mutation_score
@@ -365,7 +398,7 @@ async def _run_g0_bare_llm(
     return AblationMetrics(
         group="G0",
         repo_name=wt_dir.name,
-        base_ref=base_ref[:8],
+        base_ref=f"{head_ref[:8]}~1",
         head_ref=head_ref[:8],
         gate_status="PASS" if executable_passed else "FAIL",
         executable_passed=executable_passed,
@@ -380,6 +413,9 @@ async def _run_g0_bare_llm(
         total_tokens=tokens,
         total_cost_usd=round(cost, 6),
         duration_ms=int((time.perf_counter() - t0) * 1000),
+        subject=subject[:72],
+        ai_tests_accepted=len(generated_tests) if executable_passed else 0,
+        notes=" | ".join(notes_parts),
     )
 
 
@@ -388,6 +424,8 @@ async def run_ablation_for_commit(
     commit: str,
     src_dir: str,
     budget_usd: float,
+    max_mutants: int = 12,
+    subject: str = "",
 ) -> list[AblationMetrics]:
     """Run G0 vs G1 vs G2 on one historical commit with its PR test changes reverted."""
     worktree_parent = Path(tempfile.mkdtemp(prefix="diffguard_ablate_"))
@@ -395,8 +433,9 @@ async def run_ablation_for_commit(
 
     try:
         _git(repo_path, "worktree", "add", "--detach", str(wt_dir), f"{commit}~1")
-        CallGraphEngine().build(wt_dir)
-        CoverageMapIndex.run_and_build(wt_dir, src_dir=src_dir)
+        cg = CallGraphEngine()
+        cg.build(wt_dir)
+        cov_idx = CoverageMapIndex.run_and_build(wt_dir, src_dir=src_dir)
 
         # Checkout target commit, then revert ONLY `tests/` files to commit~1
         _git(wt_dir, "checkout", "--detach", commit)
@@ -420,13 +459,56 @@ async def run_ablation_for_commit(
                 if target.exists():
                     target.unlink()
 
+        diff_text = run_git_diff(wt_dir, base=f"{commit}~1", head=commit)
+        file_diffs = enrich_file_diffs(wt_dir, parse_diff_text(diff_text))
+        cg.build(wt_dir)
+        impact = ImpactSelector(call_graph=cg, coverage_index=cov_idx).select(
+            wt_dir, file_diffs, head_ref=commit
+        )
+        baseline_targets = (
+            impact.selected_tests
+            if (impact.selected_tests and not impact.fallback_full_run)
+            else None
+        )
+
         base_cfg = DiffGuardConfig(
             sandbox_mode="local",
             src_dir=src_dir,
             max_cost_usd_per_pr=budget_usd,
             mutation_include_v15=False,
+            enable_prompt_cache=False,
+            max_mutants_per_run=max_mutants,
         )
-        g0 = await _run_g0_bare_llm(wt_dir, f"{commit}~1", commit, src_dir, base_cfg)
+
+        # Skip breaking commits where reverted commit~1 tests already fail on commit
+        if impact.fallback_full_run or impact.selected_tests:
+            with LocalSandboxRunner(wt_dir, base_cfg) as pre_sandbox:
+                pre_out = pre_sandbox.run_pytest(tests=baseline_targets)
+                if pre_out.result.exit_code != 0 and pre_out.result.exit_code != 5:
+                    print(
+                        f"   [SKIP] {commit[:8]}: reverted baseline fails "
+                        f"(exit={pre_out.result.exit_code}); skipping breaking change.",
+                        flush=True,
+                    )
+                    return []
+
+        g0 = await _run_g0_bare_llm(
+            wt_dir,
+            f"{commit}~1",
+            commit,
+            src_dir,
+            base_cfg,
+            baseline_targets=baseline_targets,
+            fallback_full_run=impact.fallback_full_run,
+            max_mutants=max_mutants,
+            subject=subject,
+        )
+        print(
+            f"   G0: pass={g0.executable_passed}, line_cov={g0.incremental_line_coverage:.1%}, "
+            f"mut={g0.mutation_score:.1%}, tok={g0.total_tokens}, "
+            f"${g0.total_cost_usd:.4f}, {g0.duration_ms}ms",
+            flush=True,
+        )
 
         results = [g0]
         for group, mut_rounds, flaky_rounds in (("G1", 0, 1), ("G2", 2, 3)):
@@ -447,26 +529,48 @@ async def run_ablation_for_commit(
                 )
             )
             mut_score = verdict.mutation_summary.mutation_score if verdict.mutation_summary else 1.0
-            results.append(
-                AblationMetrics(
-                    group=group,
-                    repo_name=repo_path.name,
-                    base_ref=f"{commit}~1"[:10],
-                    head_ref=commit[:8],
-                    gate_status=verdict.status.value,
-                    executable_passed=verdict.status.value != "FAIL",
-                    rts_selected=len(verdict.impact.selected_tests),
-                    rts_total=verdict.impact.total_tests_in_repo,
-                    rts_reduction_ratio=verdict.impact.reduction_ratio,
-                    incremental_line_coverage=verdict.incremental_line_coverage,
-                    incremental_branch_coverage=verdict.incremental_branch_coverage,
-                    mutation_score=mut_score,
-                    flaky_rejected_count=verdict.flaky_rejected_count,
-                    suspected_bugs_count=len(verdict.suspected_bugs),
-                    total_tokens=verdict.total_tokens,
-                    total_cost_usd=verdict.total_cost_usd,
-                    duration_ms=int((time.perf_counter() - t0) * 1000),
+            accepted_cnt = max(
+                0,
+                sum(1 for t in verdict.traces if t.state == "ACCEPTED")
+                - verdict.flaky_rejected_count,
+            )
+            trace_note = " -> ".join(t.state for t in verdict.traces)
+            if verdict.suspected_bugs:
+                trace_note = (
+                    f"{trace_note} | oracle_locks={len(verdict.suspected_bugs)}"
+                    if trace_note
+                    else f"oracle_locks={len(verdict.suspected_bugs)}"
                 )
+
+            metric = AblationMetrics(
+                group=group,
+                repo_name=repo_path.name,
+                base_ref=f"{commit[:8]}~1",
+                head_ref=commit[:8],
+                gate_status=verdict.status.value,
+                executable_passed=verdict.status.value != "FAIL",
+                rts_selected=len(verdict.impact.selected_tests),
+                rts_total=verdict.impact.total_tests_in_repo,
+                rts_reduction_ratio=verdict.impact.reduction_ratio,
+                incremental_line_coverage=verdict.incremental_line_coverage,
+                incremental_branch_coverage=verdict.incremental_branch_coverage,
+                mutation_score=mut_score,
+                flaky_rejected_count=verdict.flaky_rejected_count,
+                suspected_bugs_count=len(verdict.suspected_bugs),
+                total_tokens=verdict.total_tokens,
+                total_cost_usd=verdict.total_cost_usd,
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                subject=subject[:72],
+                ai_tests_accepted=accepted_cnt,
+                notes=trace_note,
+            )
+            results.append(metric)
+            print(
+                f"   {group}: gate={metric.gate_status}, pass={metric.executable_passed}, "
+                f"line_cov={metric.incremental_line_coverage:.1%}, "
+                f"mut={metric.mutation_score:.1%}, tok={metric.total_tokens}, "
+                f"${metric.total_cost_usd:.4f}, {metric.duration_ms}ms",
+                flush=True,
             )
         return results
     finally:
@@ -566,30 +670,50 @@ def main() -> None:
             "Configure .env first or run --mode rts."
         )
 
+    pool_limit = max(args.limit * 4, 40)
     commits = discover_candidate_commits(
-        resolved_repo, src_dir=args.src_dir, limit=args.limit, require_test_changes=True
+        resolved_repo, src_dir=args.src_dir, limit=pool_limit, require_test_changes=True
     )
+
+    def _save_checkpoint(rows: list[AblationMetrics]) -> None:
+        summary = summarize_ablation(rows)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            json.dumps(
+                {"summary": summary, "records": [asdict(r) for r in rows]},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     async def _run_ablation() -> list[AblationMetrics]:
         all_rows: list[AblationMetrics] = []
+        completed_commits = 0
         for idx, (sha, subj) in enumerate(commits, start=1):
-            print(f"[{idx}/{len(commits)}] Ablating {sha[:8]}: {subj}", flush=True)
-            rows = await run_ablation_for_commit(
-                resolved_repo, sha, src_dir=args.src_dir, budget_usd=args.budget_usd
+            if completed_commits >= args.limit:
+                break
+            print(
+                f"[{completed_commits + 1}/{args.limit} | cand {idx}/{len(commits)}] "
+                f"Ablating {sha[:8]}: {subj}",
+                flush=True,
             )
+            rows = await run_ablation_for_commit(
+                resolved_repo,
+                sha,
+                src_dir=args.src_dir,
+                budget_usd=args.budget_usd,
+                max_mutants=args.max_mutants,
+                subject=subj,
+            )
+            if not rows:
+                continue
             all_rows.extend(rows)
+            completed_commits += 1
+            _save_checkpoint(all_rows)
         return all_rows
 
     ablation_rows = asyncio.run(_run_ablation())
-    summary = summarize_ablation(ablation_rows)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(
-        json.dumps(
-            {"summary": summary, "records": [asdict(r) for r in ablation_rows]},
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    _save_checkpoint(ablation_rows)
     print(f"Saved G0/G1/G2 ablation results to {args.output}")
 
 

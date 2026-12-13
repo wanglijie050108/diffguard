@@ -1,10 +1,13 @@
 """Unit tests for GateEvaluator, Markdown reporter, git patch exporter, and CLI."""
 
+import json
 import subprocess
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
+from diffguard.agent import BaseLLMClient, LLMResponse
 from diffguard.cli.main import app
 from diffguard.config import DiffGuardConfig
 from diffguard.models import (
@@ -16,8 +19,9 @@ from diffguard.models import (
     Mutant,
     MutantStatus,
     MutationSummary,
+    RunConfig,
 )
-from diffguard.pipeline import GateEvaluator
+from diffguard.pipeline import GateEvaluator, PipelineOrchestrator
 from diffguard.reporters import export_test_patch, render_markdown_report
 
 
@@ -160,3 +164,98 @@ def test_cli_help_and_serve_and_select(tmp_path: Path) -> None:
     )
     assert sel_res.exit_code == 0
     assert out_json.is_file()
+
+
+class _FixedLLM(BaseLLMClient):
+    def __init__(self, payloads: list[str]) -> None:
+        self._payloads = list(payloads)
+
+    async def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: str,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        content = self._payloads.pop(0) if self._payloads else '{"test_code":"","explanation":""}'
+        return LLMResponse(
+            content=content,
+            model=model,
+            prompt_tokens=10,
+            completion_tokens=10,
+            estimated_cost_usd=0.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_caps_mutants_and_preserves_full_discovery_on_fallback(
+    tmp_path: Path,
+) -> None:
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    _git("init")
+    _git("config", "user.email", "t@e.com")
+    _git("config", "user.name", "T")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src" / "calc.py").write_text(
+        "def base_fn(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from src.calc import base_fn\n"
+        "def test_base():\n"
+        "    assert base_fn(1) == 2\n"
+        "    assert base_fn(0) == -1\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "base")
+
+    # Touch src/__init__.py (forces fallback_full_run=True) and add multi-branch function
+    (tmp_path / "src" / "__init__.py").write_text("FLAG = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "calc.py").write_text(
+        "def base_fn(x: int) -> int:\n"
+        "    if x > 0 and x < 10:\n"
+        "        return x + 1\n"
+        "    return x - 1\n\n"
+        "def new_fn(y: int) -> int:\n"
+        "    if y >= 5:\n"
+        "        return y * 2\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "pr")
+
+    # AI only tests new_fn; base_fn is covered ONLY by existing test_calc.py during full discovery
+    ai_payload = json.dumps(
+        {
+            "test_code": (
+                "from src.calc import new_fn\n\n"
+                "def test_new_fn():\n"
+                "    assert new_fn(5) == 10\n"
+                "    assert new_fn(4) == 0\n"
+            ),
+            "explanation": "covers new_fn",
+        }
+    )
+    cfg = DiffGuardConfig(
+        sandbox_mode="local",
+        max_mutants_per_run=2,
+        max_mutation_rounds=0,
+        flaky_rounds=1,
+        mutation_include_v15=False,
+        mutation_workers=1,
+    )
+    verdict = await PipelineOrchestrator(
+        config=cfg,
+        llm_client=_FixedLLM([ai_payload, ai_payload]),
+    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD"))
+
+    assert verdict.impact.fallback_full_run is True
+    assert verdict.mutation_summary is not None
+    assert verdict.mutation_summary.total_generated == 2
+    # Full discovery in step 8 includes test_calc.py covering base_fn + AI test covering new_fn
+    assert verdict.incremental_line_coverage == 1.0

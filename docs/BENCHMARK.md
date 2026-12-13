@@ -1,6 +1,6 @@
 # DiffGuard Benchmark & Ablation Report
 
-本文档记录 `DiffGuard` 在真实开源靶场仓库 **`pallets/click`** 上的实测基准数据（所有数据均直接由 [run_ablation.py](../benchmarks/run_ablation.py) 采集并落盘于 `benchmarks/results/rts_click.json`，无任何人工编造或外推数值）。
+本文档记录 `DiffGuard` 在真实开源靶场仓库 **`pallets/click`** 上的实测基准数据（所有数据均直接由 [run_ablation.py](../benchmarks/run_ablation.py) 与 [verify_llm_live.py](../scripts/verify_llm_live.py) 实测采集，落盘于 `benchmarks/results/rts_click.json` 与 `benchmarks/results/ablation_click.json`，无任何人工编造或外推数值）。
 
 ---
 
@@ -103,27 +103,66 @@
 
 ---
 
-## 5. G0 vs G1 vs G2 消融实验（需配置真实大模型 API Key）
+## 5. 真实大模型端到端联调与 G0 vs G1 vs G2 消融实验
 
-> [!NOTE]
-> 当前仓库 `.env` 尚未配置 `DIFFGUARD_LLM_API_KEY`，为严格保证实验数据客观真实，**本节未填写任何模拟或估算数值**。配置好 Key 后运行下方一条命令即可在真实 `pallets/click` 历史 PR（回退其 `tests/` 变更）上自动跑出 `G0 / G1 / G2` 对比数据：
+### 5.1 单次真实大模型 + Docker 沙箱全链路联调
+
+通过 [verify_llm_live.py](../scripts/verify_llm_live.py) 连接真实大模型（`tier1=deepseek-chat`、`tier2=deepseek-reasoner`）及 Docker 安全沙箱（`sandbox_mode="auto"` -> `diffguard-sandbox:latest`）验证完整 PR 门禁流程：
 
 ```powershell
-# 1. 验证单次真 LLM 联调
-uv run python scripts/verify_llm_live.py
+uv run --no-sync python -u scripts/verify_llm_live.py
+```
 
-# 2. 在 pallets/click 上运行 G0 vs G1 vs G2 消融实验（建议 15~20 个 PR）
-uv run python benchmarks/run_ablation.py `
+- **门禁结果**：`PASS`（耗时 `24s`）
+- **增量覆盖率**：行覆盖率 `100.0%`、分支覆盖率 `100.0%`
+- **增量变异得分**：`100.0% (9/9)`
+- **大模型消耗**：`2,085` tokens（约 `$0.0005`）
+- **状态机轨迹**：`['GENERATE_DRAFT', 'ACCEPTED']`（0 残留 Docker 容器）
+
+---
+
+### 5.2 `pallets/click` 真实历史 PR 消融实验（G0 vs G1 vs G2，5 样本）
+
+**实验配置与复现命令**：
+- **模型路由**：Tier-1 = `deepseek-chat`，Tier-2 = `deepseek-reasoner`（实验关闭 Prompt Cache：`enable_prompt_cache=False`，单 PR 预算上限 `$0.30`，单次变异体上限 `12`，`sandbox_mode=local`）
+- **样本筛选策略**：在 `pallets/click` 历史非合并提交中依次检查修改 `src/click` 且伴随 `tests/` 变更的提交，在独立 `git worktree` 中将 `tests/` 回退到 `commit~1`；扫描前 `12` 个候选提交，自动跳过 `7` 个因删除/破坏旧 API 导致 `commit~1` 原有用例即失败的提交，在 **`5` 个基线可跑通的历史 PR** 上完成对照（完整原始结果见 `benchmarks/results/ablation_click.json`）：
+
+```powershell
+uv run --no-sync python -u benchmarks/run_ablation.py `
   --repo benchmarks/repos/click `
   --src-dir src/click `
   --mode ablation `
-  --limit 15 `
+  --limit 5 `
+  --max-mutants 12 `
   --budget-usd 0.30 `
   --output benchmarks/results/ablation_click.json
 ```
 
-| 实验组 | 策略配置 | 一次可执行通过率 | 增量行覆盖率 (Mean / P90) | 变异得分 (Mean / P90) | 平均 Token / 成本 | 平均耗时 (ms) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **G0 (Baseline)** | 裸调 LLM（原文件源码 + 通用 Prompt，无裁剪/自愈/变异） | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
-| **G1 (受控自愈组)** | AST 分层裁剪 + 风格对齐 + 沙箱分级自愈（无变异闭环） | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
-| **G2 (完整系统)** | G1 + Diff 增量变异 + 幸存变异反馈 + 3 轮乱序反 Flaky | *待实测* | *待实测* | *待实测* | *待实测* | *待实测* |
+#### 汇总对比表（Mean / P90）
+
+| 实验组 | 策略配置 | 可执行 / 门禁通过率 | 增量行覆盖率 (Mean / P90) | 变异得分 (Mean / P90) | 平均 Token / 成本 | 平均耗时 (ms) |
+| :--- | :--- | :---: | :---: | :---: | :---: | ---: |
+| **G0 (Baseline)** | 裸调 LLM（截断源码直接提问，无 AST 裁剪 / 自愈 / 变异） | **20.0%** (1/5) | `97.81%` / `100.00%` | `79.17%` / `100.00%` | `8,520.8` / `$0.0037` | 39,307 |
+| **G1 (受控自愈组)** | 动静 RTS + AST 分层裁剪 + 受控修复 + Test Oracle 锁（无变异闭环） | **80.0%** (4/5) | **`99.81%`** / `100.00%` | **`98.33%`** / `100.00%` | **`7,785.2`** / `$0.0360` | 49,882 |
+| **G2 (完整系统)** | G1 + 增量 AST 变异闭环 + 3 轮乱序反 Flaky Guard | **60.0%** (3/5) | **`99.81%`** / `100.00%` | **`98.33%`** / `100.00%` | `9,768.0` / `$0.0283` | 51,953 |
+
+#### 逐提交明细表
+
+| Commit | 提交摘要 | G0 (通过 / 覆盖 / 变异 / 成本) | G1 (门禁 / 覆盖 / 变异 / 成本) | G2 (门禁 / 覆盖 / 变异 / 成本) |
+| :--- | :--- | :--- | :--- | :--- |
+| `0fde8db3` | `Factor out assign_args.` | ❌ / `100.0%` / `91.7%` / `$0.0053` | ✅ `PASS` / `100.0%` / `91.7%` / `$0.0000` | ❌ `FAIL` / `100.0%` / `91.7%` / `$0.0223` |
+| `9016a2b6` | `Factor command parser into function...` | ❌ / `99.1%` / `91.7%` / `$0.0022` | ❌ `FAIL` / `99.1%` / `100.0%` / `$0.1787` | ❌ `FAIL` / `99.1%` / `100.0%` / `$0.1182` |
+| `7e2545f4` | `Fix name clash after normalization...` | ❌ / `90.0%` / `12.5%` / `$0.0053` | ✅ `PASS` / `100.0%` / `100.0%` / `$0.0013` | ✅ `PASS` / `100.0%` / `100.0%` / `$0.0011` |
+| `34e513b4` | `Drop Sentinel.__copy__ and __deepcopy__...` | ✅ / `100.0%` / `100.0%` / `$0.0006` | ✅ `PASS` / `100.0%` / `100.0%` / `$0.0000` | ✅ `PASS` / `100.0%` / `100.0%` / `$0.0000` |
+| `88477208` | `Use t.Self and catch_warnings()...` | ❌ / `100.0%` / `100.0%` / `$0.0051` | ✅ `PASS` / `100.0%` / `100.0%` / `$0.0000` | ✅ `PASS` / `100.0%` / `100.0%` / `$0.0000` |
+
+#### 关键观察与真实边界案例分析
+
+1. **代表性盲区补全案例（`7e2545f4`）**：  
+   回退 PR 原有测试后，回归基线的增量行覆盖率仅 `90.0%`、变异得分仅 `12.5%`。**G0** 直接截断大文件 `src/click/core.py` 导致输出 JSON 截断崩溃，未能产出任何有效用例；而 **G1 与 G2** 借助 AST 精确切片上下文一次生成即通过（`GENERATE_DRAFT -> ACCEPTED`，仅消耗 `4,870~5,236` tokens / `$0.0011~$0.0013`），将增量行覆盖率从 `90.0%` 提升至 **`100.0%`**，变异得分从 **`12.5%` 跃升至 `100.0%`**。
+2. **AST 切片 + 零冗余早退显著降低无效调用**：  
+   **G0** 在 `5` 个提交中有 `4` 个失败（`3` 次大文件超长导致 JSON 截断或尾部多字符解析失败、`2` 次生成断言/只读属性错误如 `DID NOT RAISE IndexError`、`AttributeError`）。相反，**G1 / G2** 在 `34e513b4` 与 `88477208` 上通过基线增量覆盖率 `100.0%` + 变异得分 `100.0%` 早退机制实现了 **`0 Token / $0.0000`** 跳过。
+3. **如实记录 G2 的 Test Oracle Lock 触发（为何 G2 门禁通过率低于 G1）**：  
+   - 在 `0fde8db3`（内部方法重构）中，原有回归测试已达 `100.0%` 行覆盖率，**G1** 直接 `PASS`（`$0.0000`）；但有 `1` 个变异体幸存（`91.7%`），因此 **G2** 进入变异补强闭环尝试补充边界测试，生成的测试在断言内部 `assign_args` 行为时失败并触发 **`SUSPECTED_BUG_FOUND`（Test Oracle Lock）**，系统按设计拒绝篡改断言并返回 `FAIL`。
+   - 在 `9016a2b6`（跨 3 个模块的重构与去循环导入）中，**G1 与 G2** 均成功合入 2 份 AI 测试（其中 G2 触发了一次 `REPAIR -> ACCEPTED` 自动修复），并将变异得分从 G0 的 `91.7%` 提升至 **`100.0%`**；但在剩余模块生成时触发了 Test Oracle Lock 并路由至 `Tier-2 deepseek-reasoner` 做 `ORACLE_REVIEW`（也导致该单提交成本集中到 `$0.1182~$0.1787`），最终门禁标记 `FAIL`。
+   - 这一现象真实印证了 `ADR-004` 与 `ADR-005` 的权衡：严格不改断言与高能力 Tier-2 复核能彻底杜绝“AI 偷偷放宽断言欺骗绿灯”，但在复杂内部重构提交中会产生更高的 Tier-2 审查成本与保守拦截。

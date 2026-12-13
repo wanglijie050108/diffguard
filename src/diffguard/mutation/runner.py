@@ -34,11 +34,17 @@ class MutantRunner:
                 survived_mutants=[],
             )
 
-        test_targets: list[str] = list(selected_tests or [])
-        if extra_test_files:
-            for extra_path in extra_test_files:
-                if extra_path not in test_targets:
-                    test_targets.append(extra_path)
+        test_targets: list[str] | None
+        if selected_tests is None:
+            test_targets = None
+        else:
+            test_targets = list(selected_tests)
+            if extra_test_files:
+                for extra_path in extra_test_files:
+                    if extra_path not in test_targets:
+                        test_targets.append(extra_path)
+            if not test_targets:
+                test_targets = None
 
         def _evaluate_one(item: GeneratedMutant) -> Mutant:
             m = item.mutant
@@ -49,7 +55,7 @@ class MutantRunner:
                 return m.model_copy(update={"status": MutantStatus.COMPILE_ERROR})
 
             exec_out = sandbox.run_pytest(
-                tests=test_targets if test_targets else None,
+                tests=test_targets,
                 extra_files=extra_test_files,
                 file_overrides={m.file_path: item.mutated_source},
                 collect_coverage=False,
