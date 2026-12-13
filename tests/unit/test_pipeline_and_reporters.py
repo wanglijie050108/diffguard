@@ -120,9 +120,10 @@ def test_cli_help_and_serve_and_select(tmp_path: Path) -> None:
     assert "select" in help_res.stdout
     assert "run" in help_res.stdout
 
-    serve_res = runner.invoke(app, ["serve"])
+    serve_res = runner.invoke(app, ["serve", "--help"])
     assert serve_res.exit_code == 0
-    assert "V2.0" in serve_res.stdout
+    assert "--port" in serve_res.stdout
+    assert "--db" in serve_res.stdout
 
     # Run `diffguard index` and `diffguard select` on a real tmp git repo
     def _git(*args: str) -> None:

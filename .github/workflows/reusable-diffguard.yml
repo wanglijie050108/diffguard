@@ -48,6 +48,16 @@ on:
         required: false
         type: boolean
         default: false
+      diffguard_source:
+        description: "PyPI package or git URL for DiffGuard when install_from_local is false"
+        required: false
+        type: string
+        default: "git+https://github.com/wanglijie050108/diffguard.git"
+      critical_path_patterns:
+        description: "Optional JSON array of glob patterns for stricter critical-module gates"
+        required: false
+        type: string
+        default: ""
     secrets:
       DIFFGUARD_LLM_API_KEY:
         required: false
@@ -83,7 +93,7 @@ jobs:
             uv sync --dev
             echo "DG_CMD=uv run --no-sync diffguard" >> "$GITHUB_ENV"
           else
-            uv tool install diffguard || pip install diffguard
+            uv tool install "${{ inputs.diffguard_source }}" || pip install "${{ inputs.diffguard_source }}"
             echo "DG_CMD=diffguard" >> "$GITHUB_ENV"
           fi
 
@@ -104,6 +114,9 @@ jobs:
           BASE_SHA="${{ inputs.base_ref }}"
           if [ -z "$BASE_SHA" ]; then
             BASE_SHA="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+          fi
+          if [ -n "${{ inputs.critical_path_patterns }}" ]; then
+            export DIFFGUARD_CRITICAL_PATH_PATTERNS='${{ inputs.critical_path_patterns }}'
           fi
           NO_AI_FLAG=""
           if [ "${{ inputs.no_ai }}" = "true" ] || [ -z "${DIFFGUARD_LLM_API_KEY:-}" ]; then

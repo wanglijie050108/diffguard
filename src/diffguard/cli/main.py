@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import typer
+import uvicorn
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -17,6 +18,9 @@ from diffguard.impact.coverage_map import CoverageMapIndex
 from diffguard.impact.selector import ImpactSelector
 from diffguard.models.pipeline import GateStatus, RunConfig
 from diffguard.pipeline.orchestrator import PipelineOrchestrator
+from diffguard.reporters.markdown import render_markdown_report
+from diffguard.server.app import create_app
+from diffguard.server.db import RunStore
 
 app = typer.Typer(
     name="diffguard",
@@ -115,6 +119,12 @@ def run(
     ),
     no_ai: bool = typer.Option(False, "--no-ai", help="Run RTS + mutation gate without LLM calls"),
     json_out: Path | None = typer.Option(None, "--json-out", help="Optional GateVerdict JSON path"),
+    save_db: bool = typer.Option(
+        True, "--save-db/--no-save-db", help="Persist run verdict to SQLite dashboard DB"
+    ),
+    db: Path | None = typer.Option(
+        None, "--db", help="Optional SQLite DB path (defaults to <repo>/.diffguard/diffguard.db)"
+    ),
 ) -> None:
     """Execute full DiffGuard PR quality gate pipeline."""
     cfg = DiffGuardConfig()
@@ -129,6 +139,23 @@ def run(
     )
     orchestrator = PipelineOrchestrator(config=cfg)
     verdict = asyncio.run(orchestrator.run(run_cfg))
+
+    if save_db:
+        try:
+            target_db = (
+                db.resolve()
+                if db is not None
+                else run_cfg.repo_path / ".diffguard" / "diffguard.db"
+            )
+            RunStore(target_db).save_completed_verdict(
+                verdict=verdict,
+                repo_path=str(run_cfg.repo_path),
+                base_ref=base,
+                head_ref=head,
+                report_markdown=render_markdown_report(verdict),
+            )
+        except Exception as exc:
+            console.print(f"[yellow]Warning: failed to persist run to DB: {exc}[/yellow]")
 
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -166,19 +193,27 @@ def run(
 
 @app.command()
 def serve(
-    host: str = typer.Option("0.0.0.0", "--host", help="Bind host"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host"),
     port: int = typer.Option(8000, "--port", help="Bind port"),
+    db: Path | None = typer.Option(
+        None, "--db", help="SQLite DB path (defaults to DIFFGUARD_SERVER_DB_PATH)"
+    ),
 ) -> None:
-    """[V2.0 Optional Extension] Start FastAPI + ARQ dashboard server."""
+    """Start DiffGuard V2.0 FastAPI + SQLite dashboard and GitHub webhook server."""
+    cfg = DiffGuardConfig()
+    resolved_db = (db or Path(cfg.server_db_path)).resolve()
     console.print(
         Panel.fit(
-            f"[yellow]DiffGuard V2.0 Platform Server ({host}:{port}) is an optional V2.0 "
-            "extension.[/yellow]\n"
-            "V1.0 delivers the complete core engine via `diffguard index`, `select`, `run`, "
-            "and GitHub Actions.",
-            title="DiffGuard Serve (V2.0 Roadmap)",
+            f"[bold green]DiffGuard V2.0 Server Starting[/bold green]\n"
+            f"Dashboard : http://{host}:{port}/\n"
+            f"OpenAPI   : http://{host}:{port}/docs\n"
+            f"SQLite DB : {resolved_db}",
+            title="DiffGuard Serve (V2.0)",
+            border_style="green",
         )
     )
+    web_app = create_app(config=cfg, db_path=resolved_db)
+    uvicorn.run(web_app, host=host, port=port)
 
 
 if __name__ == "__main__":

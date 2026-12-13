@@ -111,3 +111,38 @@
   2. **依赖指纹分层镜像缓存（`env_builder.py`）**：解析 `pyproject.toml` / `requirements*.txt` / 锁文件生成 SHA256 指纹，缓存命中直接复用 `diffguard-env:<hash12>`；构建阶段联网安装依赖，运行期依然保持 `network_disabled=True`。
   3. **差分 Test Oracle 鉴谎与分级门禁**：遇到 `AssertionError` 时依然严禁 AI 改断言，先在沙箱针对 `base_ref` 进行差分重放（Base 通过而 Head 失败 → 100% 实锤回归直接 `FAIL` 且免调 Tier-2；Base 同样失败 → 结合 `max_oracle_reviews_per_pr` 与置信度阈值，低置信直接 `ORACLE_DISMISSED` 安全丢弃，中等置信降级 `WARN` 提示人工核查）。
   4. **作用域感知 Call Graph & Enriched AST Context & 防重名路径**：提取文件及祖先 `conftest.py` 导入表与 `self./cls.` 类作用域，过滤容器/字符串内置方法噪音；P0 注入所属类 `__init__`/类属性骨架与单文件 Diff，P1 补充入参/返回值数据模型定义，P2 附带夹具定义片段，并以包路径前缀生成防冲突测试文件名（如 `tests/test_diffguard_auth_utils.py`）。
+
+---
+
+## ADR-008: V1.2–V1.3 离线异步/I-O 打桩、无注释等价过滤、安全补强与分级门禁
+
+- **状态**: Accepted（已实现于 `context/`、`agent/`、`mutation/`、`pipeline/`、`reporters/`）
+- **背景**:
+  在接入第二个异构靶场 `encode/httpx` 与自审复盘后，系统暴露出四类工程瓶颈：
+  1. 在 `network_disabled=True` 断网容器内，AI 经常因未识别仓库异步框架标记或未用内存替身导致 `ConnectError` / 协程未等待报错；
+  2. `ORACLE_DISMISSED` 误解既有契约后直接终止导致单测缺失，而 `12be5c4` 与 `cabd1c0` 分别暴露“仅靠注释识别不可达防御分支不通用”与“已 `PASS` 后的变异补强失败草稿反噬降级门禁”问题；
+  3. 统一固定 `75%` 变异及格线对核心业务路径偏宽松，而一味逼迫 AI 杀死数学等价变异体又会诱发低质量强行测试。
+- **决策**:
+  1. **AST 异步/外部 I-O 识别与断网分类器**：`ASTContextSlicer` 与 `StyleMiner` 联合提取 `async/await`、外部 I-O 库、仓库异步标记与 Mock 惯用法（单词边界正则消除 `aioresponses`/`responses` 碰撞），注入断网约束；`FailureClassifier` 将缺失异步插件/未打桩断网错误标为可修复 `FIXTURE_OR_ENV`/`MOCK_ERROR`。
+  2. **可控一次重生成（`REGENERATE_AFTER_DISMISS`）**：仅在明确判定 `ORACLE_DISMISSED`（非源码回归）时允许携带纠偏提示重写最多 `1` 份新测试。
+  3. **无注释不可达语法过滤 + `CollectionMembershipDrop`（第 11 类算子）**：在 `BranchConstantFlip` 中无需依赖注释直接过滤 `else: assert False / assert_never / AssertionError / NotImplementedError` 对应的 `ToTrue` 假雷；新增 `in / not in` 集合元素删减算子精准狙击成员变更。
+  4. **安全补强 + 风险分级门禁 + 透明等价证明**：若变异补强前主门禁已达 `PASS`，非差分回归的补强失败草稿自动丢弃（`SAFE_REINFORCEMENT_DISCARDED`）以保住原 `PASS`；支持 `critical_path_patterns` 对高危模块自动切换更高覆盖/变异阈值；允许 AI 汇报 `equivalent_mutants` 证明并仅在 Markdown 报告透明展示，**绝不自动剔除计分分母**。
+- **取舍与后果**:
+  - **优点**: 在 `encode/httpx` 5 历史提交实测达到 `100.0%` 平均增量行覆盖、`89.3%` 平均变异得分与 `0 FAIL`；同时守住核心高危目录严格度与门禁稳定性。
+  - **缺点**: 对 `else: raise ValueError(...)` 这类语法上与合法校验完全同构的跨文件不可达分支，仍保留给人工结合报告中的 `Suspected Equivalent Mutants` 声明快速裁决，避免静态误删真检查。
+
+---
+
+## ADR-009: V2.0 轻量 Web 平台（FastAPI + SQLite WAL + 零外部依赖看板）
+
+- **状态**: Accepted（已实现于 `src/diffguard/server/` 与 `cli/main.py`）
+- **背景**:
+  V1.x 流水线已可通过 CLI 与 GitHub Actions 在每次 PR 独立运转，但团队与项目展示场景仍需要持久化的历史门禁台账、Agent 状态机步进回放、幸存变异体追踪以及自动化 Webhook 触发入口；同时单机/小团队部署不应强依赖 Redis 与 PostgreSQL 运维门槛。
+- **决策**:
+  实现内嵌于 `diffguard serve` 的轻量自包含 Web 平台：
+  1. **SQLite WAL 规范化存储（`server/db.py`）**：采用 TDD 6.5.1 契约表结构（`pipeline_runs`、`agent_traces`、`mutants`），开启 `WAL` 与线程锁并发读写；`diffguard run` 默认将每次本地/CI 结果同步写入 `.diffguard/diffguard.db`。
+  2. **FastAPI 异步服务与 HMAC Webhook（`server/app.py`）**：提供 `POST /api/v1/runs`（返回 `202 Accepted` + `run_id` 并通过 `asyncio.Semaphore` 限流后台执行）、`GET /api/v1/runs/{run_id}`、`/traces`、`/mutants`、`/api/v1/stats` 及校验 `X-Hub-Signature-256` 的 `POST /api/v1/webhooks/github`。
+  3. **零外部依赖自包含看板（`server/dashboard.py`）**：单页暗色主题 HTML/CSS/JS 看板，支持离线展示 KPI 指标、触发新任务表单与 Agent/Mutant 详情抽屉，不依赖 CDN 与 Node 构建链。
+- **取舍与后果**:
+  - **优点**: 单命令 `diffguard serve` 即可零运维启动完整质量效能平台，同时通过清晰的 `RunStore` 与任务派发边界保留了未来平滑迁移至 PostgreSQL + Redis/ARQ 集群的扩展接口。
+  - **缺点**: 单机 SQLite + 进程内后台任务适用于中小并发与演示/团队自托管场景，多节点水平扩展时仍需替换为集中式数据库与独立 Worker 队列。
