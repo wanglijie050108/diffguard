@@ -32,3 +32,18 @@ jobs:
 
       - name: Run pytest suite
         run: uv run pytest -v --cov=src/diffguard
+
+  diffguard-pr-review:
+    if: github.event_name == 'pull_request'
+    needs: quality-and-tests
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/reusable-diffguard.yml
+    with:
+      install_from_local: true
+      src_dir: "src/diffguard"
+      sandbox_mode: "local"
+      max_mutants: "20"
+      budget_usd: "0.30"
+    secrets: inherit

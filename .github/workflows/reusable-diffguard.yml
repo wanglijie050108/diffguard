@@ -13,6 +13,21 @@ on:
         required: false
         type: string
         default: "HEAD"
+      src_dir:
+        description: "Source directory for coverage and test-path mapping"
+        required: false
+        type: string
+        default: "src"
+      sandbox_mode:
+        description: "Sandbox execution mode (auto, docker, local)"
+        required: false
+        type: string
+        default: "local"
+      max_mutants:
+        description: "Maximum mutants per run (0 = unlimited)"
+        required: false
+        type: string
+        default: "20"
       budget_usd:
         description: "Maximum LLM cost budget per PR in USD"
         required: false
@@ -23,10 +38,19 @@ on:
         required: false
         type: boolean
         default: false
+      install_from_local:
+        description: "Install DiffGuard from the checked-out repository via uv sync"
+        required: false
+        type: boolean
+        default: false
     secrets:
       DIFFGUARD_LLM_API_KEY:
         required: false
       DIFFGUARD_LLM_BASE_URL:
+        required: false
+      DIFFGUARD_TIER1_MODEL:
+        required: false
+      DIFFGUARD_TIER2_MODEL:
         required: false
 
 permissions:
@@ -44,27 +68,42 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Install DiffGuard
-        run: uv tool install diffguard || pip install diffguard
+        shell: bash
+        run: |
+          if [ "${{ inputs.install_from_local }}" = "true" ]; then
+            uv sync --dev
+            echo "DG_CMD=uv run --no-sync diffguard" >> "$GITHUB_ENV"
+          else
+            uv tool install diffguard || pip install diffguard
+            echo "DG_CMD=diffguard" >> "$GITHUB_ENV"
+          fi
 
       - name: Build RTS baseline index
-        run: diffguard index --repo . --test-cmd "pytest"
+        run: $DG_CMD index --repo . --src-dir "${{ inputs.src_dir }}" --test-cmd "pytest"
 
       - name: Run DiffGuard quality gate
         env:
+          DIFFGUARD_SANDBOX_MODE: ${{ inputs.sandbox_mode }}
+          DIFFGUARD_SRC_DIR: ${{ inputs.src_dir }}
+          DIFFGUARD_MAX_MUTANTS_PER_RUN: ${{ inputs.max_mutants }}
           DIFFGUARD_LLM_API_KEY: ${{ secrets.DIFFGUARD_LLM_API_KEY }}
           DIFFGUARD_LLM_BASE_URL: ${{ secrets.DIFFGUARD_LLM_BASE_URL }}
+          DIFFGUARD_TIER1_MODEL: ${{ secrets.DIFFGUARD_TIER1_MODEL }}
+          DIFFGUARD_TIER2_MODEL: ${{ secrets.DIFFGUARD_TIER2_MODEL }}
         run: |
           BASE_SHA="${{ inputs.base_ref }}"
           if [ -z "$BASE_SHA" ]; then
             BASE_SHA="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
           fi
           NO_AI_FLAG=""
-          if [ "${{ inputs.no_ai }}" = "true" ]; then
+          if [ "${{ inputs.no_ai }}" = "true" ] || [ -z "${DIFFGUARD_LLM_API_KEY:-}" ]; then
             NO_AI_FLAG="--no-ai"
           fi
-          diffguard run \
+          $DG_CMD run \
             --repo . \
             --base "$BASE_SHA" \
             --head "${{ inputs.head_ref }}" \
@@ -84,7 +123,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Comment PR with DiffGuard report
-        if: always() && github.event_name == 'pull_request'
+        if: always() && github.event_name == 'pull_request' && hashFiles('diffguard_report.md') != ''
         uses: marocchino/sticky-pull-request-comment@v2
         with:
           path: diffguard_report.md
