@@ -259,3 +259,24 @@ async def test_orchestrator_caps_mutants_and_preserves_full_discovery_on_fallbac
     assert verdict.mutation_summary.total_generated == 2
     # Full discovery in step 8 includes test_calc.py covering base_fn + AI test covering new_fn
     assert verdict.incremental_line_coverage == 1.0
+
+
+def test_gate_evaluator_medium_oracle_confidence_emits_warn() -> None:
+    ev = GateEvaluator(DiffGuardConfig())
+    high_mut = MutationSummary(
+        total_generated=4, killed=4, survived=0, timeout_killed=0, skipped=0, mutation_score=1.0
+    )
+    med_bug = FailureDiagnosis(
+        category=FailureCategory.ASSERTION_MISMATCH,
+        failed_test_name="test_internal",
+        error_summary="assert 1 == 2",
+        traceback_tail="",
+        repairable=False,
+        suspected_source_bug=True,
+        reason="Uncertain internal contract mismatch",
+        oracle_confidence=0.65,
+        differential_verified=False,
+    )
+    status, reasons = ev.evaluate(True, 0.95, 0.90, high_mut, [med_bug])
+    assert status == GateStatus.WARN
+    assert any("medium-confidence" in r for r in reasons)

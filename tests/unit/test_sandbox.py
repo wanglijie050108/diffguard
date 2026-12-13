@@ -141,3 +141,101 @@ def test_docker_sandbox_runner_detects_timeout_sigkill_exit_137(tmp_path: Path) 
     assert out.result.exit_code == 124
     mock_container.kill.assert_called_once()
     mock_container.remove.assert_called_once_with(force=True)
+
+
+def test_workspace_pool_reuses_workers_without_full_recopy_and_isolates_overlays(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import diffguard.sandbox.runner as runner_mod
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "calc.py").write_text(
+        "def mul(x: int) -> int:\n    return x * 2\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from src.calc import mul\ndef test_mul():\n    assert mul(3) == 6\n",
+        encoding="utf-8",
+    )
+
+    copy_calls = 0
+    orig_copy = runner_mod._copy_repo_tree
+
+    def _counting_copy(src_root: Path, dst_root: Path) -> None:
+        nonlocal copy_calls
+        copy_calls += 1
+        orig_copy(src_root, dst_root)
+
+    monkeypatch.setattr(runner_mod, "_copy_repo_tree", _counting_copy)
+
+    cfg = DiffGuardConfig(sandbox_mode="local", mutation_workers=2)
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        for i in range(6):
+            if i % 2 == 0:
+                out = sandbox.run_pytest(
+                    tests=["tests/test_calc.py"],
+                    file_overrides={"src/calc.py": "def mul(x: int) -> int:\n    return 0\n"},
+                    extra_files={"tests/test_ephemeral.py": "def test_ok():\n    assert True\n"},
+                )
+                assert out.result.exit_code != 0
+            else:
+                # Overlays from previous run must be byte-exact restored and unlinked
+                out = sandbox.run_pytest(tests=["tests/test_calc.py"])
+                assert out.result.exit_code == 0
+
+        # Ensure ephemeral extra_file never lingered in any worker workspace
+        assert copy_calls <= 2
+        for worker_dir in (sandbox._artifact_dir / "pool").glob("worker_*"):  # type: ignore[union-attr]
+            assert not (worker_dir / "repo" / "tests" / "test_ephemeral.py").exists()
+            assert "x * 2" in (worker_dir / "repo" / "src" / "calc.py").read_text(encoding="utf-8")
+
+
+def test_env_builder_dependency_fingerprint_and_cached_image_reuse(tmp_path: Path) -> None:
+    from diffguard.sandbox import compute_dependency_fingerprint, ensure_repo_sandbox_image
+
+    # No manifests -> empty fingerprint -> use base image directly
+    fp0, specs0, meta0 = compute_dependency_fingerprint(tmp_path)
+    assert fp0 == ""
+    assert specs0 == []
+    assert meta0 is None
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo-app"\nversion = "1.2.3"\n'
+        'dependencies = ["httpx>=0.27"]\n\n'
+        '[project.optional-dependencies]\ntest = ["pytest-mock>=3.14"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "requirements.txt").write_text("# comment\npydantic>=2.0\n", encoding="utf-8")
+
+    fp1, specs1, meta1 = compute_dependency_fingerprint(tmp_path)
+    assert len(fp1) == 64
+    assert specs1 == ["httpx>=0.27", "pytest-mock>=3.14", "pydantic>=2.0"]
+    assert meta1 == ("demo-app", "1.2.3")
+
+    expected_tag = f"diffguard-env:{fp1[:12]}"
+
+    # Cache hit skips build
+    hit_client = MagicMock()
+    hit_client.images.get.return_value = MagicMock()
+    assert (
+        ensure_repo_sandbox_image(tmp_path, "diffguard-sandbox:latest", hit_client) == expected_tag
+    )
+    hit_client.images.build.assert_not_called()
+
+    # Cache miss builds image
+    miss_client = MagicMock()
+    miss_client.images.get.side_effect = KeyError("not found")
+    assert (
+        ensure_repo_sandbox_image(tmp_path, "diffguard-sandbox:latest", miss_client) == expected_tag
+    )
+    miss_client.images.build.assert_called_once()
+    assert miss_client.images.build.call_args.kwargs["tag"] == expected_tag
+
+    # Build failure falls back gracefully to base image
+    fail_client = MagicMock()
+    fail_client.images.get.side_effect = KeyError("not found")
+    fail_client.images.build.side_effect = RuntimeError("network offline")
+    assert (
+        ensure_repo_sandbox_image(tmp_path, "diffguard-sandbox:latest", fail_client)
+        == "diffguard-sandbox:latest"
+    )

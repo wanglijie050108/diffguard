@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -9,6 +10,43 @@ from pydantic import BaseModel, Field
 from diffguard.context.style_miner import RepositoryStyle, StyleMiner
 from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.models.diff import FileDiff
+from diffguard.utils import normalize_repo_path
+
+_BUILTIN_AND_TYPING_NAMES = frozenset(
+    {
+        "int",
+        "str",
+        "float",
+        "bool",
+        "bytes",
+        "bytearray",
+        "object",
+        "dict",
+        "list",
+        "set",
+        "frozenset",
+        "tuple",
+        "None",
+        "Any",
+        "Optional",
+        "Union",
+        "Sequence",
+        "Iterable",
+        "Iterator",
+        "Mapping",
+        "MutableMapping",
+        "Callable",
+        "Type",
+        "Literal",
+        "Final",
+        "ClassVar",
+        "Annotated",
+        "Self",
+        "Never",
+        "Path",
+        "PurePath",
+    }
+)
 
 
 class ContextBundle(BaseModel):
@@ -116,6 +154,243 @@ def _extract_custom_exceptions(source: str) -> list[str]:
     return exceptions
 
 
+def extract_file_diff_section(full_diff_text: str, target_file_path: str) -> str:
+    """Isolate the git diff hunk(s) belonging to `target_file_path`."""
+    stripped = full_diff_text.strip()
+    if not stripped or "diff --git " not in stripped:
+        return stripped
+
+    target = normalize_repo_path(target_file_path)
+    blocks = re.split(r"(?m)(?=^diff --git )", stripped)
+    matched: list[str] = []
+    for block in blocks:
+        header = block.splitlines()[0] if block else ""
+        if f" b/{target}" in header or header.endswith(f" a/{target}"):
+            matched.append(block.strip())
+    return "\n\n".join(matched) if matched else stripped
+
+
+def _find_class_node(body: list[ast.stmt], class_parts: list[str]) -> ast.ClassDef | None:
+    if not class_parts:
+        return None
+    head, *tail = class_parts
+    for stmt in body:
+        if isinstance(stmt, ast.ClassDef) and stmt.name == head:
+            if not tail:
+                return stmt
+            return _find_class_node(stmt.body, tail)
+    return None
+
+
+def _keep_class_contract_body(
+    cls_node: ast.ClassDef,
+    keep_init_body_lines: int = 25,
+) -> ast.ClassDef:
+    cloned = copy.deepcopy(cls_node)
+    kept: list[ast.stmt] = []
+    for stmt in cloned.body:
+        if (
+            not kept
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            kept.append(stmt)
+        elif isinstance(stmt, (ast.AnnAssign, ast.Assign)):
+            kept.append(stmt)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in (
+            "__init__",
+            "__post_init__",
+        ):
+            if keep_init_body_lines <= 0:
+                init_body: list[ast.stmt] = []
+                if (
+                    stmt.body
+                    and isinstance(stmt.body[0], ast.Expr)
+                    and isinstance(stmt.body[0].value, ast.Constant)
+                    and isinstance(stmt.body[0].value.value, str)
+                ):
+                    init_body.append(stmt.body[0])
+                init_body.append(ast.Expr(value=ast.Constant(value=...)))
+                stmt.body = init_body
+            elif len(stmt.body) > keep_init_body_lines:
+                stmt.body = [
+                    *stmt.body[:keep_init_body_lines],
+                    ast.Expr(value=ast.Constant(value=...)),
+                ]
+            kept.append(stmt)
+    if not kept:
+        kept.append(ast.Expr(value=ast.Constant(value=...)))
+    cloned.body = kept
+    ast.fix_missing_locations(cloned)
+    return cloned
+
+
+def extract_enclosing_class_skeleton(source: str, class_name: str) -> str | None:
+    """Extract class bases, docstring, class attributes, and `__init__` for instantiating it."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    cls_node = _find_class_node(tree.body, class_name.split("."))
+    if cls_node is None:
+        return None
+
+    contract = _keep_class_contract_body(cls_node, keep_init_body_lines=25)
+    return f"# Enclosing class skeleton for {class_name}\n{ast.unparse(contract)}"
+
+
+def _find_func_node(
+    body: list[ast.stmt], qual_parts: list[str]
+) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    if not qual_parts:
+        return None
+    head, *tail = qual_parts
+    for stmt in body:
+        if tail and isinstance(stmt, ast.ClassDef) and stmt.name == head:
+            return _find_func_node(stmt.body, tail)
+        if (
+            not tail
+            and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == head
+        ):
+            return stmt
+    return None
+
+
+def _collect_annotation_type_names(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    all_args = [
+        *func.args.posonlyargs,
+        *func.args.args,
+        *func.args.kwonlyargs,
+    ]
+    if func.args.vararg is not None:
+        all_args.append(func.args.vararg)
+    if func.args.kwarg is not None:
+        all_args.append(func.args.kwarg)
+
+    exprs: list[ast.expr] = [a.annotation for a in all_args if a.annotation is not None]
+    if func.returns is not None:
+        exprs.append(func.returns)
+
+    for expr in exprs:
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Name):
+                ident = node.id
+                if ident not in _BUILTIN_AND_TYPING_NAMES and ident not in seen:
+                    seen.add(ident)
+                    names.append(ident)
+    return names
+
+
+def _resolve_module_file(repo_root: Path, dotted_module: str) -> Path | None:
+    parts = [p for p in dotted_module.split(".") if p]
+    if not parts:
+        return None
+    rel = Path(*parts)
+    candidates = [
+        repo_root / f"{rel.as_posix()}.py",
+        repo_root / rel / "__init__.py",
+    ]
+    if parts[0] != "src":
+        candidates.extend(
+            [
+                repo_root / "src" / f"{rel.as_posix()}.py",
+                repo_root / "src" / rel / "__init__.py",
+            ]
+        )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_referenced_type_definitions(
+    repo_root: Path,
+    file_path: str,
+    source: str,
+    symbol_names: list[str],
+    max_types: int = 5,
+) -> list[str]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    pkg_parts = normalize_repo_path(file_path).split("/")[:-1]
+    local_classes: dict[str, ast.ClassDef] = {
+        stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.ClassDef)
+    }
+    imported_types: dict[str, tuple[str, str]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level > 0:
+                trim = stmt.level - 1
+                base = pkg_parts[: len(pkg_parts) - trim] if trim <= len(pkg_parts) else []
+                mod_name = ".".join([*base, stmt.module] if stmt.module else base)
+            else:
+                mod_name = stmt.module or ""
+            if not mod_name:
+                continue
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                local_name = alias.asname or alias.name
+                imported_types[local_name] = (mod_name, alias.name)
+
+    target_funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for sym_name in symbol_names:
+        fn = _find_func_node(tree.body, sym_name.split("."))
+        if fn is not None:
+            target_funcs.append(fn)
+    if not target_funcs:
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                target_funcs.append(stmt)
+
+    type_names: list[str] = []
+    seen_types: set[str] = set()
+    for fn in target_funcs:
+        for tname in _collect_annotation_type_names(fn):
+            if tname not in seen_types:
+                seen_types.add(tname)
+                type_names.append(tname)
+
+    rendered: list[str] = []
+    parsed_cache: dict[Path, dict[str, ast.ClassDef]] = {}
+
+    for tname in type_names:
+        if len(rendered) >= max_types:
+            break
+        if tname in local_classes:
+            cls_def = _keep_class_contract_body(local_classes[tname], keep_init_body_lines=0)
+            rendered.append(ast.unparse(cls_def))
+            continue
+        if tname in imported_types:
+            mod_name, orig_name = imported_types[tname]
+            mod_file = _resolve_module_file(repo_root, mod_name)
+            if mod_file is None:
+                continue
+            if mod_file not in parsed_cache:
+                try:
+                    mod_tree = ast.parse(mod_file.read_text(encoding="utf-8", errors="replace"))
+                    parsed_cache[mod_file] = {
+                        s.name: s for s in mod_tree.body if isinstance(s, ast.ClassDef)
+                    }
+                except (OSError, SyntaxError):
+                    parsed_cache[mod_file] = {}
+            ext_cls = parsed_cache[mod_file].get(orig_name)
+            if ext_cls is not None:
+                cls_def = _keep_class_contract_body(ext_cls, keep_init_body_lines=0)
+                rel_mod = normalize_repo_path(mod_file, repo_root)
+                rendered.append(f"# Type `{tname}` from {rel_mod}\n{ast.unparse(cls_def)}")
+
+    return rendered
+
+
 class ASTContextSlicer:
     """按 40% P0 / 35% P1 / 25% P2 预算分层裁剪 AST 上下文，消除大模型幻觉。"""
 
@@ -148,15 +423,24 @@ class ASTContextSlicer:
         p1_budget = int(token_budget * 0.35)
         p2_budget = max(100, token_budget - p0_budget - p1_budget)
 
-        # --- P0: PR Diff + Full target changed functions + uncovered line hints ---
+        # --- P0: Per-file PR Diff + enclosing class __init__/fields + changed functions ---
         p0_sections: list[str] = [f"### Target Module: `{file_diff.file_path}`"]
         if uncovered_lines:
             p0_sections.append(f"Uncovered changed lines: {uncovered_lines}")
-        if diff_text.strip():
-            p0_sections.append("#### Git Diff\n```diff\n" + diff_text.strip() + "\n```")
+        file_diff_snippet = extract_file_diff_section(diff_text, file_diff.file_path)
+        if file_diff_snippet:
+            p0_sections.append("#### Git Diff\n```diff\n" + file_diff_snippet + "\n```")
 
         if file_diff.changed_symbols and source_lines:
+            seen_classes: set[str] = set()
             for sym in file_diff.changed_symbols:
+                if "." in sym.symbol_name and sym.symbol_name.rsplit(".", 1)[-1] != "__init__":
+                    cls_name = sym.symbol_name.rsplit(".", 1)[0]
+                    if cls_name not in seen_classes:
+                        seen_classes.add(cls_name)
+                        skeleton = extract_enclosing_class_skeleton(source, cls_name)
+                        if skeleton:
+                            p0_sections.append(f"```python\n{skeleton}\n```")
                 snippet = "\n".join(source_lines[max(0, sym.start_line - 1) : sym.end_line])
                 p0_sections.append(
                     f"#### Changed Symbol `{sym.symbol_name}` "
@@ -167,7 +451,7 @@ class ASTContextSlicer:
 
         p0_text = _truncate_to_tokens("\n\n".join(p0_sections), p0_budget)
 
-        # --- P1: Downstream callee signatures + custom exceptions (implementation stripped) ---
+        # --- P1: Downstream callee signatures + referenced type contracts + exceptions ---
         p1_sections: list[str] = []
         if self.call_graph is not None and file_diff.changed_symbols:
             seen_callees: set[str] = set()
@@ -184,6 +468,18 @@ class ASTContextSlicer:
                     sig = strip_function_body_to_signature(callee_src, callee.qualified_name)
                     if sig:
                         p1_sections.append(f"# From {callee.file_path}\n{sig}")
+
+        if source:
+            ref_types = _extract_referenced_type_definitions(
+                repo_root=resolved_root,
+                file_path=file_diff.file_path,
+                source=source,
+                symbol_names=[s.symbol_name for s in file_diff.changed_symbols],
+            )
+            if ref_types:
+                p1_sections.append(
+                    "# Referenced Type & Data Model Contracts\n" + "\n\n".join(ref_types)
+                )
 
         custom_exceptions = _extract_custom_exceptions(source)
         if custom_exceptions:
@@ -205,6 +501,12 @@ class ASTContextSlicer:
             f"- Preferred Mock Style: `{style.mock_style}`",
             f"- Available Fixtures: {', '.join(style.fixtures) if style.fixtures else '(none)'}",
         ]
+        if style.fixture_definitions:
+            p2_sections.append(
+                "#### Fixture Definitions\n```python\n"
+                + "\n\n".join(style.fixture_definitions[:8])
+                + "\n```"
+            )
         if style.reference_test_files:
             p2_sections.append(f"- Reference Test Files: {', '.join(style.reference_test_files)}")
         if style.few_shot_examples:

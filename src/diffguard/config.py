@@ -41,6 +41,9 @@ class DiffGuardConfig(BaseSettings):
     context_token_budget: int = Field(default=6000, ge=500)
     max_repair_rounds: int = Field(default=3, ge=0)
     max_mutation_rounds: int = Field(default=2, ge=0)
+    max_oracle_reviews_per_pr: int = Field(default=2, ge=0)
+    oracle_fail_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    oracle_warn_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
 
     # --- 模块一：精准选测 (RTS) 配置 ---
     max_bfs_depth: int = Field(default=4, ge=1)
@@ -50,6 +53,7 @@ class DiffGuardConfig(BaseSettings):
     # --- 安全沙箱配置 ---
     sandbox_mode: Literal["auto", "docker", "local"] = "auto"
     sandbox_image: str = "diffguard-sandbox:latest"
+    sandbox_auto_build_deps: bool = True
     sandbox_timeout_sec: int = Field(default=30, ge=1)
     sandbox_mem_limit: str = "512m"
     sandbox_nano_cpus: int = 1_000_000_000

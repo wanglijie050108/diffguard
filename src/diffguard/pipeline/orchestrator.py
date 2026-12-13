@@ -1,6 +1,7 @@
 """End-to-end DiffGuard pipeline orchestrator."""
 
 import logging
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -29,8 +30,38 @@ from diffguard.sandbox.coverage_parser import (
     compute_incremental_coverage,
 )
 from diffguard.sandbox.runner import create_sandbox_runner
+from diffguard.utils import build_generated_test_path
 
 logger = logging.getLogger(__name__)
+
+
+def _load_base_file_overrides(
+    repo_path: Path,
+    base_ref: str,
+    file_diffs: list[FileDiff],
+) -> dict[str, str]:
+    """Read `base_ref` versions of modified Python source files for differential Oracle checks."""
+    if not (repo_path / ".git").exists():
+        return {}
+    overrides: dict[str, str] = {}
+    for fd in file_diffs:
+        if (
+            fd.is_test_file
+            or fd.change_type != ChangeType.MODIFIED
+            or not fd.file_path.endswith(".py")
+        ):
+            continue
+        proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{fd.file_path}"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0:
+            overrides[fd.file_path] = proc.stdout
+    return overrides
 
 
 class PipelineOrchestrator:
@@ -146,6 +177,9 @@ class PipelineOrchestrator:
                 router = ModelRouter(llm_client=client, config=effective_config)
                 agent = ControlledHealingAgent(router=router, config=effective_config)
                 slicer = ASTContextSlicer(call_graph=call_graph)
+                base_file_overrides = _load_base_file_overrides(
+                    repo_path, run_config.base_ref, file_diffs
+                )
 
                 target_diffs = [
                     fd
@@ -157,8 +191,9 @@ class PipelineOrchestrator:
                 ]
 
                 for fd in target_diffs:
-                    stem = Path(fd.file_path).stem
-                    gen_test_path = f"tests/test_diffguard_{stem}.py"
+                    gen_test_path = build_generated_test_path(
+                        fd.file_path, effective_config.src_dir
+                    )
                     context_by_source_file[fd.file_path] = (fd, gen_test_path)
 
                     uncovered = inc_cov.uncovered_lines_by_file.get(fd.file_path, [])
@@ -178,6 +213,7 @@ class PipelineOrchestrator:
                         context=ctx,
                         test_file_path=gen_test_path,
                         sandbox=sandbox,
+                        base_file_overrides=base_file_overrides,
                     )
                     traces.extend(outcome.traces)
                     suspected_bugs.extend(outcome.suspected_bugs)
@@ -224,7 +260,9 @@ class PipelineOrchestrator:
                                 if not matching:
                                     continue
                                 fd = matching[0]
-                                gen_path = f"tests/test_diffguard_{Path(src_file).stem}.py"
+                                gen_path = build_generated_test_path(
+                                    src_file, effective_config.src_dir
+                                )
                             else:
                                 fd, gen_path = fd_pair
 
@@ -241,6 +279,7 @@ class PipelineOrchestrator:
                                     context=ctx,
                                     test_file_path=gen_path,
                                     sandbox=sandbox,
+                                    base_file_overrides=base_file_overrides,
                                 )
                                 traces.extend(outcome.traces)
                                 suspected_bugs.extend(outcome.suspected_bugs)
@@ -261,6 +300,7 @@ class PipelineOrchestrator:
                                 test_file_path=gen_path,
                                 survived_mutants=surv_list,
                                 sandbox=sandbox,
+                                base_file_overrides=base_file_overrides,
                             )
                             traces.extend(reinforce_out.traces)
                             suspected_bugs.extend(reinforce_out.suspected_bugs)

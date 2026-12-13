@@ -1,4 +1,6 @@
-"""Tree-sitter based Python static symbol and call-edge extractor."""
+"""Tree-sitter based Python static symbol, import, and call-edge extractor."""
+
+import ast
 
 import tree_sitter_python
 from tree_sitter import Language, Node, Parser
@@ -21,12 +23,51 @@ def _make_node_id(file_path: str, qualified_name: str, is_test: bool) -> str:
 
 
 class PythonTreeSitterParser(AbstractCodeParser):
-    """基于 `tree-sitter-python` 的容错 Python 符号与调用边提取器。"""
+    """基于 `tree-sitter-python` 的容错 Python 符号、导入表与调用边提取器。"""
 
     language_name = "python"
 
     def __init__(self) -> None:
         self._parser = Parser(_PY_LANGUAGE)
+
+    def extract_imports(self, source: str, file_path: str) -> dict[str, str]:
+        """Extract `{local_alias: dotted_target}` bindings, resolving relative imports."""
+        norm_path = normalize_repo_path(file_path)
+        pkg_parts = norm_path.split("/")[:-1]
+        bindings: dict[str, str] = {}
+
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return bindings
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        bindings[alias.asname] = alias.name
+                    else:
+                        top = alias.name.split(".", 1)[0]
+                        bindings[top] = top
+                        bindings[alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    trim = node.level - 1
+                    base = pkg_parts[: len(pkg_parts) - trim] if trim <= len(pkg_parts) else []
+                    module_name = ".".join([*base, node.module] if node.module else base)
+                else:
+                    module_name = node.module or ""
+
+                for alias in node.names:
+                    if alias.name == "*":
+                        if module_name:
+                            bindings[f"*:{module_name}"] = f"{module_name}.*"
+                        continue
+                    local_name = alias.asname or alias.name
+                    target = f"{module_name}.{alias.name}" if module_name else alias.name
+                    bindings[local_name] = target
+
+        return bindings
 
     def extract_symbols(self, source: str, file_path: str) -> list[SymbolDef]:
         norm_path = normalize_repo_path(file_path)
@@ -110,7 +151,7 @@ class PythonTreeSitterParser(AbstractCodeParser):
         is_test_file = is_test_file_path(norm_path)
         edges: list[CallEdge] = []
 
-        def collect_calls_in_node(node: Node, caller_id: str) -> None:
+        def collect_calls_in_node(node: Node, caller_id: str, class_scope: list[str]) -> None:
             if node.type in ("function_definition", "class_definition"):
                 # Nested definitions track their own caller scope
                 return
@@ -118,7 +159,7 @@ class PythonTreeSitterParser(AbstractCodeParser):
             if node.type == "call":
                 func_node = node.child_by_field_name("function")
                 if func_node is not None:
-                    callee_name = _extract_callee_name(func_node, source_bytes)
+                    callee_name = _extract_callee_name(func_node, source_bytes, class_scope)
                     if callee_name:
                         edges.append(
                             CallEdge(
@@ -130,13 +171,13 @@ class PythonTreeSitterParser(AbstractCodeParser):
                         )
 
             for child in node.children:
-                collect_calls_in_node(child, caller_id)
+                collect_calls_in_node(child, caller_id, class_scope)
 
-        def walk(node: Node, scope: list[str]) -> None:
+        def walk(node: Node, scope: list[str], class_scope: list[str]) -> None:
             if node.type == "decorated_definition":
                 for child in node.children:
                     if child.type in ("function_definition", "class_definition"):
-                        walk(child, scope)
+                        walk(child, scope, class_scope)
                 return
 
             if node.type == "class_definition":
@@ -146,8 +187,9 @@ class PythonTreeSitterParser(AbstractCodeParser):
                 name = _node_text(name_node, source_bytes)
                 body = node.child_by_field_name("body")
                 if body is not None:
+                    new_class_scope = [*class_scope, name]
                     for child in body.children:
-                        walk(child, [*scope, name])
+                        walk(child, [*scope, name], new_class_scope)
                 return
 
             if node.type == "function_definition":
@@ -161,26 +203,32 @@ class PythonTreeSitterParser(AbstractCodeParser):
                 body = node.child_by_field_name("body")
                 if body is not None:
                     for child in body.children:
-                        collect_calls_in_node(child, caller_id)
+                        collect_calls_in_node(child, caller_id, class_scope)
                     for child in body.children:
-                        walk(child, [*scope, name])
+                        walk(child, [*scope, name], class_scope)
                 return
 
             for child in node.children:
-                walk(child, scope)
+                walk(child, scope, class_scope)
 
-        walk(tree.root_node, [])
+        walk(tree.root_node, [], [])
         return edges
 
 
-def _extract_callee_name(func_node: Node, source_bytes: bytes) -> str:
+def _extract_callee_name(
+    func_node: Node,
+    source_bytes: bytes,
+    class_scope: list[str] | None = None,
+) -> str:
     """Extract normalized callee name from `identifier` or `attribute` call targets."""
     if func_node.type == "identifier":
         return _node_text(func_node, source_bytes)
     if func_node.type == "attribute":
         raw = _node_text(func_node, source_bytes)
-        # Strip chained self./cls. prefix so self.calculate() -> calculate
         if raw.startswith("self.") or raw.startswith("cls."):
-            return raw.split(".", 1)[1]
+            method_part = raw.split(".", 1)[1]
+            if class_scope:
+                return f"{'.'.join(class_scope)}.{method_part}"
+            return method_part
         return raw
     return ""

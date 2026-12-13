@@ -90,3 +90,88 @@ def test_style_miner_and_context_slicer_budget(tmp_path: Path) -> None:
     assert "InvalidCouponError" in bundle.p1_callee_signatures
     assert "sample_cart()" in bundle.p2_style_examples
     assert bundle.estimated_tokens <= 6000
+
+
+def test_slicer_extracts_enclosing_class_init_referenced_models_and_fixture_defs(
+    tmp_path: Path,
+) -> None:
+    from diffguard.utils import build_generated_test_path
+
+    (tmp_path / "src" / "auth").mkdir(parents=True)
+    (tmp_path / "src" / "pay").mkdir(parents=True)
+    (tmp_path / "tests").mkdir()
+
+    (tmp_path / "src" / "schemas.py").write_text(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class OrderRequest:\n"
+        "    user_id: int\n"
+        "    amount_cents: int\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "orders.py").write_text(
+        "from src.schemas import OrderRequest\n\n"
+        "class OrderReceipt:\n"
+        "    approved: bool\n"
+        "    total: int\n\n"
+        "class OrderService:\n"
+        "    currency: str = 'USD'\n"
+        "    def __init__(self, fee_cents: int) -> None:\n"
+        "        self.fee_cents = fee_cents\n"
+        "    def pay(self, req: OrderRequest) -> OrderReceipt:\n"
+        "        return OrderReceipt()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "conftest.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def order_req():\n"
+        "    return {'user_id': 1, 'amount_cents': 500}\n",
+        encoding="utf-8",
+    )
+
+    cg = CallGraphEngine()
+    cg.build(tmp_path)
+    fd = FileDiff(
+        file_path="src/orders.py",
+        change_type=ChangeType.MODIFIED,
+        added_lines=[12],
+        changed_symbols=[
+            ChangedSymbol(
+                file_path="src/orders.py",
+                symbol_name="OrderService.pay",
+                symbol_type="method",
+                start_line=11,
+                end_line=12,
+                changed_lines=[12],
+                change_type=ChangeType.MODIFIED,
+            )
+        ],
+    )
+    multi_diff = (
+        "diff --git a/src/other.py b/src/other.py\n+x = 1\n"
+        "diff --git a/src/orders.py b/src/orders.py\n+        return OrderReceipt()\n"
+    )
+    bundle = ASTContextSlicer(call_graph=cg).build_context(
+        repo_path=tmp_path,
+        file_diff=fd,
+        diff_text=multi_diff,
+        token_budget=6000,
+    )
+
+    # P0 isolates orders.py diff and includes OrderService.__init__ + class attrs
+    assert "a/src/other.py" not in bundle.p0_diff_and_targets
+    assert "def __init__(self, fee_cents: int)" in bundle.p0_diff_and_targets
+    assert "currency: str = 'USD'" in bundle.p0_diff_and_targets
+    # P1 includes imported OrderRequest fields and local OrderReceipt contract
+    assert "amount_cents: int" in bundle.p1_callee_signatures
+    assert "OrderReceipt" in bundle.p1_callee_signatures
+    # P2 includes rich fixture definition body
+    assert "'amount_cents': 500" in bundle.p2_style_examples
+
+    # Collision-free generated test paths for identically named files in different packages
+    p_auth = build_generated_test_path("src/auth/utils.py", src_dir="src")
+    p_pay = build_generated_test_path("src/pay/utils.py", src_dir="src")
+    assert p_auth == "tests/test_diffguard_auth_utils.py"
+    assert p_pay == "tests/test_diffguard_pay_utils.py"
+    assert p_auth != p_pay

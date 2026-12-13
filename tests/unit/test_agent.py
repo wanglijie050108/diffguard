@@ -203,3 +203,71 @@ async def test_agent_halts_immediately_on_assertion_error(tmp_path: Path) -> Non
     assert not any(t.state == "REPAIR" for t in outcome.traces)
     # Tier-2 called ONLY for oracle review, never to rewrite assert
     assert client.calls == ["mini", "pro"]
+
+
+@pytest.mark.asyncio
+async def test_differential_oracle_confirms_real_regression_and_dismisses_preexisting_behavior(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "math_ops.py").write_text(
+        "def fee(x: int) -> int:\n    return x * 10  # head changed from x * 2\n",
+        encoding="utf-8",
+    )
+
+    test_payload = json.dumps(
+        {
+            "test_code": "from src.math_ops import fee\ndef test_fee():\n    assert fee(5) == 10\n",
+            "explanation": "expects x * 2",
+        }
+    )
+    cfg = DiffGuardConfig(
+        sandbox_mode="local", max_repair_rounds=3, tier1_model="mini", tier2_model="pro"
+    )
+    ctx = ContextBundle(
+        file_path="src/math_ops.py",
+        p0_diff_and_targets="",
+        p1_callee_signatures="",
+        p2_style_examples="",
+        prompt_text="fee",
+    )
+
+    # Case A: test PASSED on base (`x * 2`) and FAILED on head (`x * 10`) -> confirmed regression!
+    c1 = ScriptedLLMClient([(test_payload, 0.01)])
+    agent1 = ControlledHealingAgent(router=ModelRouter(c1, cfg), config=cfg)
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out_reg = await agent1.generate_and_heal(
+            ctx,
+            "tests/test_diffguard_math_ops.py",
+            sandbox,
+            base_file_overrides={"src/math_ops.py": "def fee(x: int) -> int:\n    return x * 2\n"},
+        )
+    assert out_reg.accepted is False
+    assert len(out_reg.suspected_bugs) == 1
+    assert out_reg.suspected_bugs[0].differential_verified is True
+    assert out_reg.suspected_bugs[0].oracle_confidence == 1.0
+    # Differential proof alone skips Tier-2 ORACLE_REVIEW call!
+    assert c1.calls == ["mini"]
+
+    # Case B: test ALSO fails identically on base (`x * 10` in both) & Tier-2 says not a bug
+    # -> AI misunderstood contract -> dismissed cleanly (`ORACLE_DISMISSED`, suspected_bugs=[])!
+    dismiss_review = json.dumps(
+        {
+            "likely_source_bug": False,
+            "confidence": 0.25,
+            "analysis": "AI misunderstood internal 10x scaling unit.",
+        }
+    )
+    c2 = ScriptedLLMClient([(test_payload, 0.01), (dismiss_review, 0.01)])
+    agent2 = ControlledHealingAgent(router=ModelRouter(c2, cfg), config=cfg)
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out_dismiss = await agent2.generate_and_heal(
+            ctx,
+            "tests/test_diffguard_math_ops.py",
+            sandbox,
+            base_file_overrides={"src/math_ops.py": "def fee(x: int) -> int:\n    return x * 10\n"},
+        )
+    assert out_dismiss.accepted is False
+    assert out_dismiss.suspected_bugs == []
+    assert any(t.state == "ORACLE_DISMISSED" for t in out_dismiss.traces)

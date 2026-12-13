@@ -28,11 +28,32 @@ class GateEvaluator:
             reasons.append("Baseline regression tests failed.")
 
         if suspected_bugs:
-            status = GateStatus.FAIL
-            reasons.append(
-                f"Test Oracle lock flagged {len(suspected_bugs)} suspected source bug(s) / "
-                "assertion mismatch(es) for human review."
-            )
+            high_conf_bugs = [
+                b
+                for b in suspected_bugs
+                if b.differential_verified is True
+                or b.oracle_confidence is None
+                or b.oracle_confidence >= self.config.oracle_fail_confidence
+            ]
+            warn_conf_bugs = [
+                b
+                for b in suspected_bugs
+                if b not in high_conf_bugs
+                and (b.oracle_confidence or 0.0) >= self.config.oracle_warn_confidence
+            ]
+            if high_conf_bugs:
+                status = GateStatus.FAIL
+                reasons.append(
+                    f"Test Oracle lock flagged {len(high_conf_bugs)} high-confidence suspected "
+                    "source bug(s) / regression(s) for human review."
+                )
+            if warn_conf_bugs:
+                if status != GateStatus.FAIL:
+                    status = GateStatus.WARN
+                reasons.append(
+                    f"Test Oracle lock flagged {len(warn_conf_bugs)} medium-confidence "
+                    "anomaly(ies) for manual check without blocking merge."
+                )
 
         if incremental_line_coverage < self.config.min_line_coverage_fail:
             status = GateStatus.FAIL

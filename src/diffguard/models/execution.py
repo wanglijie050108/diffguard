@@ -26,6 +26,8 @@ class FailureDiagnosis(BaseModel):
     repairable: bool  # False 表示禁止 Agent 篡改断言
     suspected_source_bug: bool = False  # True 表示高度疑似被测源码存在真实 Bug
     reason: str
+    oracle_confidence: float | None = None
+    differential_verified: bool | None = None
 
 
 class SandboxResult(BaseModel):

@@ -1,6 +1,7 @@
 """Shared path normalization and repository utilities."""
 
 import os
+import re
 from pathlib import Path
 
 
@@ -46,3 +47,25 @@ def is_test_file_path(file_path: str) -> bool:
         or filename == "conftest.py"
         or "tests" in parts[:-1]
     )
+
+
+def build_generated_test_path(file_path: str, src_dir: str = "src") -> str:
+    """Build a collision-free generated pytest module path from a source file path.
+
+    Examples:
+    - `src/pricing.py` -> `tests/test_diffguard_pricing.py`
+    - `src/auth/utils.py` -> `tests/test_diffguard_auth_utils.py`
+    - `src/pay/utils.py` -> `tests/test_diffguard_pay_utils.py`
+    """
+    norm = normalize_repo_path(file_path)
+    stem_path = norm[:-3] if norm.endswith(".py") else norm
+    norm_src = normalize_repo_path(src_dir).strip("/")
+
+    rel = stem_path
+    if norm_src and norm_src != "." and stem_path.startswith(f"{norm_src}/"):
+        rel = stem_path[len(norm_src) + 1 :]
+    elif norm_src != "src" and stem_path.startswith("src/"):
+        rel = stem_path[4:]
+
+    slug = re.sub(r"[^0-9a-zA-Z_]+", "_", rel).strip("_") or "module"
+    return f"tests/test_diffguard_{slug}.py"

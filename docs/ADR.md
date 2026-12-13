@@ -94,3 +94,20 @@
   - **硬预算熔断（`BudgetExceededError`）**与 **SHA256 Prompt 磁盘缓存**，超限立即优雅降级输出已通过门禁的部分成果。
 - **取舍与后果**:
   - **优点**: 在保证边界攻坚质量的同时大幅压低平均每 PR 的 LLM 开销，并确保消融实验与重复测试可快速命中缓存。
+
+---
+
+## ADR-007: V1.1 工业级强化（工作区复用池、依赖镜像分层、差分 Oracle 分级与作用域感知分析）
+
+- **状态**: Accepted（已实现于 `sandbox/runner.py`、`sandbox/env_builder.py`、`agent/state_machine.py`、`pipeline/gate.py`、`impact/call_graph.py`、`context/slicer.py`）
+- **背景**:
+  在完成 `pallets/click` 实测与消融实验后，真实大型企业仓库与复杂业务代码暴露出四类核心工程瓶颈：
+  1. 每次沙箱执行都整库硬拷贝（`_copy_repo_tree`），大仓库多变异并发会引发磁盘 I/O 爆炸；
+  2. 基础裸镜像缺少被测仓库的第三方依赖，无法在完全断网容器中运行真实业务测试；
+  3. 仅依赖 `AssertionError` 一刀切拦截 `FAIL`，会在 AI 误解内部私有函数契约（如 `click` `0fde8db3`）时产生误报阻塞并拉高 Tier-2 审查成本；
+  4. 静态调用图 `.get()` 同名爆炸、AST 切片缺少所属类 `__init__`/入参数据模型与 Fixture 实体、以及 `utils.py` 生成路径同名覆盖。
+- **决策**:
+  1. **线程安全工作区复用池（`_WorkspacePool`）**：按 `mutation_workers` 惰性初始化有限工作目录槽位，单次执行只通过 `_OverlayUndoLog` 记录并字节级还原被修改/新增文件（超时强杀标记为 `poisoned` 时整槽重建），彻底消除重复整库拷贝。
+  2. **依赖指纹分层镜像缓存（`env_builder.py`）**：解析 `pyproject.toml` / `requirements*.txt` / 锁文件生成 SHA256 指纹，缓存命中直接复用 `diffguard-env:<hash12>`；构建阶段联网安装依赖，运行期依然保持 `network_disabled=True`。
+  3. **差分 Test Oracle 鉴谎与分级门禁**：遇到 `AssertionError` 时依然严禁 AI 改断言，先在沙箱针对 `base_ref` 进行差分重放（Base 通过而 Head 失败 → 100% 实锤回归直接 `FAIL` 且免调 Tier-2；Base 同样失败 → 结合 `max_oracle_reviews_per_pr` 与置信度阈值，低置信直接 `ORACLE_DISMISSED` 安全丢弃，中等置信降级 `WARN` 提示人工核查）。
+  4. **作用域感知 Call Graph & Enriched AST Context & 防重名路径**：提取文件及祖先 `conftest.py` 导入表与 `self./cls.` 类作用域，过滤容器/字符串内置方法噪音；P0 注入所属类 `__init__`/类属性骨架与单文件 Diff，P1 补充入参/返回值数据模型定义，P2 附带夹具定义片段，并以包路径前缀生成防冲突测试文件名（如 `tests/test_diffguard_auth_utils.py`）。

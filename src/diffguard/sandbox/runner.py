@@ -2,6 +2,7 @@
 
 import logging
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from typing import Any
 
 from diffguard.config import DiffGuardConfig
 from diffguard.models.execution import SandboxResult
+from diffguard.sandbox.env_builder import ensure_repo_sandbox_image
 from diffguard.sandbox.pytest_parser import parse_junit_xml, parse_pytest_stdout_fallback
 
 logger = logging.getLogger(__name__)
@@ -84,16 +86,123 @@ def _copy_repo_tree(src_root: Path, dst_root: Path) -> None:
     shutil.copytree(src_root, dst_root, ignore=_ignore, dirs_exist_ok=True)
 
 
-def _apply_workspace_overlays(
-    workspace: Path,
-    extra_files: dict[str, str] | None,
-    file_overrides: dict[str, str] | None,
-) -> None:
-    for rel_map in (file_overrides or {}, extra_files or {}):
-        for rel_path, content in rel_map.items():
-            target = workspace / rel_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+@dataclass
+class _OverlayUndoLog:
+    original_bytes: dict[Path, bytes] = field(default_factory=dict)
+    created_files: list[Path] = field(default_factory=list)
+    created_dirs: list[Path] = field(default_factory=list)
+
+
+class _WorkspacePool:
+    """Thread-safe pool of pre-copied workspaces supporting single-file CoW/restore."""
+
+    def __init__(self, src_root: Path, pool_root: Path, max_slots: int) -> None:
+        self._src_root = src_root.resolve()
+        self._pool_root = pool_root
+        self._pool_root.mkdir(parents=True, exist_ok=True)
+        self._max_slots = max(1, max_slots)
+        self._lock = threading.Lock()
+        self._available: queue.Queue[Path] = queue.Queue()
+        self._created_slots = 0
+
+    def acquire(self) -> Path:
+        try:
+            return self._available.get_nowait()
+        except queue.Empty:
+            pass
+
+        new_ws: Path | None = None
+        with self._lock:
+            try:
+                return self._available.get_nowait()
+            except queue.Empty:
+                if self._created_slots < self._max_slots:
+                    slot_id = self._created_slots
+                    self._created_slots += 1
+                    new_ws = self._pool_root / f"worker_{slot_id}" / "repo"
+
+        if new_ws is not None:
+            new_ws.mkdir(parents=True, exist_ok=True)
+            _copy_repo_tree(self._src_root, new_ws)
+            return new_ws
+
+        return self._available.get()
+
+    def apply_and_track_overlays(
+        self,
+        workspace: Path,
+        extra_files: dict[str, str] | None,
+        file_overrides: dict[str, str] | None,
+    ) -> _OverlayUndoLog:
+        undo = _OverlayUndoLog()
+        ws_resolved = workspace.resolve()
+        created_set: set[Path] = set()
+        seen_dirs: set[Path] = set()
+
+        for rel_map in (file_overrides or {}, extra_files or {}):
+            for rel_path, content in rel_map.items():
+                target = (ws_resolved / rel_path).resolve()
+                if not target.is_relative_to(ws_resolved):
+                    raise ValueError(f"Sandbox overlay escapes workspace root: {rel_path}")
+
+                # Track missing parent directories before creating them
+                missing_parents: list[Path] = []
+                cur = target.parent
+                while cur != ws_resolved and not cur.exists():
+                    if cur not in seen_dirs:
+                        missing_parents.append(cur)
+                        seen_dirs.add(cur)
+                    cur = cur.parent
+                for d in reversed(missing_parents):
+                    undo.created_dirs.append(d)
+
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_file():
+                    if target not in undo.original_bytes and target not in created_set:
+                        undo.original_bytes[target] = target.read_bytes()
+                    pycache = target.parent / "__pycache__"
+                    if pycache.is_dir():
+                        for pyc in pycache.glob(f"{target.stem}.*.pyc"):
+                            pyc.unlink(missing_ok=True)
+                elif target not in created_set and target not in undo.original_bytes:
+                    undo.created_files.append(target)
+                    created_set.add(target)
+
+                target.write_text(content, encoding="utf-8")
+
+        return undo
+
+    def restore_and_release(
+        self,
+        workspace: Path,
+        undo: _OverlayUndoLog,
+        poisoned: bool = False,
+    ) -> None:
+        try:
+            if poisoned:
+                shutil.rmtree(workspace, ignore_errors=True)
+                workspace.mkdir(parents=True, exist_ok=True)
+                _copy_repo_tree(self._src_root, workspace)
+                return
+
+            for path, original in undo.original_bytes.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(original)
+                pycache = path.parent / "__pycache__"
+                if pycache.is_dir():
+                    for pyc in pycache.glob(f"{path.stem}.*.pyc"):
+                        pyc.unlink(missing_ok=True)
+
+            for path in reversed(undo.created_files):
+                path.unlink(missing_ok=True)
+
+            for d in reversed(undo.created_dirs):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+        finally:
+            self._available.put(workspace)
 
 
 def _build_pytest_args(
@@ -105,6 +214,8 @@ def _build_pytest_args(
     fail_fast: bool,
     extra_pytest_args: list[str] | None,
     targets_file: Path | None = None,
+    targets_file_arg: str | None = None,
+    cache_dir_arg: str | None = None,
 ) -> list[str]:
     args: list[str] = [
         f"--junitxml={junit_path}",
@@ -112,6 +223,8 @@ def _build_pytest_args(
         "ignore::pytest.PytestDeprecationWarning",
         "-q",
     ]
+    if cache_dir_arg is not None:
+        args.extend(["-o", f"cache_dir={cache_dir_arg}"])
     extra_args_list = list(extra_pytest_args or [])
     if "randomly" not in extra_args_list:
         args.extend(["-p", "no:randomly"])
@@ -125,28 +238,40 @@ def _build_pytest_args(
     if tests:
         if targets_file is not None and len(tests) > 15:
             targets_file.write_text("\n".join(tests) + "\n", encoding="utf-8")
-            args.append(f"@{targets_file}")
+            arg_ref = targets_file_arg if targets_file_arg is not None else str(targets_file)
+            args.append(f"@{arg_ref}")
         else:
             args.extend(tests)
     return args
 
 
 class LocalSandboxRunner(BaseSandboxRunner):
-    """Isolated temporary-directory subprocess sandbox (fallback when Docker is unavailable)."""
+    """Isolated temporary-directory subprocess sandbox (reuses pooled worker workspaces)."""
 
     def __init__(self, repo_path: Path, config: DiffGuardConfig | None = None) -> None:
         self.repo_path = repo_path.resolve()
         self.config = config or DiffGuardConfig()
         self._artifact_dir: Path | None = None
+        self._pool_lock = threading.Lock()
+        self._workspace_pool: _WorkspacePool | None = None
 
     def start(self) -> None:
-        if self._artifact_dir is None:
-            self._artifact_dir = Path(tempfile.mkdtemp(prefix="diffguard_local_artifacts_"))
+        with self._pool_lock:
+            if self._artifact_dir is None:
+                self._artifact_dir = Path(tempfile.mkdtemp(prefix="diffguard_local_artifacts_"))
+            if self._workspace_pool is None:
+                self._workspace_pool = _WorkspacePool(
+                    src_root=self.repo_path,
+                    pool_root=self._artifact_dir / "pool",
+                    max_slots=self.config.mutation_workers,
+                )
 
     def stop(self) -> None:
-        if self._artifact_dir is not None and self._artifact_dir.exists():
-            shutil.rmtree(self._artifact_dir, ignore_errors=True)
-            self._artifact_dir = None
+        with self._pool_lock:
+            self._workspace_pool = None
+            if self._artifact_dir is not None and self._artifact_dir.exists():
+                shutil.rmtree(self._artifact_dir, ignore_errors=True)
+                self._artifact_dir = None
 
     def run_pytest(
         self,
@@ -159,21 +284,32 @@ class LocalSandboxRunner(BaseSandboxRunner):
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
     ) -> SandboxExecutionOutput:
-        if self._artifact_dir is None:
+        if self._artifact_dir is None or self._workspace_pool is None:
             self.start()
         assert self._artifact_dir is not None
+        assert self._workspace_pool is not None
 
         effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
         t0 = time.perf_counter()
 
-        with tempfile.TemporaryDirectory(prefix="diffguard_sandbox_") as tmp_dir:
-            workspace = Path(tmp_dir) / "repo"
-            _copy_repo_tree(self.repo_path, workspace)
-            _apply_workspace_overlays(workspace, extra_files, file_overrides)
+        run_dir = self._artifact_dir / f"run_{uuid.uuid4().hex}"
+        run_tmp = run_dir / "tmp"
+        run_cache = run_dir / "pytest_cache"
+        run_tmp.mkdir(parents=True, exist_ok=True)
+        run_cache.mkdir(parents=True, exist_ok=True)
 
-            junit_path = Path(tmp_dir) / "junit.xml"
-            cov_file = Path(tmp_dir) / ".coverage"
-            targets_file = Path(tmp_dir) / "targets.txt"
+        workspace = self._workspace_pool.acquire()
+        undo_log = _OverlayUndoLog()
+        timed_out = False
+
+        try:
+            undo_log = self._workspace_pool.apply_and_track_overlays(
+                workspace, extra_files, file_overrides
+            )
+
+            junit_path = run_dir / "junit.xml"
+            cov_file = run_dir / ".coverage"
+            targets_file = run_dir / "targets.txt"
             pytest_args = _build_pytest_args(
                 workspace=workspace,
                 junit_path=str(junit_path),
@@ -183,11 +319,15 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 fail_fast=fail_fast,
                 extra_pytest_args=extra_pytest_args,
                 targets_file=targets_file,
+                cache_dir_arg=str(run_cache),
             )
 
             env = dict(os.environ)
             env["COVERAGE_FILE"] = str(cov_file)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["TMP"] = str(run_tmp)
+            env["TEMP"] = str(run_tmp)
+            env["TMPDIR"] = str(run_tmp)
             # CRITICAL: prepend isolated workspace paths so editable-installed original code
             # does not shadow mutated files in `workspace`.
             pp_parts = [str(workspace)]
@@ -206,7 +346,6 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 pp_parts.append(env["PYTHONPATH"])
             env["PYTHONPATH"] = os.pathsep.join(pp_parts)
 
-            timed_out = False
             stdout = ""
             stderr = ""
             exit_code = 1
@@ -273,6 +412,9 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 raw_failures=failures,
                 coverage_data_path=persisted_cov,
             )
+        finally:
+            self._workspace_pool.restore_and_release(workspace, undo_log, poisoned=timed_out)
+            shutil.rmtree(run_dir, ignore_errors=True)
 
 
 class DockerSandboxRunner(BaseSandboxRunner):
@@ -290,6 +432,8 @@ class DockerSandboxRunner(BaseSandboxRunner):
         self._container: Any | None = None
         self._host_out_dir: Path | None = None
         self._container_lock = threading.Lock()
+        self._workspace_pool: _WorkspacePool | None = None
+        self._resolved_image: str | None = None
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -305,8 +449,20 @@ class DockerSandboxRunner(BaseSandboxRunner):
             client = self._get_client()
             if self._host_out_dir is None:
                 self._host_out_dir = Path(tempfile.mkdtemp(prefix="diffguard_docker_out_"))
+            if self._workspace_pool is None:
+                self._workspace_pool = _WorkspacePool(
+                    src_root=self.repo_path,
+                    pool_root=self._host_out_dir / "pool",
+                    max_slots=self.config.mutation_workers,
+                )
+            if self._resolved_image is None:
+                self._resolved_image = (
+                    ensure_repo_sandbox_image(self.repo_path, self.config.sandbox_image, client)
+                    if self.config.sandbox_auto_build_deps
+                    else self.config.sandbox_image
+                )
             self._container = client.containers.run(
-                image=self.config.sandbox_image,
+                image=self._resolved_image,
                 command=["sleep", "infinity"],
                 detach=True,
                 network_disabled=True,
@@ -328,6 +484,7 @@ class DockerSandboxRunner(BaseSandboxRunner):
             except Exception as exc:  # pragma: no cover - defensive cleanup
                 logger.warning("Failed to remove sandbox container: %s", exc)
             self._container = None
+        self._workspace_pool = None
         if self._host_out_dir is not None and self._host_out_dir.exists():
             shutil.rmtree(self._host_out_dir, ignore_errors=True)
             self._host_out_dir = None
@@ -343,130 +500,148 @@ class DockerSandboxRunner(BaseSandboxRunner):
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
     ) -> SandboxExecutionOutput:
-        if self._container is None:
+        if self._container is None or self._workspace_pool is None:
             self.start()
         container = self._container
         assert container is not None
         assert self._host_out_dir is not None
+        assert self._workspace_pool is not None
 
         run_id = uuid.uuid4().hex
-        host_run_dir = self._host_out_dir / run_id
-        host_ws_dir = host_run_dir / "repo"
-        host_ws_dir.mkdir(parents=True, exist_ok=True)
-        _copy_repo_tree(self.repo_path, host_ws_dir)
-        _apply_workspace_overlays(host_ws_dir, extra_files, file_overrides)
+        host_run_dir = self._host_out_dir / f"run_{run_id}"
+        host_run_dir.mkdir(parents=True, exist_ok=True)
 
-        container_ws = f"/tmp/sandbox_out/{run_id}/repo"
-        container_junit = f"/tmp/sandbox_out/{run_id}/junit.xml"
-        container_cov = f"/tmp/sandbox_out/{run_id}/.coverage"
+        host_ws_dir = self._workspace_pool.acquire()
+        worker_name = host_ws_dir.parent.name
+        container_ws = f"/tmp/sandbox_out/pool/{worker_name}/repo"
+        container_junit = f"/tmp/sandbox_out/run_{run_id}/junit.xml"
+        container_cov = f"/tmp/sandbox_out/run_{run_id}/.coverage"
+        container_targets = f"/tmp/sandbox_out/run_{run_id}/targets.txt"
+        container_cache = f"/tmp/sandbox_out/run_{run_id}/pytest_cache"
 
-        pp_entries = [container_ws]
-        if (host_ws_dir / "src").is_dir():
-            pp_entries.insert(0, f"{container_ws}/src")
-        elif (
-            "/" not in self.config.src_dir
-            and "\\" not in self.config.src_dir
-            and self.config.src_dir not in (".", "")
-            and (host_ws_dir / self.config.src_dir).is_dir()
-        ):
-            pp_entries.insert(0, f"{container_ws}/{self.config.src_dir}")
-
-        pytest_args = _build_pytest_args(
-            workspace=host_ws_dir,
-            junit_path=container_junit,
-            tests=tests,
-            collect_coverage=collect_coverage,
-            cov_target=cov_target,
-            fail_fast=fail_fast,
-            extra_pytest_args=extra_pytest_args,
-        )
-
-        effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
+        undo_log = _OverlayUndoLog()
         timed_out = False
-        timeout_event = threading.Event()
-        timer = threading.Timer(
-            effective_timeout,
-            self._kill_on_timeout,
-            args=(container, timeout_event),
-        )
-        timer.start()
-        t0 = time.perf_counter()
 
         try:
-            exec_res = container.exec_run(
-                cmd=["pytest", *pytest_args],
-                workdir=container_ws,
-                environment={
-                    "COVERAGE_FILE": container_cov,
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "PYTHONPATH": ":".join(pp_entries),
-                },
-                demux=True,
+            undo_log = self._workspace_pool.apply_and_track_overlays(
+                host_ws_dir, extra_files, file_overrides
             )
-            exit_code = int(exec_res.exit_code)
-            raw_out, raw_err = (
-                exec_res.output
-                if isinstance(exec_res.output, tuple)
-                else (
-                    exec_res.output,
-                    b"",
+
+            pp_entries = [container_ws]
+            if (host_ws_dir / "src").is_dir():
+                pp_entries.insert(0, f"{container_ws}/src")
+            elif (
+                "/" not in self.config.src_dir
+                and "\\" not in self.config.src_dir
+                and self.config.src_dir not in (".", "")
+                and (host_ws_dir / self.config.src_dir).is_dir()
+            ):
+                pp_entries.insert(0, f"{container_ws}/{self.config.src_dir}")
+
+            pytest_args = _build_pytest_args(
+                workspace=host_ws_dir,
+                junit_path=container_junit,
+                tests=tests,
+                collect_coverage=collect_coverage,
+                cov_target=cov_target,
+                fail_fast=fail_fast,
+                extra_pytest_args=extra_pytest_args,
+                targets_file=host_run_dir / "targets.txt",
+                targets_file_arg=container_targets,
+                cache_dir_arg=container_cache,
+            )
+
+            effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
+            timeout_event = threading.Event()
+            timer = threading.Timer(
+                effective_timeout,
+                self._kill_on_timeout,
+                args=(container, timeout_event),
+            )
+            timer.start()
+            t0 = time.perf_counter()
+
+            try:
+                exec_res = container.exec_run(
+                    cmd=["pytest", *pytest_args],
+                    workdir=container_ws,
+                    environment={
+                        "COVERAGE_FILE": container_cov,
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTHONPATH": ":".join(pp_entries),
+                    },
+                    demux=True,
                 )
-            )
-            stdout = (raw_out or b"").decode("utf-8", errors="replace")
-            stderr = (raw_err or b"").decode("utf-8", errors="replace")
-        except Exception as exc:
-            timed_out = True
-            exit_code = 124
-            stdout = ""
-            stderr = str(exc)
-        finally:
-            timer.cancel()
-            if timeout_event.is_set():
+                exit_code = int(exec_res.exit_code)
+                raw_out, raw_err = (
+                    exec_res.output
+                    if isinstance(exec_res.output, tuple)
+                    else (
+                        exec_res.output,
+                        b"",
+                    )
+                )
+                stdout = (raw_out or b"").decode("utf-8", errors="replace")
+                stderr = (raw_err or b"").decode("utf-8", errors="replace")
+            except Exception as exc:
                 timed_out = True
                 exit_code = 124
-                with self._container_lock:
-                    if self._container is container and container is not None:
-                        try:
-                            container.remove(force=True)
-                        except Exception:  # pragma: no cover - defensive cleanup
-                            pass
-                        self._container = None
+                stdout = ""
+                stderr = str(exc)
+            finally:
+                timer.cancel()
+                if timeout_event.is_set():
+                    timed_out = True
+                    exit_code = 124
+                    with self._container_lock:
+                        if self._container is container and container is not None:
+                            try:
+                                container.remove(force=True)
+                            except Exception:  # pragma: no cover - defensive cleanup
+                                pass
+                            self._container = None
 
-        duration_ms = int((time.perf_counter() - t0) * 1000)
+            duration_ms = int((time.perf_counter() - t0) * 1000)
 
-        host_junit = host_run_dir / "junit.xml"
-        passed, failed, failures = parse_junit_xml(host_junit)
-        if exit_code != 0 and not timed_out and not failures and (passed + failed == 0):
-            passed, failed, failures = parse_pytest_stdout_fallback(stdout, stderr)
-        if timed_out and not failures:
-            failures = [
-                {
-                    "test_name": tests[0] if tests else "<docker-sandbox>",
-                    "message": (
-                        f"Docker container execution exceeded timeout of {effective_timeout}s"
-                    ),
-                    "traceback": stderr[-1500:],
-                }
-            ]
-            failed = max(failed, 1)
+            host_junit = host_run_dir / "junit.xml"
+            passed, failed, failures = parse_junit_xml(host_junit)
+            if exit_code != 0 and not timed_out and not failures and (passed + failed == 0):
+                passed, failed, failures = parse_pytest_stdout_fallback(stdout, stderr)
+            if timed_out and not failures:
+                failures = [
+                    {
+                        "test_name": tests[0] if tests else "<docker-sandbox>",
+                        "message": (
+                            f"Docker container execution exceeded timeout of {effective_timeout}s"
+                        ),
+                        "traceback": stderr[-1500:],
+                    }
+                ]
+                failed = max(failed, 1)
 
-        host_cov = host_run_dir / ".coverage"
-        cov_path = host_cov if (collect_coverage and host_cov.is_file()) else None
+            persisted_cov: Path | None = None
+            host_cov = host_run_dir / ".coverage"
+            if collect_coverage and host_cov.is_file():
+                persisted_cov = self._host_out_dir / f"cov_{uuid.uuid4().hex}.sqlite"
+                shutil.copy2(host_cov, persisted_cov)
 
-        result = SandboxResult(
-            exit_code=exit_code,
-            passed_count=passed,
-            failed_count=failed,
-            duration_ms=duration_ms,
-            stdout_tail="\n".join(stdout.splitlines()[-40:]),
-            stderr_tail="\n".join(stderr.splitlines()[-30:]),
-            timed_out=timed_out,
-        )
-        return SandboxExecutionOutput(
-            result=result,
-            raw_failures=failures,
-            coverage_data_path=cov_path,
-        )
+            result = SandboxResult(
+                exit_code=exit_code,
+                passed_count=passed,
+                failed_count=failed,
+                duration_ms=duration_ms,
+                stdout_tail="\n".join(stdout.splitlines()[-40:]),
+                stderr_tail="\n".join(stderr.splitlines()[-30:]),
+                timed_out=timed_out,
+            )
+            return SandboxExecutionOutput(
+                result=result,
+                raw_failures=failures,
+                coverage_data_path=persisted_cov,
+            )
+        finally:
+            self._workspace_pool.restore_and_release(host_ws_dir, undo_log, poisoned=timed_out)
+            shutil.rmtree(host_run_dir, ignore_errors=True)
 
     def _kill_on_timeout(self, container: Any, timeout_event: threading.Event) -> None:
         timeout_event.set()

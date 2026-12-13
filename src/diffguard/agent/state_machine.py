@@ -33,6 +33,7 @@ class AgentState(StrEnum):
     REPAIR = "REPAIR"
     MUTATION_GUIDED_GEN = "MUTATION_GUIDED_GEN"
     SUSPECTED_BUG_FOUND = "SUSPECTED_BUG_FOUND"
+    ORACLE_DISMISSED = "ORACLE_DISMISSED"
     ACCEPTED = "ACCEPTED"
     FAILED_TERMINATE = "FAILED_TERMINATE"
 
@@ -60,12 +61,14 @@ class ControlledHealingAgent:
         self.router = router
         self.config = config
         self.classifier = classifier or FailureClassifier()
+        self._oracle_reviews_used = 0
 
     async def generate_and_heal(
         self,
         context: ContextBundle,
         test_file_path: str,
         sandbox: BaseSandboxRunner,
+        base_file_overrides: dict[str, str] | None = None,
     ) -> AgentOutcome:
         """Run `GENERATE_DRAFT -> SANDBOX_RUN -> CLASSIFY_FAILURE -> REPAIR` loop."""
         traces: list[AgentStepTrace] = []
@@ -153,22 +156,26 @@ class ControlledHealingAgent:
             diagnoses = self.classifier.classify(sb_res, test_file_path, exec_out.raw_failures)
             non_repairable = [d for d in diagnoses if not d.repairable]
             if non_repairable:
-                # Test Oracle isolation: halt auto-repair immediately!
+                # Test Oracle isolation: halt auto-repair immediately, then grade via base diff
                 bug_notes = "; ".join(
                     f"{d.category.value}: {d.error_summary}" for d in non_repairable
                 )
-                await self._optional_oracle_review(
+                graded_bugs = await self._grade_non_repairable_failures(
                     context=context,
                     test_code=current_code,
-                    diagnoses=non_repairable,
+                    test_file_path=test_file_path,
+                    non_repairable=non_repairable,
+                    sandbox=sandbox,
+                    base_file_overrides=base_file_overrides,
                     traces=traces,
                     step_index=step_idx,
+                    timed_out=sb_res.timed_out,
                 )
                 return AgentOutcome(
                     accepted=False,
                     test_file_path=test_file_path,
                     test_code=current_code,
-                    suspected_bugs=[d for d in non_repairable if d.suspected_source_bug],
+                    suspected_bugs=graded_bugs,
                     traces=traces,
                     termination_reason=f"Halted by Test Oracle isolation: {bug_notes}",
                 )
@@ -267,6 +274,7 @@ class ControlledHealingAgent:
         test_file_path: str,
         survived_mutants: list[Mutant],
         sandbox: BaseSandboxRunner,
+        base_file_overrides: dict[str, str] | None = None,
     ) -> AgentOutcome:
         """Ask Tier-2 model to add boundary assertions targeting survived AST mutants."""
         traces: list[AgentStepTrace] = []
@@ -352,60 +360,245 @@ class ControlledHealingAgent:
             )
 
         diagnoses = self.classifier.classify(sb_res, test_file_path, exec_out.raw_failures)
-        suspected = [d for d in diagnoses if d.suspected_source_bug]
+        non_repairable = [d for d in diagnoses if not d.repairable]
+        if non_repairable:
+            graded_bugs = await self._grade_non_repairable_failures(
+                context=context,
+                test_code=candidate_code,
+                test_file_path=test_file_path,
+                non_repairable=non_repairable,
+                sandbox=sandbox,
+                base_file_overrides=base_file_overrides,
+                traces=traces,
+                step_index=len(traces) + 1,
+                timed_out=sb_res.timed_out,
+            )
+            return AgentOutcome(
+                accepted=False,
+                test_file_path=test_file_path,
+                test_code=current_test_code,
+                suspected_bugs=graded_bugs,
+                traces=traces,
+                termination_reason="Reinforced test failed in sandbox; kept previous passing test",
+            )
         return AgentOutcome(
             accepted=False,
             test_file_path=test_file_path,
             test_code=current_test_code,
-            suspected_bugs=suspected,
+            suspected_bugs=[],
             traces=traces,
             termination_reason="Reinforced test failed in sandbox; kept previous passing test",
         )
 
-    async def _optional_oracle_review(
+    def _run_differential_base_check(
+        self,
+        test_file_path: str,
+        test_code: str,
+        sandbox: BaseSandboxRunner,
+        base_file_overrides: dict[str, str] | None,
+        timed_out: bool,
+    ) -> bool | None:
+        if timed_out or not base_file_overrides:
+            return None
+        base_out = sandbox.run_pytest(
+            tests=[test_file_path],
+            extra_files={test_file_path: test_code},
+            file_overrides=base_file_overrides,
+        )
+        base_res = base_out.result
+        if base_res.exit_code == 0 and not base_res.timed_out:
+            return True
+
+        combined = "\n".join(
+            [
+                base_res.stdout_tail,
+                base_res.stderr_tail,
+                *(
+                    f.get("message", "") + "\n" + f.get("traceback", "")
+                    for f in base_out.raw_failures
+                ),
+            ]
+        )
+        # Missing symbol / signature changed in PR -> inconclusive differential signal
+        if any(
+            marker in combined
+            for marker in (
+                "ImportError",
+                "ModuleNotFoundError",
+                "NameError",
+                "AttributeError",
+                "positional argument",
+                "keyword argument",
+                "unexpected keyword",
+            )
+        ):
+            return None
+        return False
+
+    async def _grade_non_repairable_failures(
         self,
         context: ContextBundle,
         test_code: str,
-        diagnoses: list[FailureDiagnosis],
+        test_file_path: str,
+        non_repairable: list[FailureDiagnosis],
+        sandbox: BaseSandboxRunner,
+        base_file_overrides: dict[str, str] | None,
         traces: list[AgentStepTrace],
         step_index: int,
-    ) -> None:
-        """Consult Tier-2 for confidence note without modifying assertions."""
-        note = "Test Oracle lock: halted auto-repair on assertion/runtime failure"
-        model_used = "oracle_guard"
+        timed_out: bool,
+    ) -> list[FailureDiagnosis]:
+        """Grade Test Oracle conflicts via base-ref differential check and Tier-2 review."""
+        diff_verified = self._run_differential_base_check(
+            test_file_path=test_file_path,
+            test_code=test_code,
+            sandbox=sandbox,
+            base_file_overrides=base_file_overrides,
+            timed_out=timed_out,
+        )
+        raw_suspected = [d for d in non_repairable if d.suspected_source_bug]
+        if not raw_suspected:
+            return []
+
+        if diff_verified is True:
+            graded = [
+                d.model_copy(update={"differential_verified": True, "oracle_confidence": 1.0})
+                for d in raw_suspected
+            ]
+            traces.append(
+                AgentStepTrace(
+                    step_index=step_index,
+                    state=AgentState.SUSPECTED_BUG_FOUND.value,
+                    model_used="differential_oracle",
+                    sandbox_exit_code=1,
+                    note=(
+                        "Differential check confirmed regression: "
+                        "test passed on base_ref and failed on head_ref"
+                    ),
+                )
+            )
+            return graded
+
+        review: OracleReviewPayload | None = None
+        review_model = "oracle_guard"
         p_tok = 0
         c_tok = 0
         cost = 0.0
+        review_capped = self._oracle_reviews_used >= self.config.max_oracle_reviews_per_pr
 
-        try:
-            self.router.check_budget()
-            resp = await self.router.invoke(
-                task=TaskComplexity.ORACLE_REVIEW,
-                system_prompt=SYSTEM_PROMPT_TEST_GEN,
-                user_prompt=build_oracle_review_prompt(context, test_code, diagnoses),
-            )
-            review = OracleReviewPayload.model_validate_json(extract_json_object(resp.content))
-            model_used = resp.model
-            p_tok = resp.prompt_tokens
-            c_tok = resp.completion_tokens
-            cost = resp.estimated_cost_usd
-            note = (
-                f"Oracle review (likely_bug={review.likely_source_bug}, "
-                f"conf={review.confidence:.2f}): {review.analysis[:140]}"
-            )
-        except Exception:
-            # Best-effort review; never block Oracle lock on secondary review failure
-            pass
+        if not review_capped:
+            try:
+                self.router.check_budget()
+                self._oracle_reviews_used += 1
+                resp = await self.router.invoke(
+                    task=TaskComplexity.ORACLE_REVIEW,
+                    system_prompt=SYSTEM_PROMPT_TEST_GEN,
+                    user_prompt=build_oracle_review_prompt(context, test_code, non_repairable),
+                )
+                review = OracleReviewPayload.model_validate_json(extract_json_object(resp.content))
+                review_model = resp.model
+                p_tok = resp.prompt_tokens
+                c_tok = resp.completion_tokens
+                cost = resp.estimated_cost_usd
+            except Exception:
+                review = None
 
+        if review is not None:
+            dismiss = (
+                not review.likely_source_bug
+                or (
+                    diff_verified is False
+                    and review.confidence < self.config.oracle_fail_confidence
+                )
+                or review.confidence < self.config.oracle_warn_confidence
+            )
+            if dismiss:
+                traces.append(
+                    AgentStepTrace(
+                        step_index=step_index,
+                        state=AgentState.ORACLE_DISMISSED.value,
+                        model_used=review_model,
+                        prompt_tokens=p_tok,
+                        completion_tokens=c_tok,
+                        estimated_cost_usd=cost,
+                        sandbox_exit_code=1,
+                        note=(
+                            "Dismissed AI assumption mismatch "
+                            f"(likely_bug={review.likely_source_bug}, "
+                            f"conf={review.confidence:.2f}, diff={diff_verified}): "
+                            f"{review.analysis[:120]}"
+                        ),
+                    )
+                )
+                return []
+
+            eff_conf = (
+                min(
+                    review.confidence,
+                    max(
+                        self.config.oracle_warn_confidence,
+                        self.config.oracle_fail_confidence - 0.05,
+                    ),
+                )
+                if diff_verified is False
+                else review.confidence
+            )
+            graded = [
+                d.model_copy(
+                    update={"differential_verified": diff_verified, "oracle_confidence": eff_conf}
+                )
+                for d in raw_suspected
+            ]
+            traces.append(
+                AgentStepTrace(
+                    step_index=step_index,
+                    state=AgentState.SUSPECTED_BUG_FOUND.value,
+                    model_used=review_model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    estimated_cost_usd=cost,
+                    sandbox_exit_code=1,
+                    note=(
+                        f"Oracle review (likely_bug={review.likely_source_bug}, "
+                        f"conf={eff_conf:.2f}, diff={diff_verified}): {review.analysis[:120]}"
+                    ),
+                )
+            )
+            return graded
+
+        # Tier-2 review skipped (budget/cap) or failed
+        if diff_verified is False:
+            traces.append(
+                AgentStepTrace(
+                    step_index=step_index,
+                    state=AgentState.ORACLE_DISMISSED.value,
+                    model_used="differential_oracle",
+                    sandbox_exit_code=1,
+                    note=(
+                        "Dismissed: test also failed identically on base_ref "
+                        "(pre-existing behavior)"
+                    ),
+                )
+            )
+            return []
+
+        fallback_conf = 0.70 if review_capped else None
+        graded = [
+            d.model_copy(
+                update={"differential_verified": diff_verified, "oracle_confidence": fallback_conf}
+            )
+            for d in raw_suspected
+        ]
         traces.append(
             AgentStepTrace(
                 step_index=step_index,
                 state=AgentState.SUSPECTED_BUG_FOUND.value,
-                model_used=model_used,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-                estimated_cost_usd=cost,
+                model_used=review_model,
                 sandbox_exit_code=1,
-                note=note,
+                note=(
+                    "Test Oracle lock capped at WARN without review"
+                    if review_capped
+                    else "Test Oracle lock: halted auto-repair on assertion/runtime failure"
+                ),
             )
         )
+        return graded

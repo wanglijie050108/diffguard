@@ -187,3 +187,57 @@ def test_clean_context_test_id_preserves_pipe_in_parametrize_id() -> None:
     assert (
         _clean_context_test_id(raw) == "tests/test_options.py::test_choice[choices4-[TEXT|INTEGER]]"
     )
+
+
+def test_import_scoped_call_graph_disambiguates_homonyms_and_filters_dict_get_noise(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src" / "auth").mkdir(parents=True)
+    (tmp_path / "src" / "pay").mkdir(parents=True)
+    (tmp_path / "tests").mkdir()
+
+    (tmp_path / "src" / "auth" / "service.py").write_text(
+        "def parse(token: str) -> str:\n    return token.strip()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "pay" / "service.py").write_text(
+        "def parse(payload: str) -> str:\n    return payload.upper()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "cache.py").write_text(
+        "class Cache:\n    def get(self, key: str) -> str:\n        return key\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "conftest.py").write_text(
+        "import pytest\nfrom src.cache import Cache\n\n"
+        "@pytest.fixture\ndef cache_client():\n    return Cache()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_auth.py").write_text(
+        "from src.auth.service import parse\n\n"
+        "def test_auth_parse():\n"
+        "    d = {'k': 'v'}\n"
+        "    _ = d.get('k')\n"
+        "    assert parse(' ok ') == 'ok'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_cache_user.py").write_text(
+        "def test_cache_via_conftest(cache_client):\n    assert cache_client.get('abc') == 'abc'\n",
+        encoding="utf-8",
+    )
+
+    cg = CallGraphEngine()
+    cg.build(tmp_path)
+
+    # Modifying src/auth/service.py::parse must hit ONLY test_auth_parse (NOT test_pay)
+    auth_hits = cg.reverse_bfs(["src/auth/service.py::parse"])
+    assert "tests/test_auth.py::test_auth_parse" in auth_hits
+
+    pay_hits = cg.reverse_bfs(["src/pay/service.py::parse"])
+    assert "tests/test_auth.py::test_auth_parse" not in pay_hits
+
+    # Dict `.get()` in test_auth must NOT link to unimported Cache.get;
+    # meanwhile test_cache_user inherits Cache import via conftest.py!
+    cache_hits = cg.reverse_bfs(["src/cache.py::Cache.get"])
+    assert "tests/test_auth.py::test_auth_parse" not in cache_hits
+    assert "tests/test_cache_user.py::test_cache_via_conftest" in cache_hits

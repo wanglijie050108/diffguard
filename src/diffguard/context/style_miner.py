@@ -12,6 +12,7 @@ class RepositoryStyle(BaseModel):
     """提取自目标仓库的 pytest 夹具、Mock 习惯与 Few-Shot 测试样例。"""
 
     fixtures: list[str] = Field(default_factory=list)
+    fixture_definitions: list[str] = Field(default_factory=list)
     mock_style: str = "unittest.mock"  # "pytest-mock (mocker)" | "unittest.mock" | "none"
     few_shot_examples: list[str] = Field(default_factory=list)
     reference_test_files: list[str] = Field(default_factory=list)
@@ -27,20 +28,36 @@ def _is_fixture_decorator(dec: ast.expr) -> bool:
     return False
 
 
-def _extract_fixtures_from_file(path: Path) -> list[str]:
+def _extract_fixtures_from_file(path: Path) -> tuple[list[str], list[str]]:
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(source)
     except (OSError, SyntaxError):
-        return []
+        return [], []
 
+    lines = source.splitlines()
     fixtures: list[str] = []
+    definitions: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if any(_is_fixture_decorator(d) for d in node.decorator_list):
                 args = [a.arg for a in node.args.args]
-                fixtures.append(f"{node.name}({', '.join(args)})")
-    return fixtures
+                sig_label = f"{node.name}({', '.join(args)})"
+                fixtures.append(sig_label)
+                start = (
+                    min(d.lineno for d in node.decorator_list)
+                    if node.decorator_list
+                    else node.lineno
+                )
+                end = node.end_lineno or node.lineno
+                if end - start + 1 <= 7:
+                    snippet = "\n".join(lines[start - 1 : end])
+                else:
+                    body_start = node.body[0].lineno if node.body else node.lineno + 1
+                    header = "\n".join(lines[start - 1 : body_start - 1])
+                    snippet = f"{header}\n    ..."
+                definitions.append(snippet)
+    return fixtures, definitions
 
 
 def _extract_test_functions(path: Path, limit: int) -> tuple[list[str], str]:
@@ -93,11 +110,14 @@ class StyleMiner:
 
         # 1. Scan conftest.py files
         fixtures: list[str] = []
+        fixture_defs: list[str] = []
         conftest_files = sorted(resolved_root.rglob("conftest.py"))
         for cf in conftest_files:
             if ".venv" in cf.parts or ".git" in cf.parts:
                 continue
-            fixtures.extend(_extract_fixtures_from_file(cf))
+            names, defs = _extract_fixtures_from_file(cf)
+            fixtures.extend(names)
+            fixture_defs.extend(defs)
 
         # 2. Rank test files by name similarity to target module
         candidate_tests: list[Path] = []
@@ -136,6 +156,7 @@ class StyleMiner:
 
         return RepositoryStyle(
             fixtures=sorted(set(fixtures)),
+            fixture_definitions=list(dict.fromkeys(fixture_defs)),
             mock_style=detected_mock,
             few_shot_examples=examples[:max_examples],
             reference_test_files=ref_files,

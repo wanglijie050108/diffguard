@@ -17,3 +17,7 @@ class AbstractCodeParser(ABC):
     @abstractmethod
     def extract_calls(self, source: str, file_path: str) -> list[CallEdge]:
         """Extract all function/method call edges within source."""
+
+    def extract_imports(self, source: str, file_path: str) -> dict[str, str]:
+        """Return `{local_name_or_alias: resolved_module_or_symbol}` import bindings."""
+        return {}
