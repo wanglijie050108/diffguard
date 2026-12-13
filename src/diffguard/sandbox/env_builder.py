@@ -40,9 +40,37 @@ _IGNORED_DEV_TOOLS = frozenset(
         "sphinx_autobuild",
         "pallets_sphinx_themes",
         "sphinxcontrib_log_cabinet",
+        "mkdocs",
+        "mkdocs_material",
+        "mkdocstrings",
+        "mkdocstrings_python",
+        "mkautodoc",
+        "bandit",
+        "twine",
+        "build",
+        "hatch",
+        "hatchling",
+        "types_requests",
+        "types_setuptools",
+        "coverage",
     }
 )
 _PREINSTALLED_SANDBOX_PKGS = frozenset({"pytest", "pytest_cov", "pytest_randomly", "coverage"})
+_IGNORED_OPTIONAL_GROUPS = frozenset(
+    {
+        "doc",
+        "docs",
+        "docs-auto",
+        "documentation",
+        "lint",
+        "typing",
+        "typecheck",
+        "style",
+        "format",
+        "pre-commit",
+        "gha-update",
+    }
+)
 
 
 def _should_include_spec(spec: str) -> bool:
@@ -70,11 +98,19 @@ def _parse_requirements_file(path: Path) -> list[str]:
 
     for raw in lines:
         line = raw.strip()
-        if not line or line.startswith("#") or line.startswith(("-r ", "--requirement", "-e ")):
+        if (
+            not line
+            or line.startswith("#")
+            or line.startswith(("-r ", "--requirement", "-e ", "--editable", ".", "/", "git+"))
+        ):
             continue
-        # Strip inline comment
+        # Strip inline comment and --hash=... suffixes
         if " #" in line:
             line = line.split(" #", 1)[0].strip()
+        if "--hash=" in line:
+            line = re.sub(r"\s+--hash=\S+", "", line).strip()
+        if line.endswith("\\"):
+            line = line[:-1].strip()
         if line:
             specs.append(line)
     return specs
@@ -135,12 +171,35 @@ def compute_dependency_fingerprint(
             if isinstance(raw_deps, list):
                 specs.extend(str(item).strip() for item in raw_deps if str(item).strip())
 
+            proj_name = project.get("name")
+            norm_proj_name = (
+                _normalize_dist_name(proj_name)
+                if isinstance(proj_name, str) and proj_name.strip()
+                else ""
+            )
+
             if isinstance(opt_deps, dict):
                 for group, items in opt_deps.items():
-                    if str(group).lower() in allowed_groups and isinstance(items, list):
-                        specs.extend(str(item).strip() for item in items if str(item).strip())
+                    grp_l = str(group).lower()
+                    include_group = grp_l in allowed_groups or (
+                        grp_l not in _IGNORED_OPTIONAL_GROUPS
+                        and not grp_l.startswith(("doc", "lint", "typ"))
+                    )
+                    if include_group and isinstance(items, list):
+                        for item in items:
+                            item_str = str(item).strip()
+                            if not item_str:
+                                continue
+                            # Skip self-referential extras (e.g. `all = ["pkg[http2]"]`)
+                            m_pkg = re.match(r"^([A-Za-z0-9._-]+)", item_str)
+                            if (
+                                norm_proj_name
+                                and m_pkg
+                                and _normalize_dist_name(m_pkg.group(1)) == norm_proj_name
+                            ):
+                                continue
+                            specs.append(item_str)
 
-            proj_name = project.get("name")
             if isinstance(proj_name, str) and proj_name.strip():
                 raw_ver = project.get("version")
                 proj_ver = str(raw_ver).strip() if isinstance(raw_ver, str) else "0.0.0"

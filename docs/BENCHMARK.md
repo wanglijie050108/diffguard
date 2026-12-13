@@ -241,3 +241,66 @@ uv run --no-sync python -u benchmarks/run_ablation.py `
 1. **`0fde8db3`（G2 质与态双提升）**：V1.0 G2 因 AI 误解内部 `assign_args` 误报 `FAIL`（变异得分 `91.7%`）；V1.1 G2 不仅通过（`PASS`），还在增强上下文帮助下成功击杀幸存变异体，将变异得分从 **`91.7%` 提升至 `100.0%`**（`GENERATE_DRAFT -> ACCEPTED -> MUTATION_GUIDED_GEN`）。
 2. **`9016a2b6`（G1/G2 双双转绿降本）**：V1.0 G1 与 G2 均因剩余模块误报 Oracle Lock 失败（耗时 `140.3s` / `129.4s`，成本 `$0.1787` / `$0.1182`）；V1.1 下 G1 与 G2 **全部转为 `PASS`**，单提交成本分别降至 **`$0.0388`（-78.3%）** 与 **`$0.0269`（-77.2%）**，耗时缩短 **`41.0%` / `34.4%`**。
 3. **如实暴露的新短板（`7e2545f4`）**：本次 V1.1 复测中 `deepseek-chat` 在 `7e2545f4` 上产出的初稿出现断言误判，V1.1 差分鉴谎正确将其判定为 `ORACLE_DISMISSED` 并安全丢弃（未误报 Source Bug）；但由于当前状态机在 `ORACLE_DISMISSED` 后直接终止而不是携带“非 Bug 反馈”重生成一次，导致该提交退回至基线低变异得分 `12.5%` 而触发变异门槛 `FAIL`（而 V1.0 那次恰好首次采样直接命中）。这一发现指明了下一阶段的直接优化方向：对 `ORACLE_DISMISSED` 增加 1 轮带修正提示的重新生成机会。
+
+---
+
+## 7. V1.2 实测验证：`ORACLE_DISMISSED` 受控重生成、异步/外部 I-O 攻关与第二异构靶场 `encode/httpx`
+
+本阶段完成两项核心升级并全部通过真机离线 Docker（`network_disabled=True`）+ 真实 DeepSeek（`deepseek-chat` / `deepseek-reasoner`）实测，复现脚本为 [verify_v12_async_and_httpx.py](../scripts/verify_v12_async_and_httpx.py)（原始报告落盘于 `benchmarks/results/v12_async_httpx_report.json`）：
+
+```powershell
+uv run --no-sync python scripts/verify_v12_async_and_httpx.py
+```
+
+### 7.1 任务 A：`ORACLE_DISMISSED` 后最多 1 次全新重生成（`REGENERATE_AFTER_DISMISS`）
+
+- **状态机机制**：在 `ControlledHealingAgent.generate_and_heal` 中新增 `REGENERATE_AFTER_DISMISS` 状态与 `max_regen_after_dismiss=1` 上限——仅当差分鉴谎/复核明确将误判归类为 `ORACLE_DISMISSED`（AI 误解既有接口契约，而非源码回归）时，携带简短误解原因让模型从头重写 1 份新测试；对于差分实锤回归（`differential_verified=True`）或疑似源码 Bug（`SUSPECTED_BUG_FOUND`）依然死守 Test Oracle 隔离铁律，绝不重生成或篡改断言。
+- **真机实测结果**：
+  1. **`pallets/click@7e2545f4` 回归验证**：在完整 `7e2545f4~1` 离线 Docker 覆盖率索引下，G2 门禁结果为 **`PASS`**（增量行覆盖率 **`100.0%`**，变异得分 **`100.0%` (`8/8`)**，耗时 `103,993ms`，成本 `$0.0000`）。
+  2. **离线异步对照实验（Exp B）实测触发链路**：V1.1 遗留分类器组真机轨迹记录为 `['GENERATE_DRAFT', 'ORACLE_DISMISSED', 'REGENERATE_AFTER_DISMISS', 'SUSPECTED_BUG_FOUND']`，实证该机制严格按上限仅重生成 `1` 次并在二次冲突时安全停机，无死循环；同时单测 `test_regenerate_after_oracle_dismissed_recovers_and_caps_at_one` 验证了“驳回后重生成转绿”、“上限封顶 1 次”与“实锤回归绝不重生成”三条边界。
+
+### 7.2 改进 #6：异步 `async/await` 与外部 I/O 自动 Mock（断网 Docker `network_disabled=True` 实测）
+
+构建含 `async def fetch_user_tier(client: httpx.AsyncClient, user_id: str)` 及多状态码分支的异步 HTTP 客户端仓库（邻近测试使用 `@pytest.mark.anyio` 与 `httpx.MockTransport`），在完全断网（`network_disabled=True`）Docker 容器中以真实 DeepSeek 对比：
+
+| 实验组 | 沙箱网络状态 | 结果 | 状态机轨迹 | 结论说明 |
+| :--- | :---: | :---: | :--- | :--- |
+| **V1.1 基线（无异步/I-O 提示 + 旧分类器）** | `network_disabled=True` | ❌ `accepted=False` | `GENERATE_DRAFT -> ORACLE_DISMISSED -> REGENERATE_AFTER_DISMISS -> SUSPECTED_BUG_FOUND` | 缺少断网/异步框架约束，且旧分类器将异步/断网错误误判为不可修 `RUNTIME_CRASH` |
+| **V1.2 异步与 I/O 增强版（AST + StyleMiner + 断网约束）** | `network_disabled=True` | ✅ **`accepted=True`** | **`GENERATE_DRAFT -> ACCEPTED`** | 自动识别 `async/await` + `httpx` + `@pytest.mark.anyio` + `httpx.MockTransport`，**首稿一次通过（0 轮返工）** |
+| **故障注入 #1：缺失 `@pytest.mark.anyio` 标记** | `network_disabled=True` | ✅ **`accepted=True`** | `FIXTURE_OR_ENV` 自愈通过 | `FailureClassifier` 正确判为 `repairable=True`，DeepSeek 自动补齐异步标记跑通 |
+| **故障注入 #2：未打桩直连外网触发 `httpx.ConnectError`** | `network_disabled=True` | ✅ **`accepted=True`** | `MOCK_ERROR` 自愈通过 | `FailureClassifier` 正确判为 `repairable=True`，DeepSeek 自动改用内存替身在断网沙箱跑通 |
+
+### 7.3 第二真实异构开源靶场：`encode/httpx`（5 历史提交，断网 Docker G0/G1/G2 实测）
+
+#### 异构仓库接入实录（真实暴露并修复的 3 处底层沙箱问题）
+1. **运行时可选依赖分层构建（`env_builder.py`）**：`httpx` 将 `h2`、`socksio`、`brotli`、`zstandard`、`click`/`rich` 声明在 `pyproject.toml` 的 `[project.optional-dependencies]` 而非 `dependencies`。升级 `env_builder.py` 自动纳入非 `docs`/`lint`/`typing` 的运行时特性分组并过滤自引用 extra 后，`diffguard-env:4ca36d8f84a6` 镜像下 `tests/client/test_async_client.py` 从 `48/52`（4 项缺 `h2`）提升至 **`52/52` 全绿（`2,260ms`）**。
+2. **`filterwarnings = ["error"]` 与覆盖率告警冲突（`runner.py`）**：`httpx` 开启了严格告警即报错，触发 `coverage.exceptions.CoverageWarning` 导致测试未启动即崩溃。在开启覆盖率采集时追加 `-W ignore::coverage.exceptions.CoverageWarning` 后，全仓 `1,417` 条测试在断网容器内跑通 **`1,413` 条**（仅 3 条显式标记 `@pytest.mark.network` 的外网代理用例和 1 条新版 `click` 弃用告警失败）。
+3. **大选测集 `@targets.txt` 缺陷修复与通用 `sandbox_pytest_args` 配置（`runner.py` / `config.py`）**：修复了 RTS 选中 `>15` 条测试时误用 `@targets.txt`（`pytest` 不支持 `@file` 参数语法导致 `exit=4`）的隐藏 Bug，改为 `<=200` 条直传、`>200` 条通过 `python -c` 调用 `pytest.main(...)` 读取；同时新增通用 `sandbox_pytest_args` 配置，本实测严格按照 `httpx` 官方 `pyproject.toml` 的离线构建约定传入 `["-m", "not network"]`。
+
+#### 5 个真实历史提交 G0 / G1 / G2 实测汇总表（断网 Docker + 真实 DeepSeek）
+
+| Commit（改动物与异步属性） | RTS 选测 / 全仓（缩减率） | 组别 | 增量行覆盖率 | 变异得分（击杀/生成） | 门禁 | Tokens / 成本 | 耗时 (ms) |
+| :--- | :---: | :---: | ---: | :---: | :---: | ---: | ---: |
+| **`6d852d3`** `httpx/_client.py` (`async=True`, `AsyncClient.send` timeout) | `313 / 846` (`63.0%`) | G0 / G1 / G2 | `100.0%` / `100.0%` / `100.0%` | `100.0%` (`2/2`) 全组一致 | `PASS` / `PASS` / `PASS` | `0` / `$0.0000` | `32.0s` / `31.7s` / `33.7s` |
+| **`ca51b45`** `httpx/_client.py` (`async=True`, `Client`/`AsyncClient` 同步) | `374 / 839` (`55.4%`) | G0 | `50.0%` | `100.0%` (`2/3`*) | `WARN` | `0` / `$0.0000` | `145,832` |
+| | | G1 | **`100.0%`** (+50.0 pct) | `100.0%` (`2/3`*) | **`PASS`** | `5,561` / `$0.0011` | `180,014` |
+| | | G2 | **`100.0%`** (+50.0 pct) | `100.0%` (`2/3`*) | **`PASS`** | `5,830` / `$0.0013` | `178,925` |
+| **`cabd1c0`** `httpx/_client.py` (`app=` 弃用提示) | `31 / 843` (`96.3%`) | G0 / G1 | `100.0%` / `100.0%` | `80.0%` (`4/5`) | `PASS` / `PASS` | `0` / `$0.0000` | `19.4s` / `19.7s` |
+| | | G2 | `100.0%` | `80.0%` (`4/5`) | `WARN` | `36,909` / `$0.1182` | `77,025` |
+| **`12be5c4`** `_config.py` + `_transports/default.py` (`socks5h`) | `1 / 1,404` (**`99.9%`**) | G0 / G1 | `100.0%` / `100.0%` | `50.0%` (`3/6`) | `WARN` / `WARN` | `0` / `$0.0000` | `19.3s` / `19.3s` |
+| | | G2 | `100.0%` | **`66.7%`** (`4/6`, +16.7 pct) | `WARN` | `37,553` / `$0.1265` | `130,333` |
+| **`ce7e14d`** `httpx/_config.py` (`verify` 字符串校验) | `12 / 1,404` (**`99.1%`**) | G0 | `33.3%` | `50.0%` (`1/2`) | `FAIL` | `0` / `$0.0000` | `11,835` |
+| | | G1 | **`100.0%`** (+66.7 pct) | **`100.0%`** (`1/2`*) | **`PASS`** | `1,821` / `$0.0005` | `145,953` |
+| | | G2 | **`100.0%`** (+66.7 pct) | **`100.0%`** (`1/2`*) | **`PASS`** | `1,779` / `$0.0005` | `147,737` |
+
+> *注：变异得分按有效执行分母 `killed / (killed + survived)` 计算（当个别变异体因超时/跳过未落入 `survived` 时，分母小于总生成数）。
+
+#### 核心结论与如实短板分析
+1. **异构异步靶场端到端跑通且收益显著**：
+   - **RTS 选测平均缩减 `82.7%`**（最高达 **`99.9%`**，`1/1,404`）。
+   - **增量行覆盖率均值**：从 G0 基线 **`76.7%`** 提升至 G1/G2 **`100.0%`（+23.3 pct）**；其中异步提交 `ca51b45` 以 `$0.0011` 成本从 `50.0% (WARN)` 补全至 `100.0% (PASS)`，`ce7e14d` 以 `$0.0005` 成本从 `33.3% (FAIL)` 逆转为 `100.0% (PASS)`。
+   - **平均变异得分**：从 G0 **`76.0%`** 提升至 G1 **`86.0%`（+10.0 pct）**、G2 **`89.3%`（+13.3 pct）**，且 G1/G2 **均实现 `0 FAIL`**（G1 通过率 `80.0%`，总成本仅 `$0.0016`）。
+   - **变异补强实战效果（`12be5c4`）**：G2 变异导引成功额外击杀 1 个幸存变异体，将 `socks5h` 代理配置的变异得分从 `50.0% (3/6)` 推升至 **`66.7% (4/6)`**。
+2. **如实暴露的新优化点（`cabd1c0` G2 过度补强降级）**：
+   - `cabd1c0` 在 G0/G1 阶段已满足 `100.0%` 行覆盖与 `80.0% (4/5)` 变异得分（已超过 `75%` `PASS` 门槛）；但当前流水线在 G2 模式下仍会对剩余的 `1` 个幸存变异体触发昂贵的 Tier-2 补强（消耗 `36,909` tokens / `$0.1182`），且补强稿触发中等置信度复核反将门禁从 `PASS` 降级为 `WARN`。
+   - **明确下一版改进方向**：当当前变异得分已达到 `min_mutation_score_pass`（`75%`）时，应支持跳过非必要的 Tier-2 变异补强（或仅保留不降级门禁的增量补强），以大幅节省 Tier-2 成本并杜绝“已达标却因过度补强转 `WARN`”的现象。

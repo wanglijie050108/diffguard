@@ -33,10 +33,74 @@ Strict engineering rules:
 5. Never alter assertions to hide bugs; report real discrepancies honestly."""
 
 
+def _build_runtime_constraints(context: ContextBundle) -> str:
+    """Build mandatory sandbox offline, async runner, and external I/O mock constraints."""
+    rules: list[str] = [
+        "### Sandbox Runtime Constraints",
+        "- The sandbox executes with `network_disabled=True` (completely offline). "
+        "NEVER perform live external network, DNS, or socket connections.",
+    ]
+    if context.has_async_code:
+        if context.style.async_marker:
+            rules.append(
+                f"- Target code uses `async/await`. Write `async def test_*` functions decorated "
+                f"with `{context.style.async_marker}` matching the repository's "
+                f"`{context.style.async_framework}` convention, and `await` all coroutines / "
+                "`async with` context managers."
+            )
+        else:
+            rules.append(
+                "- Target code uses `async/await` and no pytest async plugin marker was detected. "
+                "Drive coroutines synchronously via `asyncio.run(...)` inside `def test_*` "
+                "(or use the repository's existing async runner helper) so pytest executes cleanly."
+            )
+    if context.external_io_libs:
+        libs_str = ", ".join(context.external_io_libs)
+        idiom_hint = (
+            f" Preferred repository I/O mock idioms: {', '.join(context.style.io_mock_idioms)}."
+            if context.style.io_mock_idioms
+            else ""
+        )
+        httpx_hint = (
+            " For `httpx`, prefer in-memory `httpx.MockTransport(handler)` instead of live URLs."
+            if "httpx" in context.external_io_libs
+            else ""
+        )
+        rules.append(
+            f"- External I/O libraries detected ({libs_str}). Stub or mock ALL network/DB/I-O "
+            f"boundaries with deterministic in-memory doubles (e.g., `unittest.mock.AsyncMock`, "
+            f"`monkeypatch`, or transport stubs).{httpx_hint}{idiom_hint}"
+        )
+    return "\n".join(rules)
+
+
 def build_generate_prompt(context: ContextBundle) -> str:
+    constraints = _build_runtime_constraints(context)
     return (
         "Generate a standalone pytest test file for the PR changes described below.\n"
         "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        f"{constraints}\n\n"
+        f"{context.prompt_text}"
+    )
+
+
+def build_regenerate_after_dismiss_prompt(
+    context: ContextBundle,
+    dismissed_reason: str,
+) -> str:
+    """Prompt LLM to write a fresh test after an Oracle mismatch was dismissed."""
+    constraints = _build_runtime_constraints(context)
+    return (
+        "Your previous test draft failed in the sandbox with an assertion or runtime mismatch "
+        "that was independently verified to be a misunderstanding of the pre-existing interface "
+        "contract (NOT a PR source regression).\n"
+        f"Review feedback on what was misunderstood: {dismissed_reason}\n\n"
+        "Discard your previous assumptions, carefully re-read the exact function signatures, "
+        "return types, exception behavior, and docstrings in the context below, and write a "
+        "brand-new, independent pytest test file from scratch.\n"
+        "Keep exact, strong assertions grounded in the real source implementation.\n"
+        "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        f"{constraints}\n\n"
         f"{context.prompt_text}"
     )
 
@@ -46,6 +110,7 @@ def build_repair_prompt(
     previous_test_code: str,
     diagnoses: list[FailureDiagnosis],
 ) -> str:
+    constraints = _build_runtime_constraints(context)
     diag_lines = [
         f"- [{d.category.value}] {d.failed_test_name}: {d.error_summary}\n{d.traceback_tail}"
         for d in diagnoses
@@ -54,6 +119,7 @@ def build_repair_prompt(
         "The previously generated pytest file failed due to test-side setup/syntax/import/mock "
         "issues.\nFix ONLY those test-side issues while preserving exact assertions.\n"
         "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        f"{constraints}\n\n"
         "### Previous Test Code\n```python\n"
         f"{previous_test_code}\n```\n\n"
         "### Sandbox Failure Diagnoses\n"
@@ -68,6 +134,7 @@ def build_mutation_reinforce_prompt(
     current_test_code: str,
     survived_mutants: list[Mutant],
 ) -> str:
+    constraints = _build_runtime_constraints(context)
     mutant_descriptions = [
         (
             f"- Mutant `{m.mutant_id}` in `{m.file_path}` line {m.line_no} "
@@ -83,6 +150,7 @@ def build_mutation_reinforce_prompt(
         "Update `test_code` by adding targeted assertions that kill every survived mutant "
         "while keeping all existing tests passing.\n"
         "Output valid JSON with keys `test_code` and `explanation`.\n\n"
+        f"{constraints}\n\n"
         "### Survived Mutants\n"
         + "\n".join(mutant_descriptions)
         + "\n\n### Current Test Code\n```python\n"

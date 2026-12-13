@@ -9,13 +9,50 @@ from diffguard.utils import normalize_repo_path
 
 
 class RepositoryStyle(BaseModel):
-    """提取自目标仓库的 pytest 夹具、Mock 习惯与 Few-Shot 测试样例。"""
+    """提取自目标仓库的 pytest 夹具、Mock 习惯、异步规范与 Few-Shot 测试样例。"""
 
     fixtures: list[str] = Field(default_factory=list)
     fixture_definitions: list[str] = Field(default_factory=list)
     mock_style: str = "unittest.mock"  # "pytest-mock (mocker)" | "unittest.mock" | "none"
+    async_framework: str = "none"  # "pytest-anyio" | "pytest-asyncio" | "none"
+    async_marker: str = ""  # "@pytest.mark.anyio" | "@pytest.mark.asyncio" | ""
+    io_mock_idioms: list[str] = Field(default_factory=list)
     few_shot_examples: list[str] = Field(default_factory=list)
     reference_test_files: list[str] = Field(default_factory=list)
+
+
+_IO_MOCK_IDIOM_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("MockTransport",), "httpx.MockTransport"),
+    (("AsyncMock",), "unittest.mock.AsyncMock"),
+    (("monkeypatch",), "monkeypatch"),
+    (("respx",), "respx"),
+    (("responses",), "responses"),
+    (("aioresponses",), "aioresponses"),
+    (("mocker",), "pytest-mock (mocker)"),
+    (("unittest.mock", "@patch", "MagicMock"), "unittest.mock"),
+)
+
+
+def _detect_async_framework(text: str) -> tuple[str, str]:
+    if any(tok in text for tok in ("pytest.mark.anyio", "anyio_backend", "mark.anyio")):
+        return "pytest-anyio", "@pytest.mark.anyio"
+    if any(tok in text for tok in ("pytest.mark.asyncio", "asyncio_mode", "pytest-asyncio")):
+        return "pytest-asyncio", "@pytest.mark.asyncio"
+    return "none", ""
+
+
+def _detect_io_mock_idioms(text: str) -> list[str]:
+    idioms: list[str] = []
+    for tokens, label in _IO_MOCK_IDIOM_RULES:
+        if any(tok in text for tok in tokens):
+            idioms.append(label)
+    return idioms
+
+
+def _is_async_test_node(node: ast.FunctionDef | ast.AsyncFunctionDef, snippet: str) -> bool:
+    if isinstance(node, ast.AsyncFunctionDef):
+        return True
+    return "mark.anyio" in snippet or "mark.asyncio" in snippet
 
 
 def _is_fixture_decorator(dec: ast.expr) -> bool:
@@ -60,17 +97,24 @@ def _extract_fixtures_from_file(path: Path) -> tuple[list[str], list[str]]:
     return fixtures, definitions
 
 
-def _extract_test_functions(path: Path, limit: int) -> tuple[list[str], str]:
+def _extract_test_functions(
+    path: Path,
+    limit: int,
+    prefer_async: bool = False,
+) -> tuple[list[str], str, tuple[str, str], list[str]]:
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(source)
     except (OSError, SyntaxError):
-        return [], "none"
+        return [], "none", ("none", ""), []
 
     lines = source.splitlines()
-    examples: list[str] = []
+    async_examples: list[str] = []
+    sync_examples: list[str] = []
     uses_mocker = "mocker" in source
     uses_unittest_mock = "unittest.mock" in source or "@patch" in source or "MagicMock" in source
+    async_info = _detect_async_framework(source)
+    io_idioms = _detect_io_mock_idioms(source)
 
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
@@ -81,9 +125,15 @@ def _extract_test_functions(path: Path, limit: int) -> tuple[list[str], str]:
             )
             end = node.end_lineno or node.lineno
             snippet = "\n".join(lines[start - 1 : end])
-            examples.append(snippet)
-            if len(examples) >= limit:
-                break
+            if _is_async_test_node(node, snippet):
+                async_examples.append(snippet)
+            else:
+                sync_examples.append(snippet)
+
+    if prefer_async:
+        examples = (async_examples + sync_examples)[:limit]
+    else:
+        examples = (sync_examples + async_examples)[:limit]
 
     if uses_mocker:
         mock_style = "pytest-mock (mocker)"
@@ -92,7 +142,7 @@ def _extract_test_functions(path: Path, limit: int) -> tuple[list[str], str]:
     else:
         mock_style = "none"
 
-    return examples, mock_style
+    return examples, mock_style, async_info, io_idioms
 
 
 class StyleMiner:
@@ -103,14 +153,17 @@ class StyleMiner:
         repo_path: Path,
         target_file: str,
         max_examples: int = 3,
+        prefer_async: bool = False,
     ) -> RepositoryStyle:
         resolved_root = repo_path.resolve()
         norm_target = normalize_repo_path(target_file)
         module_stem = Path(norm_target).stem
 
-        # 1. Scan conftest.py files
+        # 1. Scan conftest.py files (also detect async markers & mock idioms)
         fixtures: list[str] = []
         fixture_defs: list[str] = []
+        detected_async = ("none", "")
+        observed_idioms: list[str] = []
         conftest_files = sorted(resolved_root.rglob("conftest.py"))
         for cf in conftest_files:
             if ".venv" in cf.parts or ".git" in cf.parts:
@@ -118,6 +171,15 @@ class StyleMiner:
             names, defs = _extract_fixtures_from_file(cf)
             fixtures.extend(names)
             fixture_defs.extend(defs)
+            try:
+                cf_text = cf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cf_text = ""
+            if detected_async[0] == "none":
+                detected_async = _detect_async_framework(cf_text)
+            for idiom in _detect_io_mock_idioms(cf_text):
+                if idiom not in observed_idioms:
+                    observed_idioms.append(idiom)
 
         # 2. Rank test files by name similarity to target module
         candidate_tests: list[Path] = []
@@ -140,24 +202,67 @@ class StyleMiner:
         )
 
         examples: list[str] = []
+        async_pool: list[str] = []
+        sync_pool: list[str] = []
         ref_files: list[str] = []
         detected_mock = "none"
 
         for tf in candidate_tests:
-            needed = max_examples - len(examples)
-            if needed <= 0:
-                break
-            found, mock_style = _extract_test_functions(tf, limit=needed)
+            found, mock_style, async_info, file_idioms = _extract_test_functions(
+                tf, limit=max_examples, prefer_async=prefer_async
+            )
+            if detected_async[0] == "none" and async_info[0] != "none":
+                detected_async = async_info
+            for idiom in file_idioms:
+                if idiom not in observed_idioms:
+                    observed_idioms.append(idiom)
+            if detected_mock == "none" and mock_style != "none":
+                detected_mock = mock_style
             if found:
-                examples.extend(found)
                 ref_files.append(normalize_repo_path(tf, resolved_root))
-                if detected_mock == "none" and mock_style != "none":
-                    detected_mock = mock_style
+                for snippet in found:
+                    if (
+                        "async def " in snippet
+                        or "mark.anyio" in snippet
+                        or "mark.asyncio" in snippet
+                    ):
+                        async_pool.append(snippet)
+                    else:
+                        sync_pool.append(snippet)
+            if prefer_async:
+                if len(async_pool) >= max_examples:
+                    break
+            elif len(async_pool) + len(sync_pool) >= max_examples:
+                break
+
+        if prefer_async:
+            examples = (async_pool + sync_pool)[:max_examples]
+        else:
+            examples = (sync_pool + async_pool)[:max_examples]
+
+        # 3. Fallback to pyproject.toml / pytest.ini if async framework still unknown
+        if detected_async[0] == "none":
+            for cfg_name in ("pyproject.toml", "pytest.ini"):
+                cfg_path = resolved_root / cfg_name
+                if cfg_path.is_file():
+                    try:
+                        cfg_text = cfg_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        cfg_text = ""
+                    cand_async = _detect_async_framework(cfg_text)
+                    if cand_async[0] == "none" and "anyio" in cfg_text:
+                        cand_async = ("pytest-anyio", "@pytest.mark.anyio")
+                    if cand_async[0] != "none":
+                        detected_async = cand_async
+                        break
 
         return RepositoryStyle(
             fixtures=sorted(set(fixtures)),
             fixture_definitions=list(dict.fromkeys(fixture_defs)),
             mock_style=detected_mock,
+            async_framework=detected_async[0],
+            async_marker=detected_async[1],
+            io_mock_idioms=observed_idioms,
             few_shot_examples=examples[:max_examples],
-            reference_test_files=ref_files,
+            reference_test_files=ref_files[:max_examples],
         )

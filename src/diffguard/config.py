@@ -41,6 +41,7 @@ class DiffGuardConfig(BaseSettings):
     context_token_budget: int = Field(default=6000, ge=500)
     max_repair_rounds: int = Field(default=3, ge=0)
     max_mutation_rounds: int = Field(default=2, ge=0)
+    max_regen_after_dismiss: int = Field(default=1, ge=0)
     max_oracle_reviews_per_pr: int = Field(default=2, ge=0)
     oracle_fail_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     oracle_warn_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
@@ -58,6 +59,7 @@ class DiffGuardConfig(BaseSettings):
     sandbox_mem_limit: str = "512m"
     sandbox_nano_cpus: int = 1_000_000_000
     sandbox_pids_limit: int = 128
+    sandbox_pytest_args: list[str] = Field(default_factory=list)
 
     # --- 增量变异与反 Flaky 配置 ---
     mutation_workers: int = Field(default=4, ge=1)

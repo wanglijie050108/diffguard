@@ -259,9 +259,10 @@ async def test_differential_oracle_confirms_real_regression_and_dismisses_preexi
             "analysis": "AI misunderstood internal 10x scaling unit.",
         }
     )
+    cfg_no_regen = cfg.model_copy(update={"max_regen_after_dismiss": 0})
     c2 = ScriptedLLMClient([(test_payload, 0.01), (dismiss_review, 0.01)])
-    agent2 = ControlledHealingAgent(router=ModelRouter(c2, cfg), config=cfg)
-    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+    agent2 = ControlledHealingAgent(router=ModelRouter(c2, cfg_no_regen), config=cfg_no_regen)
+    with LocalSandboxRunner(tmp_path, cfg_no_regen) as sandbox:
         out_dismiss = await agent2.generate_and_heal(
             ctx,
             "tests/test_diffguard_math_ops.py",
@@ -271,3 +272,163 @@ async def test_differential_oracle_confirms_real_regression_and_dismisses_preexi
     assert out_dismiss.accepted is False
     assert out_dismiss.suspected_bugs == []
     assert any(t.state == "ORACLE_DISMISSED" for t in out_dismiss.traces)
+
+
+@pytest.mark.asyncio
+async def test_regenerate_after_oracle_dismissed_recovers_and_caps_at_one(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "math_ops.py").write_text(
+        "def fee(x: int) -> int:\n    return x * 10\n",
+        encoding="utf-8",
+    )
+    ctx = ContextBundle(
+        file_path="src/math_ops.py",
+        p0_diff_and_targets="",
+        p1_callee_signatures="",
+        p2_style_examples="",
+        prompt_text="fee",
+    )
+    bad_draft = json.dumps(
+        {
+            "test_code": "from src.math_ops import fee\ndef test_fee():\n    assert fee(5) == 10\n",
+            "explanation": "misunderstood scaling",
+        }
+    )
+    dismiss_review = json.dumps(
+        {
+            "likely_source_bug": False,
+            "confidence": 0.20,
+            "analysis": "fee multiplies by 10, not 2.",
+        }
+    )
+    good_regen = json.dumps(
+        {
+            "test_code": "from src.math_ops import fee\ndef test_fee():\n    assert fee(5) == 50\n",
+            "explanation": "fresh test matching 10x contract",
+        }
+    )
+
+    cfg = DiffGuardConfig(
+        sandbox_mode="local",
+        max_repair_rounds=2,
+        max_regen_after_dismiss=1,
+        tier1_model="mini",
+        tier2_model="pro",
+    )
+
+    # 1. Dismissed once -> REGENERATE_AFTER_DISMISS -> ACCEPTED
+    c_recover = ScriptedLLMClient([(bad_draft, 0.01), (dismiss_review, 0.01), (good_regen, 0.01)])
+    agent_recover = ControlledHealingAgent(router=ModelRouter(c_recover, cfg), config=cfg)
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out_ok = await agent_recover.generate_and_heal(
+            ctx,
+            "tests/test_diffguard_math_ops.py",
+            sandbox,
+            base_file_overrides={"src/math_ops.py": "def fee(x: int) -> int:\n    return x * 10\n"},
+        )
+    assert out_ok.accepted is True
+    assert any(t.state == "ORACLE_DISMISSED" for t in out_ok.traces)
+    assert any(t.state == "REGENERATE_AFTER_DISMISS" for t in out_ok.traces)
+    assert c_recover.calls == ["mini", "pro", "mini"]
+
+    # 2. Dismissed twice -> stops cleanly after max 1 regeneration
+    c_cap = ScriptedLLMClient(
+        [
+            (bad_draft, 0.01),
+            (dismiss_review, 0.01),
+            (bad_draft, 0.01),
+            (dismiss_review, 0.01),
+        ]
+    )
+    agent_cap = ControlledHealingAgent(router=ModelRouter(c_cap, cfg), config=cfg)
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out_cap = await agent_cap.generate_and_heal(
+            ctx,
+            "tests/test_diffguard_math_ops.py",
+            sandbox,
+            base_file_overrides={"src/math_ops.py": "def fee(x: int) -> int:\n    return x * 10\n"},
+        )
+    assert out_cap.accepted is False
+    assert sum(1 for t in out_cap.traces if t.state == "REGENERATE_AFTER_DISMISS") == 1
+    assert c_cap.calls == ["mini", "pro", "mini", "pro"]
+
+    # 3. Confirmed regression (differential_verified=True) NEVER regenerates
+    c_reg = ScriptedLLMClient([(bad_draft, 0.01), (good_regen, 0.01)])
+    agent_reg = ControlledHealingAgent(router=ModelRouter(c_reg, cfg), config=cfg)
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out_reg = await agent_reg.generate_and_heal(
+            ctx,
+            "tests/test_diffguard_math_ops.py",
+            sandbox,
+            base_file_overrides={"src/math_ops.py": "def fee(x: int) -> int:\n    return x * 2\n"},
+        )
+    assert out_reg.accepted is False
+    assert len(out_reg.suspected_bugs) == 1
+    assert out_reg.suspected_bugs[0].differential_verified is True
+    assert not any(t.state == "REGENERATE_AFTER_DISMISS" for t in out_reg.traces)
+    assert c_reg.calls == ["mini"]
+
+
+def test_classifier_async_runner_and_offline_network_errors() -> None:
+    clf = FailureClassifier()
+    sb = SandboxResult(exit_code=1, duration_ms=10)
+
+    # Async plugin missing -> FIXTURE_OR_ENV (repairable)
+    d_async = clf.classify(
+        sb,
+        "tests/test_async.py",
+        [
+            {
+                "test_name": "test_fetch",
+                "message": "Failed: async def functions are not natively supported.",
+                "traceback": "You need to install a suitable plugin for your async framework.",
+            }
+        ],
+    )
+    assert d_async[0].category == FailureCategory.FIXTURE_OR_ENV
+    assert d_async[0].repairable is True
+
+    # Unawaited coroutine -> FIXTURE_OR_ENV (repairable)
+    d_coro = clf.classify(
+        sb,
+        "tests/test_async.py",
+        [
+            {
+                "test_name": "test_fetch",
+                "message": "RuntimeWarning: coroutine 'fetch' was never awaited",
+                "traceback": "TypeError: 'coroutine' object is not subscriptable",
+            }
+        ],
+    )
+    assert d_coro[0].category == FailureCategory.FIXTURE_OR_ENV
+    assert d_coro[0].repairable is True
+
+    # Offline sandbox network/socket errors -> MOCK_ERROR (repairable)
+    for err_msg in (
+        "socket.gaierror: [Errno -3] Temporary failure in name resolution",
+        "httpx.ConnectError: [Errno 101] Network is unreachable",
+    ):
+        d_net = clf.classify(
+            sb,
+            "tests/test_http.py",
+            [{"test_name": "test_call", "message": err_msg, "traceback": err_msg}],
+        )
+        assert d_net[0].category == FailureCategory.MOCK_ERROR
+        assert d_net[0].repairable is True
+
+    # pytest.raises(ConnectError) DID NOT RAISE -> still Test Oracle ASSERTION_MISMATCH!
+    d_oracle = clf.classify(
+        sb,
+        "tests/test_http.py",
+        [
+            {
+                "test_name": "test_raises",
+                "message": "Failed: DID NOT RAISE <class 'httpx.ConnectError'>",
+                "traceback": "E   Failed: DID NOT RAISE <class 'httpx.ConnectError'>",
+            }
+        ],
+    )
+    assert d_oracle[0].category == FailureCategory.ASSERTION_MISMATCH
+    assert d_oracle[0].repairable is False
+    assert d_oracle[0].suspected_source_bug is True

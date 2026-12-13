@@ -49,6 +49,37 @@ _BUILTIN_AND_TYPING_NAMES = frozenset(
 )
 
 
+_EXTERNAL_IO_MODULES = frozenset(
+    {
+        "httpx",
+        "httpcore",
+        "requests",
+        "aiohttp",
+        "urllib",
+        "urllib3",
+        "socket",
+        "ssl",
+        "http",
+        "ftplib",
+        "smtplib",
+        "sqlalchemy",
+        "sqlite3",
+        "psycopg",
+        "psycopg2",
+        "pymysql",
+        "pymongo",
+        "redis",
+        "aioredis",
+        "asyncpg",
+        "aiosqlite",
+        "grpc",
+        "websockets",
+        "boto3",
+        "botocore",
+    }
+)
+
+
 class ContextBundle(BaseModel):
     """分层裁剪后的 LLM 上下文包（严格受 Token 预算控制）。"""
 
@@ -59,6 +90,8 @@ class ContextBundle(BaseModel):
     estimated_tokens: int = 0
     prompt_text: str
     style: RepositoryStyle = Field(default_factory=RepositoryStyle)
+    has_async_code: bool = False
+    external_io_libs: list[str] = Field(default_factory=list)
 
 
 def estimate_tokens(text: str) -> int:
@@ -391,6 +424,62 @@ def _extract_referenced_type_definitions(
     return rendered
 
 
+def _node_contains_async(node: ast.AST) -> bool:
+    return any(
+        isinstance(child, (ast.AsyncFunctionDef, ast.Await, ast.AsyncWith, ast.AsyncFor))
+        for child in ast.walk(node)
+    )
+
+
+def _detect_async_and_external_io(
+    source: str,
+    symbol_names: list[str],
+    file_path: str,
+) -> tuple[bool, list[str]]:
+    detected_io: set[str] = set()
+    parts = [p for p in normalize_repo_path(file_path).split("/") if p]
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    if parts:
+        top_pkg = parts[0][:-3] if parts[0].endswith(".py") else parts[0]
+        if top_pkg in _EXTERNAL_IO_MODULES:
+            detected_io.add(top_pkg)
+
+    if not source:
+        return False, sorted(detected_io)
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False, sorted(detected_io)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in _EXTERNAL_IO_MODULES:
+                    detected_io.add(top)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            top = node.module.split(".", 1)[0]
+            if top in _EXTERNAL_IO_MODULES:
+                detected_io.add(top)
+
+    has_async = False
+    if symbol_names:
+        for sym_name in symbol_names:
+            qual_parts = sym_name.split(".")
+            target_node: ast.AST | None = _find_func_node(tree.body, qual_parts)
+            if target_node is None:
+                target_node = _find_class_node(tree.body, qual_parts)
+            if target_node is not None and _node_contains_async(target_node):
+                has_async = True
+                break
+    else:
+        has_async = _node_contains_async(tree)
+
+    return has_async, sorted(detected_io)
+
+
 class ASTContextSlicer:
     """按 40% P0 / 35% P1 / 25% P2 预算分层裁剪 AST 上下文，消除大模型幻觉。"""
 
@@ -495,12 +584,30 @@ class ASTContextSlicer:
         p1_text = _truncate_to_tokens(p1_raw, p1_budget)
 
         # --- P2: Repository fixtures, mock conventions & few-shot examples ---
-        style = self.style_miner.mine(resolved_root, file_diff.file_path)
+        has_async, io_libs = _detect_async_and_external_io(
+            source=source,
+            symbol_names=[s.symbol_name for s in file_diff.changed_symbols],
+            file_path=file_diff.file_path,
+        )
+        style = self.style_miner.mine(
+            resolved_root,
+            file_diff.file_path,
+            prefer_async=has_async,
+        )
         p2_sections: list[str] = [
             "### Repository Test Conventions",
             f"- Preferred Mock Style: `{style.mock_style}`",
             f"- Available Fixtures: {', '.join(style.fixtures) if style.fixtures else '(none)'}",
         ]
+        if has_async or style.async_framework != "none":
+            p2_sections.append(
+                f"- Async Framework: `{style.async_framework}` "
+                f"(marker: `{style.async_marker or 'none'}`)"
+            )
+        if io_libs:
+            p2_sections.append(f"- Detected External I/O Libraries: {', '.join(io_libs)}")
+        if style.io_mock_idioms:
+            p2_sections.append(f"- Observed I/O & Mock Idioms: {', '.join(style.io_mock_idioms)}")
         if style.fixture_definitions:
             p2_sections.append(
                 "#### Fixture Definitions\n```python\n"
@@ -525,4 +632,6 @@ class ASTContextSlicer:
             estimated_tokens=estimate_tokens(prompt_text),
             prompt_text=prompt_text,
             style=style,
+            has_async_code=has_async,
+            external_io_libs=io_libs,
         )

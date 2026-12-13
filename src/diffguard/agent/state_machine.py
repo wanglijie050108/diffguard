@@ -13,6 +13,7 @@ from diffguard.agent.prompts import (
     build_generate_prompt,
     build_mutation_reinforce_prompt,
     build_oracle_review_prompt,
+    build_regenerate_after_dismiss_prompt,
     build_repair_prompt,
 )
 from diffguard.agent.router import BudgetExceededError, ModelRouter, TaskComplexity
@@ -34,6 +35,7 @@ class AgentState(StrEnum):
     MUTATION_GUIDED_GEN = "MUTATION_GUIDED_GEN"
     SUSPECTED_BUG_FOUND = "SUSPECTED_BUG_FOUND"
     ORACLE_DISMISSED = "ORACLE_DISMISSED"
+    REGENERATE_AFTER_DISMISS = "REGENERATE_AFTER_DISMISS"
     ACCEPTED = "ACCEPTED"
     FAILED_TERMINATE = "FAILED_TERMINATE"
 
@@ -127,7 +129,9 @@ class ControlledHealingAgent:
         )
 
         # Iterative sandbox execution + controlled repair loop
-        for repair_round in range(self.config.max_repair_rounds + 1):
+        repair_round = 0
+        regen_after_dismiss_used = 0
+        while True:
             step_idx += 1
             exec_out = sandbox.run_pytest(
                 tests=[test_file_path],
@@ -160,7 +164,7 @@ class ControlledHealingAgent:
                 bug_notes = "; ".join(
                     f"{d.category.value}: {d.error_summary}" for d in non_repairable
                 )
-                graded_bugs = await self._grade_non_repairable_failures(
+                graded_bugs, dismissed_reason = await self._grade_non_repairable_failures(
                     context=context,
                     test_code=current_code,
                     test_file_path=test_file_path,
@@ -171,14 +175,84 @@ class ControlledHealingAgent:
                     step_index=step_idx,
                     timed_out=sb_res.timed_out,
                 )
-                return AgentOutcome(
-                    accepted=False,
-                    test_file_path=test_file_path,
-                    test_code=current_code,
-                    suspected_bugs=graded_bugs,
-                    traces=traces,
-                    termination_reason=f"Halted by Test Oracle isolation: {bug_notes}",
+                can_regen = (
+                    not graded_bugs
+                    and dismissed_reason is not None
+                    and regen_after_dismiss_used < self.config.max_regen_after_dismiss
                 )
+                if not can_regen:
+                    return AgentOutcome(
+                        accepted=False,
+                        test_file_path=test_file_path,
+                        test_code=current_code,
+                        suspected_bugs=graded_bugs,
+                        traces=traces,
+                        termination_reason=f"Halted by Test Oracle isolation: {bug_notes}",
+                    )
+
+                assert dismissed_reason is not None
+                regen_after_dismiss_used += 1
+                step_idx += 1
+                try:
+                    regen_resp = await self.router.invoke(
+                        task=TaskComplexity.DRAFT_GENERATION,
+                        system_prompt=SYSTEM_PROMPT_TEST_GEN,
+                        user_prompt=build_regenerate_after_dismiss_prompt(
+                            context=context,
+                            dismissed_reason=dismissed_reason,
+                        ),
+                    )
+                    regen_payload = GeneratedTestPayload.model_validate_json(
+                        extract_json_object(regen_resp.content)
+                    )
+                    current_code = regen_payload.test_code
+                    repair_round = 0
+                    traces.append(
+                        AgentStepTrace(
+                            step_index=step_idx,
+                            state=AgentState.REGENERATE_AFTER_DISMISS.value,
+                            model_used=regen_resp.model,
+                            prompt_tokens=regen_resp.prompt_tokens,
+                            completion_tokens=regen_resp.completion_tokens,
+                            estimated_cost_usd=regen_resp.estimated_cost_usd,
+                            note=f"Regenerated after ORACLE_DISMISSED: {dismissed_reason[:120]}",
+                        )
+                    )
+                    continue
+                except BudgetExceededError as exc:
+                    traces.append(
+                        AgentStepTrace(
+                            step_index=step_idx,
+                            state=AgentState.FAILED_TERMINATE.value,
+                            model_used=self.config.tier1_model,
+                            sandbox_exit_code=sb_res.exit_code,
+                            note=str(exc),
+                        )
+                    )
+                    return AgentOutcome(
+                        accepted=False,
+                        test_file_path=test_file_path,
+                        test_code=current_code,
+                        traces=traces,
+                        termination_reason=str(exc),
+                    )
+                except Exception as exc:
+                    traces.append(
+                        AgentStepTrace(
+                            step_index=step_idx,
+                            state=AgentState.FAILED_TERMINATE.value,
+                            model_used=self.config.tier1_model,
+                            sandbox_exit_code=sb_res.exit_code,
+                            note=f"Regeneration error: {exc}",
+                        )
+                    )
+                    return AgentOutcome(
+                        accepted=False,
+                        test_file_path=test_file_path,
+                        test_code=current_code,
+                        traces=traces,
+                        termination_reason=f"Regeneration error: {exc}",
+                    )
 
             if repair_round >= self.config.max_repair_rounds:
                 traces.append(
@@ -224,6 +298,7 @@ class ControlledHealingAgent:
                         note=f"Repair round {repair_round + 1}: {diagnoses[0].category.value}",
                     )
                 )
+                repair_round += 1
             except BudgetExceededError as exc:
                 traces.append(
                     AgentStepTrace(
@@ -258,14 +333,6 @@ class ControlledHealingAgent:
                     traces=traces,
                     termination_reason=f"Repair error: {exc}",
                 )
-
-        return AgentOutcome(
-            accepted=False,
-            test_file_path=test_file_path,
-            test_code=current_code,
-            traces=traces,
-            termination_reason="Terminated without acceptance",
-        )
 
     async def reinforce_for_mutants(
         self,
@@ -362,7 +429,7 @@ class ControlledHealingAgent:
         diagnoses = self.classifier.classify(sb_res, test_file_path, exec_out.raw_failures)
         non_repairable = [d for d in diagnoses if not d.repairable]
         if non_repairable:
-            graded_bugs = await self._grade_non_repairable_failures(
+            graded_bugs, _ = await self._grade_non_repairable_failures(
                 context=context,
                 test_code=candidate_code,
                 test_file_path=test_file_path,
@@ -446,7 +513,7 @@ class ControlledHealingAgent:
         traces: list[AgentStepTrace],
         step_index: int,
         timed_out: bool,
-    ) -> list[FailureDiagnosis]:
+    ) -> tuple[list[FailureDiagnosis], str | None]:
         """Grade Test Oracle conflicts via base-ref differential check and Tier-2 review."""
         diff_verified = self._run_differential_base_check(
             test_file_path=test_file_path,
@@ -457,7 +524,7 @@ class ControlledHealingAgent:
         )
         raw_suspected = [d for d in non_repairable if d.suspected_source_bug]
         if not raw_suspected:
-            return []
+            return [], None
 
         if diff_verified is True:
             graded = [
@@ -476,7 +543,7 @@ class ControlledHealingAgent:
                     ),
                 )
             )
-            return graded
+            return graded, None
 
         review: OracleReviewPayload | None = None
         review_model = "oracle_guard"
@@ -512,6 +579,9 @@ class ControlledHealingAgent:
                 or review.confidence < self.config.oracle_warn_confidence
             )
             if dismiss:
+                dismissed_reason = (
+                    review.analysis.strip() or "AI misunderstood pre-existing interface contract."
+                )
                 traces.append(
                     AgentStepTrace(
                         step_index=step_index,
@@ -529,7 +599,7 @@ class ControlledHealingAgent:
                         ),
                     )
                 )
-                return []
+                return [], dismissed_reason
 
             eff_conf = (
                 min(
@@ -563,10 +633,14 @@ class ControlledHealingAgent:
                     ),
                 )
             )
-            return graded
+            return graded, None
 
         # Tier-2 review skipped (budget/cap) or failed
         if diff_verified is False:
+            dismissed_reason = (
+                "Test failed identically on base_ref (pre-existing interface behavior, "
+                "not a PR regression)."
+            )
             traces.append(
                 AgentStepTrace(
                     step_index=step_index,
@@ -579,7 +653,7 @@ class ControlledHealingAgent:
                     ),
                 )
             )
-            return []
+            return [], dismissed_reason
 
         fallback_conf = 0.70 if review_capped else None
         graded = [
@@ -601,4 +675,4 @@ class ControlledHealingAgent:
                 ),
             )
         )
-        return graded
+        return graded, None

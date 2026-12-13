@@ -3,6 +3,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from diffguard.config import DiffGuardConfig
 from diffguard.models.diff import ChangeType, FileDiff
 from diffguard.sandbox import (
@@ -239,3 +241,106 @@ def test_env_builder_dependency_fingerprint_and_cached_image_reuse(tmp_path: Pat
         ensure_repo_sandbox_image(tmp_path, "diffguard-sandbox:latest", fail_client)
         == "diffguard-sandbox:latest"
     )
+
+
+def test_root_package_src_dir_pythonpath_and_requirements_filtering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import subprocess
+
+    from diffguard.sandbox import compute_dependency_fingerprint
+
+    # Root-level package `httpx/` containing `__init__.py` must NOT be added directly to PYTHONPATH
+    (tmp_path / "httpx").mkdir()
+    (tmp_path / "httpx" / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_pkg.py").write_text(
+        "import httpx\ndef test_val():\n    assert httpx.VALUE == 42\n",
+        encoding="utf-8",
+    )
+
+    captured_pythonpaths: list[str] = []
+    orig_run = subprocess.run
+
+    def _spy_run(
+        cmd: list[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env")
+        if isinstance(env, dict) and "PYTHONPATH" in env:
+            captured_pythonpaths.append(env["PYTHONPATH"])
+        return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(subprocess, "run", _spy_run)
+    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="httpx")
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out = sandbox.run_pytest(tests=["tests/test_pkg.py"])
+    assert out.result.exit_code == 0
+    assert captured_pythonpaths
+    pp_entries = captured_pythonpaths[0].split(os.pathsep)
+    assert not any(entry.replace("\\", "/").endswith("/httpx") for entry in pp_entries)
+
+    # Requirements filtering skips editable/local lines and dev-only docs tools like mkdocs
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo-pkg"\nversion = "0.1.0"\n'
+        'dependencies = ["anyio"]\n\n'
+        "[project.optional-dependencies]\n"
+        'http2 = ["h2>=3,<5"]\n'
+        'docs = ["mkdocs>=1.6"]\n'
+        'all = ["demo-pkg[http2]"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "requirements.txt").write_text(
+        "-e .\n"
+        ".\n"
+        "anyio==4.4.0\n"
+        "mkdocs==1.6.0\n"
+        "mkautodoc==0.2.0\n"
+        "mkdocs-material>=9.5\n"
+        "httpcore>=1.0.0 # core dep\n",
+        encoding="utf-8",
+    )
+    _, specs, _ = compute_dependency_fingerprint(tmp_path)
+    assert specs == ["anyio", "h2>=3,<5", "anyio==4.4.0", "httpcore>=1.0.0"]
+
+
+def test_build_pytest_args_large_test_list_uses_python_wrapper(tmp_path: Path) -> None:
+    from diffguard.sandbox.runner import _build_pytest_args, _build_pytest_cmd
+
+    tf = tmp_path / "targets.txt"
+    many_tests = [f"tests/test_mod.py::test_case_{i}" for i in range(210)]
+    args, used_tf = _build_pytest_args(
+        workspace=tmp_path,
+        junit_path="junit.xml",
+        tests=many_tests,
+        collect_coverage=False,
+        cov_target="src",
+        fail_fast=False,
+        extra_pytest_args=None,
+        targets_file=tf,
+    )
+    assert used_tf is True
+    assert not any(a.startswith("@") for a in args)
+    assert len(tf.read_text(encoding="utf-8").splitlines()) == 210
+    cmd = _build_pytest_cmd("python", args, targets_file_arg=str(tf))
+    assert cmd[:2] == ["python", "-c"]
+    assert cmd[3] == str(tf)
+
+
+def test_sandbox_pytest_args_filters_network_marker(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_net.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.network\n"
+        "def test_live():\n"
+        "    raise AssertionError('should be skipped')\n\n"
+        "def test_offline():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_pytest_args=["-m", "not network"])
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out = sandbox.run_pytest(tests=["tests/test_net.py"])
+    assert out.result.exit_code == 0
+    assert out.result.passed_count == 1

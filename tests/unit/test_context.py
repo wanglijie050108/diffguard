@@ -175,3 +175,76 @@ def test_slicer_extracts_enclosing_class_init_referenced_models_and_fixture_defs
     assert p_auth == "tests/test_diffguard_auth_utils.py"
     assert p_pay == "tests/test_diffguard_pay_utils.py"
     assert p_auth != p_pay
+
+
+def test_async_and_external_io_detection_with_prompt_constraints(tmp_path: Path) -> None:
+    from diffguard.agent.prompts import (
+        build_generate_prompt,
+        build_regenerate_after_dismiss_prompt,
+    )
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "client.py").write_text(
+        "import httpx\n"
+        "import sqlalchemy\n\n"
+        "async def fetch_status(url: str) -> int:\n"
+        "    async with httpx.AsyncClient() as client:\n"
+        "        resp = await client.get(url)\n"
+        "    return resp.status_code\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_client.py").write_text(
+        "import httpx\n"
+        "import pytest\n\n"
+        "def test_sync_helper():\n"
+        "    assert 1 + 1 == 2\n\n"
+        "@pytest.mark.anyio\n"
+        "async def test_fetch_with_mock_transport():\n"
+        "    transport = httpx.MockTransport(lambda req: httpx.Response(200))\n"
+        "    async with httpx.AsyncClient(transport=transport) as client:\n"
+        "        r = await client.get('https://example.test')\n"
+        "    assert r.status_code == 200\n",
+        encoding="utf-8",
+    )
+
+    fd = FileDiff(
+        file_path="app/client.py",
+        change_type=ChangeType.MODIFIED,
+        added_lines=[4, 5, 6],
+        changed_symbols=[
+            ChangedSymbol(
+                file_path="app/client.py",
+                symbol_name="fetch_status",
+                symbol_type="function",
+                start_line=4,
+                end_line=7,
+                changed_lines=[4, 5, 6],
+                change_type=ChangeType.MODIFIED,
+            )
+        ],
+    )
+    bundle = ASTContextSlicer().build_context(
+        repo_path=tmp_path,
+        file_diff=fd,
+        diff_text="diff --git a/app/client.py b/app/client.py\n+    return resp.status_code\n",
+    )
+
+    assert bundle.has_async_code is True
+    assert bundle.external_io_libs == ["httpx", "sqlalchemy"]
+    assert bundle.style.async_framework == "pytest-anyio"
+    assert bundle.style.async_marker == "@pytest.mark.anyio"
+    assert "httpx.MockTransport" in bundle.style.io_mock_idioms
+    assert bundle.style.few_shot_examples[0].startswith("@pytest.mark.anyio")
+
+    gen_prompt = build_generate_prompt(bundle)
+    assert "network_disabled=True" in gen_prompt
+    assert "@pytest.mark.anyio" in gen_prompt
+    assert "httpx.MockTransport" in gen_prompt
+
+    regen_prompt = build_regenerate_after_dismiss_prompt(
+        bundle, "Misunderstood status_code fallback."
+    )
+    assert "Misunderstood status_code fallback." in regen_prompt
+    assert "network_disabled=True" in regen_prompt

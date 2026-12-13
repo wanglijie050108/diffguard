@@ -27,6 +27,29 @@ _MOCK_PATTERNS = (
 _CALL_SIG_TYPE_ERROR_RE = re.compile(
     r"TypeError: .*(positional argument|keyword argument|required positional|got an unexpected)"
 )
+_ASYNC_RUNNER_PATTERNS = (
+    "async def functions are not natively supported",
+    "install a suitable plugin for your async framework",
+    "no running event loop",
+    "Cannot run the event loop while another loop is running",
+    "cannot be called from a running event loop",
+    "was never awaited",
+    "object coroutine can't be used",
+    "TypeError: 'coroutine' object",
+    "Unsupported backend",
+)
+_NETWORK_OFFLINE_PATTERNS = (
+    "socket.gaierror",
+    "Temporary failure in name resolution",
+    "Name or service not known",
+    "Network is unreachable",
+    "Cannot assign requested address",
+    "ConnectError",
+    "ConnectionRefusedError",
+    "Failed to resolve",
+    "NewConnectionError",
+    "MaxRetryError",
+)
 
 
 class FailureClassifier:
@@ -70,8 +93,12 @@ class FailureClassifier:
             combined = f"{message}\n{tb}"
             tail = "\n".join(combined.splitlines()[-25:])
 
-            # 1. Test Oracle protection: AssertionError MUST NOT be auto-repaired!
-            if "AssertionError" in combined or re.search(r"(?m)^E\s+assert\b", combined):
+            # 1. Test Oracle protection: AssertionError / DID NOT RAISE MUST NOT be auto-repaired!
+            if (
+                "AssertionError" in combined
+                or re.search(r"(?m)^E\s+assert\b", combined)
+                or "DID NOT RAISE" in combined
+            ):
                 diagnoses.append(
                     FailureDiagnosis(
                         category=FailureCategory.ASSERTION_MISMATCH,
@@ -88,7 +115,46 @@ class FailureClassifier:
                 )
                 continue
 
-            # 2. Mock setup/target errors (repairable)
+            # 2a. Async runner marker missing or unawaited coroutine (repairable)
+            if any(pat in combined for pat in _ASYNC_RUNNER_PATTERNS):
+                diagnoses.append(
+                    FailureDiagnosis(
+                        category=FailureCategory.FIXTURE_OR_ENV,
+                        failed_test_name=test_name,
+                        error_summary=message or "Async test runner error",
+                        traceback_tail=tail,
+                        repairable=True,
+                        suspected_source_bug=False,
+                        reason=(
+                            "Async test runner marker missing or coroutine not awaited; "
+                            "decorate with repository async marker (e.g. @pytest.mark.anyio / "
+                            "@pytest.mark.asyncio) or await properly."
+                        ),
+                    )
+                )
+                continue
+
+            # 2b. Real network/socket attempt inside offline sandbox (repairable)
+            if any(pat in combined for pat in _NETWORK_OFFLINE_PATTERNS):
+                diagnoses.append(
+                    FailureDiagnosis(
+                        category=FailureCategory.MOCK_ERROR,
+                        failed_test_name=test_name,
+                        error_summary=message or "Offline sandbox network call error",
+                        traceback_tail=tail,
+                        repairable=True,
+                        suspected_source_bug=False,
+                        reason=(
+                            "Test attempted a real network call inside offline sandbox "
+                            "(network_disabled=True); replace live network I/O with an "
+                            "in-memory mock/transport (e.g. httpx.MockTransport, AsyncMock, "
+                            "monkeypatch)."
+                        ),
+                    )
+                )
+                continue
+
+            # 2c. Mock setup/target errors (repairable)
             if any(pat in combined for pat in _MOCK_PATTERNS):
                 diagnoses.append(
                     FailureDiagnosis(

@@ -214,9 +214,8 @@ def _build_pytest_args(
     fail_fast: bool,
     extra_pytest_args: list[str] | None,
     targets_file: Path | None = None,
-    targets_file_arg: str | None = None,
     cache_dir_arg: str | None = None,
-) -> list[str]:
+) -> tuple[list[str], bool]:
     args: list[str] = [
         f"--junitxml={junit_path}",
         "-W",
@@ -232,17 +231,43 @@ def _build_pytest_args(
         args.append("-x")
     if collect_coverage:
         target = cov_target if (workspace / cov_target).exists() else "."
-        args.extend([f"--cov={target}", "--cov-branch"])
+        args.extend(
+            [
+                f"--cov={target}",
+                "--cov-branch",
+                "-W",
+                "ignore::coverage.exceptions.CoverageWarning",
+            ]
+        )
     if extra_args_list:
         args.extend(extra_args_list)
+    used_targets_file = False
     if tests:
-        if targets_file is not None and len(tests) > 15:
+        if targets_file is not None and len(tests) > 200:
             targets_file.write_text("\n".join(tests) + "\n", encoding="utf-8")
-            arg_ref = targets_file_arg if targets_file_arg is not None else str(targets_file)
-            args.append(f"@{arg_ref}")
+            used_targets_file = True
         else:
             args.extend(tests)
-    return args
+    return args, used_targets_file
+
+
+def _build_pytest_cmd(
+    python_exe: str | None,
+    pytest_args: list[str],
+    targets_file_arg: str | None = None,
+) -> list[str]:
+    if targets_file_arg is not None:
+        exe = python_exe or "python"
+        runner_code = (
+            "import pathlib, pytest, sys; "
+            "p = pathlib.Path(sys.argv[1]); "
+            "targets = [ln for ln in p.read_text(encoding='utf-8').splitlines() if ln]; "
+            "sys.exit(int(pytest.main([*sys.argv[2:], *targets])))"
+        )
+        return [exe, "-c", runner_code, targets_file_arg, *pytest_args]
+    if python_exe is not None:
+        return [python_exe, "-m", "pytest", *pytest_args]
+    return ["pytest", *pytest_args]
 
 
 class LocalSandboxRunner(BaseSandboxRunner):
@@ -310,16 +335,22 @@ class LocalSandboxRunner(BaseSandboxRunner):
             junit_path = run_dir / "junit.xml"
             cov_file = run_dir / ".coverage"
             targets_file = run_dir / "targets.txt"
-            pytest_args = _build_pytest_args(
+            combined_extra = [*self.config.sandbox_pytest_args, *(extra_pytest_args or [])]
+            pytest_args, used_targets_file = _build_pytest_args(
                 workspace=workspace,
                 junit_path=str(junit_path),
                 tests=tests,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
                 fail_fast=fail_fast,
-                extra_pytest_args=extra_pytest_args,
+                extra_pytest_args=combined_extra or None,
                 targets_file=targets_file,
                 cache_dir_arg=str(run_cache),
+            )
+            pytest_cmd = _build_pytest_cmd(
+                sys.executable,
+                pytest_args,
+                targets_file_arg=str(targets_file) if used_targets_file else None,
             )
 
             env = dict(os.environ)
@@ -338,6 +369,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 "/" not in self.config.src_dir
                 and "\\" not in self.config.src_dir
                 and self.config.src_dir not in (".", "")
+                and not (workspace / self.config.src_dir / "__init__.py").is_file()
             ):
                 src_sub = workspace / self.config.src_dir
                 if src_sub.is_dir() and str(src_sub) not in pp_parts:
@@ -352,7 +384,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
 
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-m", "pytest", *pytest_args],
+                    pytest_cmd,
                     cwd=workspace,
                     env=env,
                     capture_output=True,
@@ -535,20 +567,26 @@ class DockerSandboxRunner(BaseSandboxRunner):
                 and "\\" not in self.config.src_dir
                 and self.config.src_dir not in (".", "")
                 and (host_ws_dir / self.config.src_dir).is_dir()
+                and not (host_ws_dir / self.config.src_dir / "__init__.py").is_file()
             ):
                 pp_entries.insert(0, f"{container_ws}/{self.config.src_dir}")
 
-            pytest_args = _build_pytest_args(
+            combined_extra = [*self.config.sandbox_pytest_args, *(extra_pytest_args or [])]
+            pytest_args, used_targets_file = _build_pytest_args(
                 workspace=host_ws_dir,
                 junit_path=container_junit,
                 tests=tests,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
                 fail_fast=fail_fast,
-                extra_pytest_args=extra_pytest_args,
+                extra_pytest_args=combined_extra or None,
                 targets_file=host_run_dir / "targets.txt",
-                targets_file_arg=container_targets,
                 cache_dir_arg=container_cache,
+            )
+            pytest_cmd = _build_pytest_cmd(
+                None,
+                pytest_args,
+                targets_file_arg=container_targets if used_targets_file else None,
             )
 
             effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
@@ -563,7 +601,7 @@ class DockerSandboxRunner(BaseSandboxRunner):
 
             try:
                 exec_res = container.exec_run(
-                    cmd=["pytest", *pytest_args],
+                    cmd=pytest_cmd,
                     workdir=container_ws,
                     environment={
                         "COVERAGE_FILE": container_cov,
