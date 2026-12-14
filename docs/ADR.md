@@ -135,14 +135,52 @@
 
 ## ADR-009: V2.0 轻量 Web 平台（FastAPI + SQLite WAL + 零外部依赖看板）
 
-- **状态**: Accepted（已实现于 `src/diffguard/server/` 与 `cli/main.py`）
+- **状态**: Superseded by ADR-011（已在聚焦开发者本地/CI 工具定位时移除）
 - **背景**:
   V1.x 流水线已可通过 CLI 与 GitHub Actions 在每次 PR 独立运转，但团队与项目展示场景仍需要持久化的历史门禁台账、Agent 状态机步进回放、幸存变异体追踪以及自动化 Webhook 触发入口；同时单机/小团队部署不应强依赖 Redis 与 PostgreSQL 运维门槛。
 - **决策**:
   实现内嵌于 `diffguard serve` 的轻量自包含 Web 平台：
-  1. **SQLite WAL 规范化存储（`server/db.py`）**：采用 TDD 6.5.1 契约表结构（`pipeline_runs`、`agent_traces`、`mutants`），开启 `WAL` 与线程锁并发读写；`diffguard run` 默认将每次本地/CI 结果同步写入 `.diffguard/diffguard.db`。
+  1. **SQLite WAL 规范化存储（`server/db.py`）**：采用三表规范化结构（`pipeline_runs`、`agent_traces`、`mutants`），开启 `WAL` 与线程锁并发读写；`diffguard run` 默认将每次本地/CI 结果同步写入 `.diffguard/diffguard.db`。
   2. **FastAPI 异步服务与 HMAC Webhook（`server/app.py`）**：提供 `POST /api/v1/runs`（返回 `202 Accepted` + `run_id` 并通过 `asyncio.Semaphore` 限流后台执行）、`GET /api/v1/runs/{run_id}`、`/traces`、`/mutants`、`/api/v1/stats` 及校验 `X-Hub-Signature-256` 的 `POST /api/v1/webhooks/github`。
   3. **零外部依赖自包含看板（`server/dashboard.py`）**：单页暗色主题 HTML/CSS/JS 看板，支持离线展示 KPI 指标、触发新任务表单与 Agent/Mutant 详情抽屉，不依赖 CDN 与 Node 构建链。
 - **取舍与后果**:
   - **优点**: 单命令 `diffguard serve` 即可零运维启动完整质量效能平台，同时通过清晰的 `RunStore` 与任务派发边界保留了未来平滑迁移至 PostgreSQL + Redis/ARQ 集群的扩展接口。
   - **缺点**: 单机 SQLite + 进程内后台任务适用于中小并发与演示/团队自托管场景，多节点水平扩展时仍需替换为集中式数据库与独立 Worker 队列。
+
+---
+
+## ADR-010: V3.0 实用化工程重构（原生 MCP 协同、Hunk 行号逆映射、多容器隔离池、行为变更 Oracle 与已有测试 AST 无损融合）
+
+- **状态**: Accepted（已实现于 `mcp/`、`cli/`、`diff_engine/`、`impact/`、`sandbox/`、`agent/`、`mutation/`、`reporters/`、`server/`）
+- **背景**:
+  以严苛的生产落地标准复盘 V1.x~V2.0 原型后，识别出阻碍真实日常使用的六项核心工程痛点：
+  1. **与本地 Coding Agent 工作流割裂**：开发者日常使用 Claude Code / Cursor 本地改代码，若必须先提交 PR 等云端吐一次性 `new file mode` `*_ai.py` 补丁再手动 `git apply`，不仅链路冗长，且同一模块二次提 PR 必然产生文件已存在冲突；
+  2. **跨版本覆盖率行号偏移与 CI 重复全量跑测**：文件前部插入代码会导致 `HEAD` 新增行号相对 `BASE` 覆盖率索引整体下移而查错行；同时原 CI 每次在 PR 上现跑全量 `diffguard index` 抵消了 RTS 的耗时收益；
+  3. **外部仓库虚拟环境隔离与 Docker 共享容器连坐强杀**：`diffguard` 通过 `uv tool` 独立安装时，`sys.executable` 缺少被测仓库三方依赖；`DockerSandboxRunner` 单共享容器在并发执行变异体时，单个死循环变异体触发 `container.kill()` 会误杀同容器并发变异体并造成虚假 `KILLED` 得分；
+  4. **差分 Oracle 误拦正常修 Bug / 改需求 PR**：原逻辑将 AI 生成测试的 `base 通过 + head 失败` 无条件硬判为 `100%` 源码回归 `FAIL`，忽略了业务需求变更与缺陷修复本来就会改变旧行为；
+  5. **变异体 `[:N]` 顺序硬截断与服务端阻塞/安全边界缺失**：大 PR 仅前部文件获得变异校验；FastAPI 事件循环被同步流水线阻塞，且 Webhook 缺少独立 `git worktree` 拉取与默认拒绝（Fail-Closed）保护。
+- **决策**:
+  1. **原生 MCP Server（`diffguard mcp`）+ 实时工作区检查（`diffguard check --working-tree`）**：实现零额外依赖的标准 stdio JSON-RPC 2.0 MCP 服务（同时兼容换行帧与 `Content-Length` 帧），暴露 `diffguard_mutation_hints`、`diffguard_select_tests`、`diffguard_check_diff` 与 `diffguard_index_repo`，使本地 Coding Agent 能以 0 额外 Token 成本获取精确漏测行与 `kill_hint` 断言指引；Diff 引擎原生支持 `--working-tree`（含未跟踪 `.py` 文件合成）与 `--staged`。
+  2. **Hunk 级 `HEAD -> BASE` 行号逆映射与跨分支缓存 CI**：在 `parse_diff_text` 中从 Unified Diff Hunk 提取删除行与纯插入块锚点 `base_lookup_lines`；GitHub Actions 改为 `main` 分支构建并 `actions/cache` 持久化 `.diffguard/cache/`，PR 阶段直接复用基线缓存选测。
+  3. **目标仓 `.venv` 自动探测与 1:1 `_DockerWorkerSlot` 多容器池**：`resolve_target_python` 自动探测被测仓库 `.venv`/`venv` 解释器；`DockerSandboxRunner` 为每个并发槽位绑定独立容器，超时强杀仅销毁重建当前槽位容器。
+  4. **Behavioral-Delta 差分研判与已有测试文件 AST 无损演进**：在显式 Diff 上下文下将 `base 过 / head 挂` 交由 Tier-2 区分“预期行为变更（触发 `REGENERATE_AFTER_DISMISS` 改写新行为断言）”与“非预期回归”；通过 `resolve_target_test_path` + `merge_generated_tests_non_destructively` 将新测试无损追加至既有 `tests/**/test_<mod>.py`，并基于 `difflib.unified_diff` 输出标准修改补丁或 `--apply` 原地落盘。
+  5. **跨文件分层变异抽样、动态模型费率与服务端安全加固**：以文件 × 代码区块 × 算子优先级轮转抽样替代 `[:N]` 切片；联合同模块回归用例乱序检测跨文件状态污染；内置多模型前缀动态费率表（含缓存命中折扣）；FastAPI 采用 `asyncio.to_thread` 非阻塞执行、`allowed_repo_roots` 白名单、Bearer Token、Webhook Fail-Closed 验签及临时 `git worktree` 隔离拉取。
+- **取舍与后果**:
+  - **优点**: 彻底打通“本地未提交代码 + 本地 Coding Agent 原地补测校验 -> 云端缓存门禁独立兜底”的实用工程闭环，消除了所有已知的并发误杀、行号错位、补丁二次冲突与服务端阻塞隐患。
+  - **缺点**: Docker 多容器池在 `mutation_workers=4` 满载并发时会占用最多 4 个轻量容器槽位的内存（每个上限 `512m`），资源受限机器可通过调小 `DIFFGUARD_MUTATION_WORKERS` 平衡内存与吞吐。
+
+---
+
+## ADR-011: 砍掉本地 Web 看板，极致聚焦「零配置、零拷贝、秒级响应」的开发者与 Coding-Agent 工具定位
+
+- **状态**: Accepted（已实现于 `pyproject.toml`、`cli/`、`sandbox/runner.py`、`sandbox/coverage_parser.py`、`mutation/runner.py`、`utils.py`）
+- **背景**:
+  审视真实个人开发者与敏捷团队的日常研发工作流后发现：没有任何 Python 开发者会在写代码时打开 `localhost:8000` 网页去查看单测 SQLite 台账，更不会在已有免费 GitHub Actions 的情况下单独运维一台公网单机 Webhook 服务器。保留 `server/`（`fastapi` + `uvicorn` + HTML 看板）不仅拖慢了 CLI 启动（`1.1s`）、增加了无关依赖，还冲淡了核心产品价值。与此同时，决定开发者是否愿意每天真正使用变异校验的生死线只有两条：**零配置冷启动门槛**与**秒级本地执行速度**。
+- **决策**:
+  1. **果断做减法**：彻底移除 `src/diffguard/server/` 及 `fastapi`、`uvicorn` 核心依赖，将工具形态收敛为类似 `ruff` 的纯粹命令行 + MCP Server + GitHub Action；CLI 全面改为按命令延迟导入（Lazy Import）。
+  2. **零文件拷贝 `SourceFileLoader` 内存覆盖沙箱**：在无需写入全新临时测试文件的场景（100% 覆盖 `diffguard check` 与确定性变异门禁），通过临时 `sitecustomize.py` 拦截 `importlib.machinery.SourceFileLoader.get_code` 在内存中编译变异源码，既绕过宿主机 `.pyc` 字节码缓存，又实现 **0 仓库文件拷贝** 与 **100% 宿主机只读安全**。
+  3. **单行级动态覆盖测试路由 + 未覆盖行 `0ms` 短路**：基线覆盖率采集默认开启 `--cov-context=test` 提取精确到行的测试列表；未覆盖行上的变异体直接 `0ms` 判定 `SURVIVED`（0 子进程），已覆盖行上的变异体仅路由至实际执行过该行的 `1~K` 条测试（直属同名测试文件排首位配合 `pytest -x` 首杀即停）。
+  4. **零配置开箱体验**：`detect_repo_src_dir` 自动识别 `src/` 与扁平包目录（如 `httpx/`）；首次全量回退通过后自动落盘预热 `.diffguard/cache/coverage_map.json`（免除手动 `diffguard index`）；新增 `--fast` 秒级纯静态冷启动模式与 `diffguard init`（一键写入 Claude Code `.mcp.json`、Cursor 规则及可选 Git `pre-push` 钩子）。
+- **取舍与后果**:
+  - **优点**: 核心代码精简聚焦，CLI 启动提速约 `4.5x`，在 `pallets/click`（2,687 条测试）上零预热跑完精准选测 + 增量覆盖 + 12 个 AST 变异体仅需约 `8s`（提速超 `4.3x`），真正具备每日高频使用的投入产出比。
+  - **缺点**: 不再提供内嵌 Web 历史图表页面，历史门禁报告统一交由 GitHub PR Sticky Comment 与 Actions Artifacts 承载。

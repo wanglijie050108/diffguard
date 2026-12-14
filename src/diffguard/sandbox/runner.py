@@ -5,7 +5,6 @@ import os
 import queue
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -19,6 +18,7 @@ from diffguard.config import DiffGuardConfig
 from diffguard.models.execution import SandboxResult
 from diffguard.sandbox.env_builder import ensure_repo_sandbox_image
 from diffguard.sandbox.pytest_parser import parse_junit_xml, parse_pytest_stdout_fallback
+from diffguard.utils import resolve_target_python
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +172,35 @@ class _WorkspacePool:
 
         return undo
 
+    def restore_workspace(
+        self,
+        workspace: Path,
+        undo: _OverlayUndoLog,
+        poisoned: bool = False,
+    ) -> None:
+        if poisoned:
+            shutil.rmtree(workspace, ignore_errors=True)
+            workspace.mkdir(parents=True, exist_ok=True)
+            _copy_repo_tree(self._src_root, workspace)
+            return
+
+        for path, original in undo.original_bytes.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(original)
+            pycache = path.parent / "__pycache__"
+            if pycache.is_dir():
+                for pyc in pycache.glob(f"{path.stem}.*.pyc"):
+                    pyc.unlink(missing_ok=True)
+
+        for path in reversed(undo.created_files):
+            path.unlink(missing_ok=True)
+
+        for d in reversed(undo.created_dirs):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+
     def restore_and_release(
         self,
         workspace: Path,
@@ -179,28 +208,7 @@ class _WorkspacePool:
         poisoned: bool = False,
     ) -> None:
         try:
-            if poisoned:
-                shutil.rmtree(workspace, ignore_errors=True)
-                workspace.mkdir(parents=True, exist_ok=True)
-                _copy_repo_tree(self._src_root, workspace)
-                return
-
-            for path, original in undo.original_bytes.items():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(original)
-                pycache = path.parent / "__pycache__"
-                if pycache.is_dir():
-                    for pyc in pycache.glob(f"{path.stem}.*.pyc"):
-                        pyc.unlink(missing_ok=True)
-
-            for path in reversed(undo.created_files):
-                path.unlink(missing_ok=True)
-
-            for d in reversed(undo.created_dirs):
-                try:
-                    d.rmdir()
-                except OSError:
-                    pass
+            self.restore_workspace(workspace, undo, poisoned=poisoned)
         finally:
             self._available.put(workspace)
 
@@ -235,6 +243,7 @@ def _build_pytest_args(
             [
                 f"--cov={target}",
                 "--cov-branch",
+                "--cov-context=test",
                 "-W",
                 "ignore::coverage.exceptions.CoverageWarning",
             ]
@@ -270,8 +279,87 @@ def _build_pytest_cmd(
     return ["pytest", *pytest_args]
 
 
+_SITECUSTOMIZE_HOOK_CODE = """\
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+
+_hook_dir = os.path.normcase(os.path.abspath(os.path.dirname(__file__)))
+_cfg_path = os.environ.get("DIFFGUARD_OVERRIDES_JSON", "")
+if _cfg_path and os.path.isfile(_cfg_path):
+    with open(_cfg_path, encoding="utf-8") as _f:
+        _raw_map = json.load(_f)
+    _OVERRIDES = {
+        os.path.normcase(os.path.abspath(k)): v for k, v in _raw_map.items()
+    }
+    _orig_get_code = importlib.machinery.SourceFileLoader.get_code
+    _orig_get_source = importlib.machinery.SourceFileLoader.get_source
+
+    def _dg_get_code(self, fullname):
+        alt = _OVERRIDES.get(os.path.normcase(os.path.abspath(self.path)))
+        if alt is not None:
+            with open(alt, "rb") as src_f:
+                data = src_f.read()
+            return compile(data, self.path, "exec", dont_inherit=True)
+        return _orig_get_code(self, fullname)
+
+    def _dg_get_source(self, fullname):
+        alt = _OVERRIDES.get(os.path.normcase(os.path.abspath(self.path)))
+        if alt is not None:
+            with open(alt, encoding="utf-8", errors="replace") as src_f:
+                return src_f.read()
+        return _orig_get_source(self, fullname)
+
+    importlib.machinery.SourceFileLoader.get_code = _dg_get_code
+    importlib.machinery.SourceFileLoader.get_source = _dg_get_source
+
+# Chain-load any downstream environment sitecustomize.py if present
+for _entry in list(sys.path):
+    if not _entry:
+        continue
+    if os.path.normcase(os.path.abspath(_entry)) == _hook_dir:
+        continue
+    _cand = os.path.join(_entry, "sitecustomize.py")
+    if os.path.isfile(_cand):
+        _spec = importlib.util.spec_from_file_location("_downstream_sitecustomize", _cand)
+        if _spec and _spec.loader:
+            _mod = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_mod)
+        break
+"""
+
+
+def _prepare_zero_copy_hook(
+    repo_root: Path,
+    run_dir: Path,
+    file_overrides: dict[str, str],
+) -> tuple[Path, Path]:
+    """Create a lightweight `sitecustomize.py` loader hook overriding Python sources in-memory."""
+    import json
+
+    resolved_root = repo_root.resolve()
+    hook_dir = run_dir / "dg_hook"
+    hook_dir.mkdir(parents=True, exist_ok=True)
+
+    mapping: dict[str, str] = {}
+    for idx, (rel_path, content) in enumerate(sorted(file_overrides.items())):
+        target = (resolved_root / rel_path).resolve()
+        if not target.is_relative_to(resolved_root):
+            raise ValueError(f"Sandbox overlay escapes workspace root: {rel_path}")
+        alt_file = hook_dir / f"override_{idx}.py"
+        alt_file.write_text(content, encoding="utf-8")
+        mapping[str(target)] = str(alt_file)
+
+    overrides_json = hook_dir / "overrides.json"
+    overrides_json.write_text(json.dumps(mapping), encoding="utf-8")
+    (hook_dir / "sitecustomize.py").write_text(_SITECUSTOMIZE_HOOK_CODE, encoding="utf-8")
+    return hook_dir, overrides_json
+
+
 class LocalSandboxRunner(BaseSandboxRunner):
-    """Isolated temporary-directory subprocess sandbox (reuses pooled worker workspaces)."""
+    """Isolated local sandbox (zero-copy import hook by default, pooled workspace for new files)."""
 
     def __init__(self, repo_path: Path, config: DiffGuardConfig | None = None) -> None:
         self.repo_path = repo_path.resolve()
@@ -323,14 +411,30 @@ class LocalSandboxRunner(BaseSandboxRunner):
         run_tmp.mkdir(parents=True, exist_ok=True)
         run_cache.mkdir(parents=True, exist_ok=True)
 
-        workspace = self._workspace_pool.acquire()
+        use_zero_copy = not extra_files
+        pooled_workspace: Path | None = None
+        workspace = self.repo_path
         undo_log = _OverlayUndoLog()
         timed_out = False
+        hook_dir: Path | None = None
+        overrides_json: Path | None = None
 
         try:
-            undo_log = self._workspace_pool.apply_and_track_overlays(
-                workspace, extra_files, file_overrides
-            )
+            if use_zero_copy:
+                if file_overrides:
+                    hook_dir, overrides_json = _prepare_zero_copy_hook(
+                        self.repo_path,
+                        run_dir,
+                        file_overrides,
+                    )
+            else:
+                pooled_workspace = self._workspace_pool.acquire()
+                workspace = pooled_workspace
+                undo_log = self._workspace_pool.apply_and_track_overlays(
+                    pooled_workspace,
+                    extra_files,
+                    file_overrides,
+                )
 
             junit_path = run_dir / "junit.xml"
             cov_file = run_dir / ".coverage"
@@ -347,8 +451,13 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 targets_file=targets_file,
                 cache_dir_arg=str(run_cache),
             )
+            target_py = resolve_target_python(
+                self.repo_path,
+                configured_python=self.config.target_python,
+                require_coverage=collect_coverage,
+            )
             pytest_cmd = _build_pytest_cmd(
-                sys.executable,
+                target_py,
                 pytest_args,
                 targets_file_arg=str(targets_file) if used_targets_file else None,
             )
@@ -374,6 +483,9 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 src_sub = workspace / self.config.src_dir
                 if src_sub.is_dir() and str(src_sub) not in pp_parts:
                     pp_parts.insert(0, str(src_sub))
+            if hook_dir is not None and overrides_json is not None:
+                pp_parts.insert(0, str(hook_dir))
+                env["DIFFGUARD_OVERRIDES_JSON"] = str(overrides_json)
             if env.get("PYTHONPATH"):
                 pp_parts.append(env["PYTHONPATH"])
             env["PYTHONPATH"] = os.pathsep.join(pp_parts)
@@ -445,12 +557,26 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 coverage_data_path=persisted_cov,
             )
         finally:
-            self._workspace_pool.restore_and_release(workspace, undo_log, poisoned=timed_out)
+            if pooled_workspace is not None:
+                self._workspace_pool.restore_and_release(
+                    pooled_workspace,
+                    undo_log,
+                    poisoned=timed_out,
+                )
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
+@dataclass
+class _DockerWorkerSlot:
+    """Isolated 1-to-1 `(workspace, container)` worker slot preventing cross-mutant kill."""
+
+    slot_id: int
+    workspace: Path
+    container: Any | None = None
+
+
 class DockerSandboxRunner(BaseSandboxRunner):
-    """Hardened Docker container sandbox (no network, read-only repo mount, resource limits)."""
+    """Hardened Docker container pool sandbox (no network, ro mount, per-worker container)."""
 
     def __init__(
         self,
@@ -461,11 +587,15 @@ class DockerSandboxRunner(BaseSandboxRunner):
         self.repo_path = repo_path.resolve()
         self.config = config or DiffGuardConfig()
         self._client = docker_client
-        self._container: Any | None = None
         self._host_out_dir: Path | None = None
         self._container_lock = threading.Lock()
         self._workspace_pool: _WorkspacePool | None = None
         self._resolved_image: str | None = None
+        self._max_slots = max(1, self.config.mutation_workers)
+        self._available_slots: queue.Queue[_DockerWorkerSlot] = queue.Queue()
+        self._all_slots: list[_DockerWorkerSlot] = []
+        self._reserved_slots = 0
+        self._started = False
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -474,9 +604,29 @@ class DockerSandboxRunner(BaseSandboxRunner):
             self._client = docker.from_env()
         return self._client
 
+    def _spawn_container(self) -> Any:
+        assert self._host_out_dir is not None
+        assert self._resolved_image is not None
+        client = self._get_client()
+        return client.containers.run(
+            image=self._resolved_image,
+            command=["sleep", "infinity"],
+            detach=True,
+            network_disabled=True,
+            mem_limit=self.config.sandbox_mem_limit,
+            nano_cpus=self.config.sandbox_nano_cpus,
+            pids_limit=self.config.sandbox_pids_limit,
+            user="1000:1000",
+            working_dir="/workspace",
+            volumes={
+                str(self.repo_path): {"bind": "/workspace", "mode": "ro"},
+                str(self._host_out_dir): {"bind": "/tmp/sandbox_out", "mode": "rw"},
+            },
+        )
+
     def start(self) -> None:
         with self._container_lock:
-            if self._container is not None:
+            if self._started:
                 return
             client = self._get_client()
             if self._host_out_dir is None:
@@ -485,7 +635,7 @@ class DockerSandboxRunner(BaseSandboxRunner):
                 self._workspace_pool = _WorkspacePool(
                     src_root=self.repo_path,
                     pool_root=self._host_out_dir / "pool",
-                    max_slots=self.config.mutation_workers,
+                    max_slots=self._max_slots,
                 )
             if self._resolved_image is None:
                 self._resolved_image = (
@@ -493,29 +643,61 @@ class DockerSandboxRunner(BaseSandboxRunner):
                     if self.config.sandbox_auto_build_deps
                     else self.config.sandbox_image
                 )
-            self._container = client.containers.run(
-                image=self._resolved_image,
-                command=["sleep", "infinity"],
-                detach=True,
-                network_disabled=True,
-                mem_limit=self.config.sandbox_mem_limit,
-                nano_cpus=self.config.sandbox_nano_cpus,
-                pids_limit=self.config.sandbox_pids_limit,
-                user="1000:1000",
-                working_dir="/workspace",
-                volumes={
-                    str(self.repo_path): {"bind": "/workspace", "mode": "ro"},
-                    str(self._host_out_dir): {"bind": "/tmp/sandbox_out", "mode": "rw"},
-                },
-            )
+            ws0 = self._workspace_pool.acquire()
+            c0 = self._spawn_container()
+            slot0 = _DockerWorkerSlot(slot_id=0, workspace=ws0, container=c0)
+            self._reserved_slots = 1
+            self._all_slots = [slot0]
+            self._available_slots.put(slot0)
+            self._started = True
+
+    def _acquire_slot(self) -> _DockerWorkerSlot:
+        assert self._workspace_pool is not None
+        slot: _DockerWorkerSlot | None = None
+        try:
+            slot = self._available_slots.get_nowait()
+        except queue.Empty:
+            new_slot_id: int | None = None
+            with self._container_lock:
+                try:
+                    slot = self._available_slots.get_nowait()
+                except queue.Empty:
+                    if self._reserved_slots < self._max_slots:
+                        new_slot_id = self._reserved_slots
+                        self._reserved_slots += 1
+            if slot is None and new_slot_id is not None:
+                ws = self._workspace_pool.acquire()
+                container = self._spawn_container()
+                created = _DockerWorkerSlot(slot_id=new_slot_id, workspace=ws, container=container)
+                with self._container_lock:
+                    self._all_slots.append(created)
+                slot = created
+
+        if slot is None:
+            slot = self._available_slots.get()
+
+        if slot.container is None:
+            slot.container = self._spawn_container()
+        return slot
 
     def stop(self) -> None:
-        if self._container is not None:
-            try:
-                self._container.remove(force=True)
-            except Exception as exc:  # pragma: no cover - defensive cleanup
-                logger.warning("Failed to remove sandbox container: %s", exc)
-            self._container = None
+        with self._container_lock:
+            slots_to_clean = list(self._all_slots)
+            self._all_slots.clear()
+            self._available_slots = queue.Queue()
+            self._reserved_slots = 0
+            self._started = False
+
+        for slot in slots_to_clean:
+            if slot.container is not None:
+                try:
+                    slot.container.remove(force=True)
+                except Exception as exc:  # pragma: no cover - defensive cleanup
+                    logger.warning(
+                        "Failed to remove sandbox container (slot %d): %s", slot.slot_id, exc
+                    )
+                slot.container = None
+
         self._workspace_pool = None
         if self._host_out_dir is not None and self._host_out_dir.exists():
             shutil.rmtree(self._host_out_dir, ignore_errors=True)
@@ -532,10 +714,8 @@ class DockerSandboxRunner(BaseSandboxRunner):
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
     ) -> SandboxExecutionOutput:
-        if self._container is None or self._workspace_pool is None:
+        if not self._started or self._workspace_pool is None:
             self.start()
-        container = self._container
-        assert container is not None
         assert self._host_out_dir is not None
         assert self._workspace_pool is not None
 
@@ -543,7 +723,10 @@ class DockerSandboxRunner(BaseSandboxRunner):
         host_run_dir = self._host_out_dir / f"run_{run_id}"
         host_run_dir.mkdir(parents=True, exist_ok=True)
 
-        host_ws_dir = self._workspace_pool.acquire()
+        slot = self._acquire_slot()
+        container = slot.container
+        assert container is not None
+        host_ws_dir = slot.workspace
         worker_name = host_ws_dir.parent.name
         container_ws = f"/tmp/sandbox_out/pool/{worker_name}/repo"
         container_junit = f"/tmp/sandbox_out/run_{run_id}/junit.xml"
@@ -631,13 +814,11 @@ class DockerSandboxRunner(BaseSandboxRunner):
                 if timeout_event.is_set():
                     timed_out = True
                     exit_code = 124
-                    with self._container_lock:
-                        if self._container is container and container is not None:
-                            try:
-                                container.remove(force=True)
-                            except Exception:  # pragma: no cover - defensive cleanup
-                                pass
-                            self._container = None
+                    try:
+                        container.remove(force=True)
+                    except Exception:  # pragma: no cover - defensive cleanup
+                        pass
+                    slot.container = None
 
             duration_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -678,7 +859,8 @@ class DockerSandboxRunner(BaseSandboxRunner):
                 coverage_data_path=persisted_cov,
             )
         finally:
-            self._workspace_pool.restore_and_release(host_ws_dir, undo_log, poisoned=timed_out)
+            self._workspace_pool.restore_workspace(host_ws_dir, undo_log, poisoned=timed_out)
+            self._available_slots.put(slot)
             shutil.rmtree(host_run_dir, ignore_errors=True)
 
     def _kill_on_timeout(self, container: Any, timeout_event: threading.Event) -> None:

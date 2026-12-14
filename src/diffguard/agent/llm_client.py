@@ -41,19 +41,66 @@ class BaseLLMClient(ABC):
         """Send prompts and return JSON string content with token/cost metadata."""
 
 
+# Prefix-matched (input_usd_per_1m, output_usd_per_1m) registry ordered from specific to general.
+_MODEL_PRICING_PER_1M: tuple[tuple[str, float, float], ...] = (
+    ("deepseek-reasoner", 0.55, 2.19),
+    ("deepseek-r1", 0.55, 2.19),
+    ("deepseek-chat", 0.27, 1.10),
+    ("deepseek-v3", 0.27, 1.10),
+    ("gpt-4.1-nano", 0.10, 0.40),
+    ("gpt-4.1-mini", 0.40, 1.60),
+    ("gpt-4.1", 2.00, 8.00),
+    ("gpt-4o-mini", 0.15, 0.60),
+    ("gpt-4o", 2.50, 10.00),
+    ("o3-mini", 1.10, 4.40),
+    ("o4-mini", 1.10, 4.40),
+    ("claude-3-5-haiku", 0.80, 4.00),
+    ("claude-haiku", 0.80, 4.00),
+    ("claude-3-7-sonnet", 3.00, 15.00),
+    ("claude-sonnet", 3.00, 15.00),
+    ("gemini-2.5-flash", 0.15, 0.60),
+    ("gemini-2.0-flash", 0.10, 0.40),
+    ("gemini-2.5-pro", 1.25, 10.00),
+)
+
+_DEFAULT_T1_RATES = (0.15, 0.60)
+_DEFAULT_T2_RATES = (2.50, 10.00)
+
+
+def _lookup_model_rates(model: str) -> tuple[float, float] | None:
+    norm = model.strip().lower()
+    if "/" in norm:
+        norm = norm.rsplit("/", 1)[-1]
+    for prefix, in_rate, out_rate in _MODEL_PRICING_PER_1M:
+        if norm.startswith(prefix):
+            return (in_rate, out_rate)
+    return None
+
+
 def estimate_cost_usd(
     model: str,
     prompt_tokens: int,
     completion_tokens: int,
     config: DiffGuardConfig,
+    cached_prompt_tokens: int = 0,
 ) -> float:
     if model == config.tier2_model:
-        in_rate = config.tier2_input_cost_per_1m
-        out_rate = config.tier2_output_cost_per_1m
+        cfg_rates = (config.tier2_input_cost_per_1m, config.tier2_output_cost_per_1m)
+        customized = cfg_rates != _DEFAULT_T2_RATES
     else:
-        in_rate = config.tier1_input_cost_per_1m
-        out_rate = config.tier1_output_cost_per_1m
-    cost = (prompt_tokens / 1_000_000.0) * in_rate + (completion_tokens / 1_000_000.0) * out_rate
+        cfg_rates = (config.tier1_input_cost_per_1m, config.tier1_output_cost_per_1m)
+        customized = cfg_rates != _DEFAULT_T1_RATES
+
+    matched = None if customized else _lookup_model_rates(model)
+    in_rate, out_rate = matched if matched is not None else cfg_rates
+
+    cached_tok = max(0, min(prompt_tokens, cached_prompt_tokens))
+    uncached_tok = max(0, prompt_tokens - cached_tok)
+    cost = (
+        (uncached_tok / 1_000_000.0) * in_rate
+        + (cached_tok / 1_000_000.0) * (in_rate * 0.25)
+        + (completion_tokens / 1_000_000.0) * out_rate
+    )
     return round(cost, 6)
 
 
@@ -153,7 +200,23 @@ class OpenAILLMClient(BaseLLMClient):
                 usage = resp.usage
                 p_tok = int(usage.prompt_tokens) if usage else 0
                 c_tok = int(usage.completion_tokens) if usage else 0
-                cost = estimate_cost_usd(model, p_tok, c_tok, self.config)
+                cached_tok = 0
+                if usage is not None:
+                    raw_cache_hit = getattr(usage, "prompt_cache_hit_tokens", None)
+                    if isinstance(raw_cache_hit, int):
+                        cached_tok = raw_cache_hit
+                    else:
+                        details = getattr(usage, "prompt_tokens_details", None)
+                        det_cached = getattr(details, "cached_tokens", None) if details else None
+                        if isinstance(det_cached, int):
+                            cached_tok = det_cached
+                cost = estimate_cost_usd(
+                    model,
+                    p_tok,
+                    c_tok,
+                    self.config,
+                    cached_prompt_tokens=cached_tok,
+                )
 
                 if self.config.enable_prompt_cache:
                     self._cache[key] = {"content": cleaned, "model": model}

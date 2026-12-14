@@ -1,4 +1,4 @@
-"""Call graph and RTS impact selection domain models (TDD Section 5.2)."""
+"""Call graph and RTS impact selection domain models."""
 
 from pydantic import BaseModel, Field
 

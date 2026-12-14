@@ -1,7 +1,12 @@
 """Module 4: Diff-level incremental AST mutation engine and anti-flaky guard."""
 
 from diffguard.mutation.flaky_guard import FlakyCheckResult, FlakyGuard
-from diffguard.mutation.generator import GeneratedMutant, MutantGenerator
+from diffguard.mutation.generator import (
+    GeneratedMutant,
+    MutantGenerator,
+    build_kill_hint,
+    select_stratified_mutants,
+)
 from diffguard.mutation.operators import (
     ALL_OPERATORS,
     V1_CORE_OPERATORS,
@@ -42,4 +47,6 @@ __all__ = [
     "UnaryNotDrop",
     "V15_EXTENDED_OPERATORS",
     "V1_CORE_OPERATORS",
+    "build_kill_hint",
+    "select_stratified_mutants",
 ]

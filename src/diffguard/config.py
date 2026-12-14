@@ -53,6 +53,10 @@ class DiffGuardConfig(BaseSettings):
 
     # --- 安全沙箱配置 ---
     sandbox_mode: Literal["auto", "docker", "local"] = "auto"
+    target_python: str = Field(
+        default="",
+        description="Optional target repo Python executable (auto-detected from .venv if empty)",
+    )
     sandbox_image: str = "diffguard-sandbox:latest"
     sandbox_auto_build_deps: bool = True
     sandbox_timeout_sec: int = Field(default=30, ge=1)
@@ -84,11 +88,3 @@ class DiffGuardConfig(BaseSettings):
     critical_min_line_coverage_fail: float = Field(default=0.70, ge=0.0, le=1.0)
     critical_min_mutation_score_pass: float = Field(default=0.85, ge=0.0, le=1.0)
     critical_min_mutation_score_fail: float = Field(default=0.65, ge=0.0, le=1.0)
-
-    # --- V2.0 Web 服务配置 ---
-    server_db_path: str = ".diffguard/diffguard.db"
-    github_webhook_secret: str = Field(
-        default="",
-        description="Optional HMAC-SHA256 secret for verifying GitHub X-Hub-Signature-256",
-    )
-    webhook_default_repo_path: str = "."

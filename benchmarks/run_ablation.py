@@ -326,10 +326,12 @@ async def _run_g0_bare_llm(
         if not src_file.is_file():
             continue
         raw_src = src_file.read_text(encoding="utf-8", errors="replace")[:12000]
+        file_diff_excerpt = diff_text[:6000]
         prompt = (
-            f"Write pytest unit tests for `{fd.file_path}`.\n"
+            f"Write pytest unit tests targeting the PR changes in `{fd.file_path}`.\n"
             'Return JSON: {"test_code": "...", "explanation": "..."}.\n\n'
-            f"```python\n{raw_src}\n```"
+            f"### Unified Git Diff\n```diff\n{file_diff_excerpt}\n```\n\n"
+            f"### File Excerpt (`{fd.file_path}`)\n```python\n{raw_src}\n```"
         )
         try:
             resp = await llm.complete_json(SYSTEM_PROMPT_TEST_GEN, prompt, cfg.tier1_model)

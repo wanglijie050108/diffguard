@@ -23,6 +23,7 @@ from diffguard.models.execution import FailureDiagnosis
 from diffguard.models.mutation import Mutant
 from diffguard.models.pipeline import AgentStepTrace
 from diffguard.sandbox.runner import BaseSandboxRunner
+from diffguard.utils import merge_generated_tests_non_destructively
 
 
 class AgentState(StrEnum):
@@ -72,6 +73,7 @@ class ControlledHealingAgent:
         test_file_path: str,
         sandbox: BaseSandboxRunner,
         base_file_overrides: dict[str, str] | None = None,
+        existing_test_code: str = "",
     ) -> AgentOutcome:
         """Run `GENERATE_DRAFT -> SANDBOX_RUN -> CLASSIFY_FAILURE -> REPAIR` loop."""
         traces: list[AgentStepTrace] = []
@@ -82,10 +84,14 @@ class ControlledHealingAgent:
             resp = await self.router.invoke(
                 task=TaskComplexity.DRAFT_GENERATION,
                 system_prompt=SYSTEM_PROMPT_TEST_GEN,
-                user_prompt=build_generate_prompt(context),
+                user_prompt=build_generate_prompt(context, existing_test_code=existing_test_code),
             )
             payload = GeneratedTestPayload.model_validate_json(extract_json_object(resp.content))
-            current_code = payload.test_code
+            current_code = (
+                merge_generated_tests_non_destructively(existing_test_code, payload.test_code)
+                if existing_test_code.strip()
+                else payload.test_code
+            )
         except BudgetExceededError as exc:
             traces.append(
                 AgentStepTrace(
@@ -206,7 +212,13 @@ class ControlledHealingAgent:
                     regen_payload = GeneratedTestPayload.model_validate_json(
                         extract_json_object(regen_resp.content)
                     )
-                    current_code = regen_payload.test_code
+                    current_code = (
+                        merge_generated_tests_non_destructively(
+                            existing_test_code, regen_payload.test_code
+                        )
+                        if existing_test_code.strip()
+                        else regen_payload.test_code
+                    )
                     repair_round = 0
                     traces.append(
                         AgentStepTrace(
@@ -286,7 +298,13 @@ class ControlledHealingAgent:
                 repair_payload = GeneratedTestPayload.model_validate_json(
                     extract_json_object(repair_resp.content)
                 )
-                current_code = repair_payload.test_code
+                current_code = (
+                    merge_generated_tests_non_destructively(
+                        existing_test_code, repair_payload.test_code
+                    )
+                    if existing_test_code.strip()
+                    else repair_payload.test_code
+                )
                 traces.append(
                     AgentStepTrace(
                         step_index=step_idx,
@@ -343,6 +361,7 @@ class ControlledHealingAgent:
         survived_mutants: list[Mutant],
         sandbox: BaseSandboxRunner,
         base_file_overrides: dict[str, str] | None = None,
+        original_disk_test_code: str = "",
     ) -> AgentOutcome:
         """Ask Tier-2 model to add boundary assertions targeting survived AST mutants."""
         traces: list[AgentStepTrace] = []
@@ -429,6 +448,11 @@ class ControlledHealingAgent:
                 equivalent_claims=eq_claims,
                 traces=traces,
                 termination_reason="Reported suspected equivalent mutants without test changes",
+            )
+
+        if original_disk_test_code.strip():
+            candidate_code = merge_generated_tests_non_destructively(
+                original_disk_test_code, candidate_code
             )
 
         exec_out = sandbox.run_pytest(
@@ -561,9 +585,16 @@ class ControlledHealingAgent:
         if not raw_suspected:
             return [], None
 
-        if diff_verified is True:
+        has_explicit_diff = bool(context.p0_diff_and_targets.strip())
+        if diff_verified is True and not has_explicit_diff:
             graded = [
-                d.model_copy(update={"differential_verified": True, "oracle_confidence": 1.0})
+                d.model_copy(
+                    update={
+                        "differential_verified": True,
+                        "behavioral_delta": True,
+                        "oracle_confidence": 1.0,
+                    }
+                )
                 for d in raw_suspected
             ]
             traces.append(
@@ -594,7 +625,12 @@ class ControlledHealingAgent:
                 resp = await self.router.invoke(
                     task=TaskComplexity.ORACLE_REVIEW,
                     system_prompt=SYSTEM_PROMPT_TEST_GEN,
-                    user_prompt=build_oracle_review_prompt(context, test_code, non_repairable),
+                    user_prompt=build_oracle_review_prompt(
+                        context,
+                        test_code,
+                        non_repairable,
+                        diff_verified=diff_verified,
+                    ),
                 )
                 review = OracleReviewPayload.model_validate_json(extract_json_object(resp.content))
                 review_model = resp.model
@@ -615,7 +651,8 @@ class ControlledHealingAgent:
             )
             if dismiss:
                 dismissed_reason = (
-                    review.analysis.strip() or "AI misunderstood pre-existing interface contract."
+                    review.analysis.strip()
+                    or "AI test asserted obsolete pre-PR or misunderstood interface contract."
                 )
                 traces.append(
                     AgentStepTrace(
@@ -627,7 +664,7 @@ class ControlledHealingAgent:
                         estimated_cost_usd=cost,
                         sandbox_exit_code=1,
                         note=(
-                            "Dismissed AI assumption mismatch "
+                            "Dismissed AI assumption/obsolete-contract mismatch "
                             f"(likely_bug={review.likely_source_bug}, "
                             f"conf={review.confidence:.2f}, diff={diff_verified}): "
                             f"{review.analysis[:120]}"
@@ -649,7 +686,11 @@ class ControlledHealingAgent:
             )
             graded = [
                 d.model_copy(
-                    update={"differential_verified": diff_verified, "oracle_confidence": eff_conf}
+                    update={
+                        "differential_verified": diff_verified,
+                        "behavioral_delta": diff_verified is True,
+                        "oracle_confidence": eff_conf,
+                    }
                 )
                 for d in raw_suspected
             ]
@@ -690,10 +731,24 @@ class ControlledHealingAgent:
             )
             return [], dismissed_reason
 
-        fallback_conf = 0.70 if review_capped else None
+        # When diff_verified is True on an explicit diff without Tier-2 review, treat as a
+        # medium-confidence behavioral delta (WARN) rather than hard FAIL to avoid blocking
+        # intentional feature/bugfix PRs when budget/review cap is exhausted.
+        fallback_conf: float | None
+        if diff_verified is True and has_explicit_diff:
+            fallback_conf = 0.70
+        elif review_capped:
+            fallback_conf = 0.70
+        else:
+            fallback_conf = None
+
         graded = [
             d.model_copy(
-                update={"differential_verified": diff_verified, "oracle_confidence": fallback_conf}
+                update={
+                    "differential_verified": diff_verified,
+                    "behavioral_delta": diff_verified is True,
+                    "oracle_confidence": fallback_conf,
+                }
             )
             for d in raw_suspected
         ]

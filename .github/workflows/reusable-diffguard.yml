@@ -29,7 +29,7 @@ on:
         type: string
         default: "120"
       max_mutants:
-        description: "Maximum mutants per run (0 = unlimited)"
+        description: "Maximum stratified mutants per run (0 = unlimited)"
         required: false
         type: string
         default: "20"
@@ -39,7 +39,12 @@ on:
         type: string
         default: "0.50"
       no_ai:
-        description: "Disable AI test generation and run RTS + mutation gate only"
+        description: "Disable AI test generation and run deterministic RTS + mutation gate only"
+        required: false
+        type: boolean
+        default: false
+      refresh_index:
+        description: "Rebuild and persist RTS coverage index (enable on main branch push)"
         required: false
         type: boolean
         default: false
@@ -86,21 +91,46 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install DiffGuard
+      - name: Set up target repository & DiffGuard CLI
         shell: bash
         run: |
           if [ "${{ inputs.install_from_local }}" = "true" ]; then
             uv sync --dev
             echo "DG_CMD=uv run --no-sync diffguard" >> "$GITHUB_ENV"
           else
+            # Bootstrap target repo's own .venv so its third-party dependencies resolve cleanly
+            if [ -f "pyproject.toml" ]; then
+              uv sync --dev || (uv venv .venv && uv pip install --python .venv/bin/python -e .)
+              uv pip install --python .venv/bin/python pytest pytest-cov pytest-randomly coverage
+            elif [ -f "requirements.txt" ]; then
+              uv venv .venv
+              uv pip install --python .venv/bin/python -r requirements.txt pytest pytest-cov pytest-randomly coverage
+              for extra_req in requirements-dev.txt requirements-test.txt; do
+                if [ -f "$extra_req" ]; then
+                  uv pip install --python .venv/bin/python -r "$extra_req"
+                fi
+              done
+            fi
             uv tool install "${{ inputs.diffguard_source }}" || pip install "${{ inputs.diffguard_source }}"
             echo "DG_CMD=diffguard" >> "$GITHUB_ENV"
           fi
 
-      - name: Build RTS baseline index
+      - name: Restore cached RTS baseline index from base branch
+        uses: actions/cache@v4
+        with:
+          path: .diffguard/cache
+          key: diffguard-rts-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            diffguard-rts-${{ runner.os }}-${{ github.event.pull_request.base.ref || github.ref_name }}-
+            diffguard-rts-${{ runner.os }}-main-
+            diffguard-rts-${{ runner.os }}-
+
+      - name: Refresh RTS baseline index (main push or explicit refresh only)
+        if: inputs.refresh_index == true || github.event_name == 'push'
         run: $DG_CMD index --repo . --src-dir "${{ inputs.src_dir }}" --test-cmd "pytest"
 
       - name: Run DiffGuard quality gate
+        if: github.event_name != 'push' || inputs.refresh_index == false
         env:
           DIFFGUARD_SANDBOX_MODE: ${{ inputs.sandbox_mode }}
           DIFFGUARD_SANDBOX_TIMEOUT_SEC: ${{ inputs.sandbox_timeout_sec }}
@@ -132,7 +162,7 @@ jobs:
             $NO_AI_FLAG
 
       - name: Upload patch artifact
-        if: always()
+        if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: diffguard-artifacts

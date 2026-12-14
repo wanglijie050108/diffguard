@@ -33,6 +33,17 @@ jobs:
       - name: Run pytest suite
         run: uv run pytest -v --cov=src/diffguard
 
+      - name: Build & cache main-branch RTS index on push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: uv run --no-sync diffguard index --repo . --src-dir src/diffguard --test-cmd "pytest"
+
+      - name: Save main-branch RTS cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: .diffguard/cache
+          key: diffguard-rts-${{ runner.os }}-main-${{ github.sha }}
+
   diffguard-pr-review:
     if: github.event_name == 'pull_request'
     needs: quality-and-tests

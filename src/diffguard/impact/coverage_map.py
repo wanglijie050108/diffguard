@@ -9,23 +9,15 @@ from pathlib import Path
 
 from coverage import CoverageData
 
-from diffguard.utils import normalize_repo_path
+from diffguard.utils import (
+    clean_coverage_context_test_id,
+    normalize_repo_path,
+    resolve_target_python,
+)
 
 
 def _clean_context_test_id(raw_context: str) -> str | None:
-    """Convert coverage dynamic context string (e.g. 'tests/test_a.py::test_x|run') to node ID."""
-    ctx = raw_context.strip()
-    if not ctx:
-        return None
-    if "|" in ctx:
-        head, tail = ctx.rsplit("|", 1)
-        if tail in ("run", "setup", "teardown", ""):
-            ctx = head
-    ctx = ctx.strip()
-    if "::" not in ctx:
-        return None
-    parts = ctx.split("::", 1)
-    return f"{normalize_repo_path(parts[0])}::{parts[1]}"
+    return clean_coverage_context_test_id(raw_context)
 
 
 def _get_head_commit(repo_root: Path) -> str | None:
@@ -108,6 +100,7 @@ class CoverageMapIndex:
         src_dir: str = "src",
         test_cmd: str = "pytest",
         cache_path: Path | None = None,
+        python_exe: str = "",
     ) -> "CoverageMapIndex":
         """Execute pytest with `--cov-context=test` and persist the line-to-test index."""
         resolved_root = repo_root.resolve()
@@ -116,9 +109,14 @@ class CoverageMapIndex:
         if cov_file.exists():
             cov_file.unlink()
 
+        target_py = resolve_target_python(
+            resolved_root,
+            configured_python=python_exe,
+            require_coverage=True,
+        )
         base_parts = shlex.split(test_cmd) if test_cmd.strip() else ["pytest"]
         if base_parts[0] == "pytest":
-            cmd_prefix = [sys.executable, "-m", "pytest", *base_parts[1:]]
+            cmd_prefix = [target_py, "-m", "pytest", *base_parts[1:]]
         else:
             cmd_prefix = base_parts
 
@@ -166,7 +164,7 @@ class CoverageMapIndex:
                 f"Coverage indexing failed (exit={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
             )
 
-        collected_tests = _collect_pytest_node_ids(resolved_root, full_env)
+        collected_tests = _collect_pytest_node_ids(resolved_root, full_env, python_exe=target_py)
         head_commit = _get_head_commit(resolved_root)
         index = cls.build_from_coverage_file(
             cov_file=cov_file,
@@ -213,10 +211,14 @@ class CoverageMapIndex:
         )
 
 
-def _collect_pytest_node_ids(repo_root: Path, env: dict[str, str]) -> list[str]:
+def _collect_pytest_node_ids(
+    repo_root: Path,
+    env: dict[str, str],
+    python_exe: str | None = None,
+) -> list[str]:
     proc = subprocess.run(
         [
-            sys.executable,
+            python_exe or sys.executable,
             "-m",
             "pytest",
             "-p",

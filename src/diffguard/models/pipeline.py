@@ -1,4 +1,4 @@
-"""Pipeline execution trace and gate verdict domain models (TDD Section 5.5)."""
+"""Pipeline execution trace and gate verdict domain models."""
 
 from enum import StrEnum
 from pathlib import Path
@@ -37,6 +37,10 @@ class RunConfig(BaseModel):
     repo_path: Path
     base_ref: str = "HEAD~1"
     head_ref: str = "HEAD"
+    working_tree: bool = False
+    staged: bool = False
+    fast_static_only: bool = False
+    apply_changes: bool = False
     budget_usd: float = Field(default=0.50, ge=0.0)
     no_ai: bool = False
     export_patch_path: Path | None = None
@@ -51,8 +55,10 @@ class GateVerdict(BaseModel):
     impact: ImpactResult
     incremental_line_coverage: float = Field(ge=0.0, le=1.0)
     incremental_branch_coverage: float = Field(ge=0.0, le=1.0)
+    uncovered_lines_by_file: dict[str, list[int]] = Field(default_factory=dict)
     mutation_summary: MutationSummary | None = None
     accepted_test_patches: list[Path] = Field(default_factory=list)
+    applied_test_files: list[str] = Field(default_factory=list)
     generated_patch_content: str | None = None
     flaky_rejected_count: int = 0
     suspected_bugs: list[FailureDiagnosis] = Field(default_factory=list)

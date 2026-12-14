@@ -85,12 +85,26 @@ def _build_runtime_constraints(context: ContextBundle) -> str:
     return "\n".join(rules)
 
 
-def build_generate_prompt(context: ContextBundle) -> str:
+def build_generate_prompt(context: ContextBundle, existing_test_code: str = "") -> str:
     constraints = _build_runtime_constraints(context)
+    existing_section = ""
+    if existing_test_code.strip():
+        preview = existing_test_code.strip()
+        if len(preview) > 3500:
+            preview = preview[:3500].rstrip() + "\n# ... [existing tests truncated]"
+        existing_section = (
+            "### Existing Target Test File (Additive Evolution Mode)\n"
+            "An existing test module already covers parts of this component. Write ONLY new, "
+            "non-duplicate `test_*` functions (plus necessary imports) covering the uncovered "
+            "PR lines/branches. Existing tests will be preserved automatically; do NOT reuse "
+            "existing `def test_*` names.\n"
+            f"```python\n{preview}\n```\n\n"
+        )
     return (
-        "Generate a standalone pytest test file for the PR changes described below.\n"
+        "Generate high-signal pytest unit tests for the PR changes described below.\n"
         "Output valid JSON with keys `test_code` and `explanation`.\n\n"
         f"{constraints}\n\n"
+        f"{existing_section}"
         f"{context.prompt_text}"
     )
 
@@ -181,15 +195,32 @@ def build_oracle_review_prompt(
     context: ContextBundle,
     test_code: str,
     diagnoses: list[FailureDiagnosis],
+    *,
+    diff_verified: bool | None = None,
 ) -> str:
     diag_text = "\n".join(
         f"- {d.failed_test_name}: {d.error_summary}\n{d.traceback_tail}" for d in diagnoses
     )
+    delta_guidance = ""
+    if diff_verified is True:
+        delta_guidance = (
+            "### Differential Behavioral-Delta Signal\n"
+            "This AI-generated test PASSED on `base_ref` and FAILED on `head_ref`.\n"
+            "Carefully distinguish between:\n"
+            "- **Intentional PR Behavior Change / Bugfix (`likely_source_bug: false`)**: "
+            "The PR diff deliberately changed a return value, formula, validation rule, or "
+            "exception contract, and the AI draft mistakenly asserted the obsolete pre-PR "
+            "behavior. Explain what the new intended behavior in the diff actually is.\n"
+            "- **Unintended Regression (`likely_source_bug: true`)**: "
+            "The PR was a refactor or broke an invariant contrary to the diff's intent.\n\n"
+        )
     return (
         "An AssertionError or runtime crash occurred during sandbox execution.\n"
-        "Assess whether this likely indicates a genuine bug in the PR source code or a "
-        "misunderstanding in the generated test. Do NOT rewrite the test.\n"
+        "Assess whether this likely indicates a genuine unintended bug in the PR source code or "
+        "a test assumption mismatch (including asserting obsolete pre-PR behavior on an "
+        "intentional feature/bugfix diff). Do NOT rewrite the test.\n"
         'Return JSON: {"likely_source_bug": bool, "confidence": 0.0..1.0, "analysis": "..."}.\n\n'
+        f"{delta_guidance}"
         f"### Diagnoses\n{diag_text}\n\n"
         f"### Test Code\n```python\n{test_code}\n```\n\n"
         f"### Target Context\n{context.prompt_text}"

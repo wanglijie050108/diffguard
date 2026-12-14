@@ -16,6 +16,139 @@ from diffguard.mutation.operators import (
 
 _LOGGER_NAMES = frozenset({"logger", "logging", "log", "print"})
 
+# Lower rank number = higher defect-detection priority during stratified sampling.
+_OPERATOR_PRIORITY_TIERS: tuple[tuple[str, int], ...] = (
+    ("BoundaryCompareSwap", 1),
+    ("BoolOpInvert", 1),
+    ("EqualitySwap", 1),
+    ("CollectionMembershipDrop", 1),
+    ("ExceptionSwallow", 1),
+    ("BranchConstantFlip", 2),
+    ("UnaryNotDrop", 2),
+    ("ReturnNoneMutator", 2),
+    ("ArithmeticSwap", 3),
+    ("NumberOffset", 3),
+    ("MemberBreakSkip", 3),
+)
+
+
+def _operator_priority(operator_name: str) -> int:
+    for prefix, rank in _OPERATOR_PRIORITY_TIERS:
+        if operator_name.startswith(prefix):
+            return rank
+    return 4
+
+
+def build_kill_hint(operator_name: str, original_code: str, mutated_code: str) -> str:
+    """Return concrete, actionable assertion guidance for humans and local Coding Agents."""
+    if operator_name.startswith("BoundaryCompareSwap"):
+        return (
+            f"Assert the exact boundary input where both sides of `{original_code}` are equal "
+            f"so `{mutated_code}` produces a different branch/return value."
+        )
+    if operator_name.startswith("BoolOpInvert"):
+        return (
+            f"Test mixed truthy/falsy combinations for `{original_code}` (one side True, the "
+            f"other False) to distinguish `and` from `or`."
+        )
+    if operator_name.startswith("EqualitySwap"):
+        return (
+            f"Assert both matching and non-matching inputs around `{original_code}` and verify "
+            "the exact return value or side effect."
+        )
+    if operator_name.startswith("CollectionMembershipDrop"):
+        return (
+            f"Include a test case exercising the specific dropped member between "
+            f"`{original_code}` and `{mutated_code}`."
+        )
+    if operator_name.startswith("ExceptionSwallow"):
+        return (
+            f"Verify error propagation or handler behavior when `{original_code}` triggers "
+            "(e.g. via `pytest.raises(...)` or asserting error state)."
+        )
+    if operator_name.startswith("BranchConstantFlip_ToTrue"):
+        return f"Test an input where `{original_code}` evaluates to False (else/fallthrough path)."
+    if operator_name.startswith("BranchConstantFlip_ToFalse"):
+        return f"Test an input where `{original_code}` evaluates to True (taken branch path)."
+    if operator_name.startswith("UnaryNotDrop"):
+        return f"Assert distinct outcomes for truthy vs falsy inputs to `{original_code}`."
+    if operator_name.startswith("ReturnNoneMutator"):
+        return (
+            f"Assert the exact non-None return value produced by `{original_code}` "
+            "(avoid bare call without return assertion)."
+        )
+    if operator_name.startswith("ArithmeticSwap"):
+        return (
+            f"Use non-zero, non-identity numeric inputs (avoid 0 or 1) and assert exact output "
+            f"for `{original_code}`."
+        )
+    if operator_name.startswith("NumberOffset"):
+        return (
+            f"Assert exact numeric threshold/value dependent on constant `{original_code}` "
+            f"(distinguishing it from `{mutated_code}`)."
+        )
+    if operator_name.startswith("MemberBreakSkip"):
+        return (
+            "Provide a multi-element iterable where subsequent elements after the early exit "
+            "would alter the result if `break` became `continue`."
+        )
+    return f"Add a specific assertion distinguishing `{original_code}` from `{mutated_code}`."
+
+
+def select_stratified_mutants(
+    mutants: list["GeneratedMutant"],
+    max_mutants: int,
+) -> list["GeneratedMutant"]:
+    """Select up to `max_mutants` evenly across changed files and code regions by operator tier.
+
+    Replaces naive `mutants[:N]` head-slicing so multi-file or large diffs still receive
+    balanced high-signal mutation coverage across every modified file and function block.
+    """
+    if max_mutants <= 0 or len(mutants) <= max_mutants:
+        return list(mutants)
+
+    from collections import defaultdict, deque
+
+    # Group by file -> 15-line region bucket so every file and function region gets turns.
+    by_file_buckets: dict[str, dict[int, list[GeneratedMutant]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    file_order: list[str] = []
+    for item in mutants:
+        fp = item.mutant.file_path
+        if fp not in by_file_buckets:
+            file_order.append(fp)
+        bucket = item.mutant.line_no // 15
+        by_file_buckets[fp][bucket].append(item)
+
+    # Build per-file round-robin queues of region queues, sorted internally by operator priority.
+    per_file_queues: dict[str, deque[deque[GeneratedMutant]]] = {}
+    for fp in file_order:
+        region_queues: deque[deque[GeneratedMutant]] = deque()
+        for bucket in sorted(by_file_buckets[fp].keys()):
+            ranked = sorted(
+                by_file_buckets[fp][bucket],
+                key=lambda gm: (_operator_priority(gm.mutant.operator_name), gm.mutant.line_no),
+            )
+            region_queues.append(deque(ranked))
+        per_file_queues[fp] = region_queues
+
+    selected: list[GeneratedMutant] = []
+    active_files = deque(file_order)
+    while active_files and len(selected) < max_mutants:
+        fp = active_files.popleft()
+        regions = per_file_queues[fp]
+        if not regions:
+            continue
+        reg_q = regions.popleft()
+        selected.append(reg_q.popleft())
+        if reg_q:
+            regions.append(reg_q)
+        if regions:
+            active_files.append(fp)
+
+    return selected
+
 
 @dataclass
 class GeneratedMutant:
@@ -157,6 +290,11 @@ class MutantGenerator:
                     original_code=res.original_code,
                     mutated_code=res.mutated_code,
                     status=MutantStatus.SURVIVED,  # initial status prior to execution
+                    kill_hint=build_kill_hint(
+                        res.operator_name,
+                        res.original_code,
+                        res.mutated_code,
+                    ),
                 )
                 generated.append(GeneratedMutant(mutant=mutant, mutated_source=res.mutated_source))
 

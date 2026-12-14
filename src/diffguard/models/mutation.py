@@ -1,4 +1,4 @@
-"""Incremental AST mutation testing domain models (TDD Section 5.4)."""
+"""Incremental AST mutation testing domain models."""
 
 from enum import StrEnum
 
@@ -28,12 +28,15 @@ class Mutant(BaseModel):
     killing_test: str | None = None
     duration_ms: int = 0
     suspected_equivalent_reason: str | None = None
+    kill_hint: str = ""
 
 
 class MutationSummary(BaseModel):
     """增量变异测试汇总指标。"""
 
     total_generated: int
+    total_candidates: int = 0
+    sampled: bool = False
     killed: int
     survived: int
     timeout_killed: int

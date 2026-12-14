@@ -32,10 +32,15 @@ def render_markdown_report(verdict: GateVerdict) -> str:
 
     if verdict.mutation_summary is not None:
         ms = verdict.mutation_summary
+        sample_note = (
+            f", Sampled: {ms.total_generated}/{ms.total_candidates} stratified"
+            if ms.sampled and ms.total_candidates > ms.total_generated
+            else ""
+        )
         lines.append(
             f"| **Mutation Score** | `{ms.mutation_score:.1%}` "
             f"(Killed: {ms.killed}, Timeout: {ms.timeout_killed}, "
-            f"Survived: {ms.survived}, Skipped: {ms.skipped}) |"
+            f"Survived: {ms.survived}, Skipped: {ms.skipped}{sample_note}) |"
         )
     else:
         lines.append("| **Mutation Score** | `N/A (no executable mutants on diff)` |")
@@ -81,14 +86,15 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             [
                 "### 🧬 Survived Mutants (Assertion Blind Spots)",
                 "",
-                "| File | Line | Operator | Original | Mutated |",
-                "| :--- | :--- | :--- | :--- | :--- |",
+                "| File | Line | Operator | Original | Mutated | How to Kill |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
             ]
         )
         for m in verdict.mutation_summary.survived_mutants:
+            hint = (m.kill_hint or "-").replace("|", "\\|").strip()
             lines.append(
                 f"| `{m.file_path}` | `{m.line_no}` | `{m.operator_name}` | "
-                f"`{m.original_code}` | `{m.mutated_code}` |"
+                f"`{m.original_code}` | `{m.mutated_code}` | {hint} |"
             )
         lines.append("")
 

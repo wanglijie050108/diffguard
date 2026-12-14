@@ -8,17 +8,19 @@ from coverage.parser import PythonParser
 from pydantic import BaseModel, Field
 
 from diffguard.models.diff import ChangeType, FileDiff
-from diffguard.utils import normalize_repo_path
+from diffguard.utils import clean_coverage_context_test_id, normalize_repo_path
 
 
 class IncrementalCoverageResult(BaseModel):
-    """PR 变更行级别的增量行覆盖率与分支覆盖率统计。"""
+    """PR 变更行级别的增量行覆盖率、分支覆盖率与行级精确测试映射。"""
 
     line_coverage: float = Field(ge=0.0, le=1.0)
     branch_coverage: float = Field(ge=0.0, le=1.0)
     total_executable_changed_lines: int = 0
     covered_changed_lines: int = 0
     uncovered_lines_by_file: dict[str, list[int]] = Field(default_factory=dict)
+    covered_lines_by_file: dict[str, list[int]] = Field(default_factory=dict)
+    line_to_tests_by_file: dict[str, dict[int, list[str]]] = Field(default_factory=dict)
 
 
 def compute_incremental_coverage(
@@ -63,6 +65,8 @@ def compute_incremental_coverage(
     total_branches = 0
     taken_branches = 0
     uncovered_by_file: dict[str, list[int]] = {}
+    covered_by_file: dict[str, list[int]] = {}
+    line_tests_by_file: dict[str, dict[int, list[str]]] = {}
 
     for fd in target_diffs:
         rel = normalize_repo_path(fd.file_path)
@@ -109,12 +113,31 @@ def compute_incremental_coverage(
                     executed_lines.add(dst_ln)
 
         missing_changed = sorted(ln for ln in exec_changed if ln not in executed_lines)
-        covered_count = len(exec_changed) - len(missing_changed)
+        present_changed = sorted(ln for ln in exec_changed if ln in executed_lines)
+        covered_count = len(present_changed)
 
         total_exec_lines += len(exec_changed)
         covered_exec_lines += covered_count
         if missing_changed:
             uncovered_by_file[rel] = missing_changed
+        if present_changed:
+            covered_by_file[rel] = present_changed
+            contexts_by_line = cov_data.contexts_by_lineno(matched_measured)
+            if contexts_by_line:
+                per_line: dict[int, list[str]] = {}
+                for ln in present_changed:
+                    raw_ctxs = contexts_by_line.get(ln) or ()
+                    cleaned = sorted(
+                        {
+                            tid
+                            for raw_c in raw_ctxs
+                            if (tid := clean_coverage_context_test_id(raw_c)) is not None
+                        }
+                    )
+                    if cleaned:
+                        per_line[ln] = cleaned
+                if per_line:
+                    line_tests_by_file[rel] = per_line
 
         # Calculate branch coverage on changed branch points (lines with >1 outgoing arc)
         arcs_by_src: dict[int, set[tuple[int, int]]] = {}
@@ -135,6 +158,8 @@ def compute_incremental_coverage(
         total_executable_changed_lines=total_exec_lines,
         covered_changed_lines=covered_exec_lines,
         uncovered_lines_by_file=uncovered_by_file,
+        covered_lines_by_file=covered_by_file,
+        line_to_tests_by_file=line_tests_by_file,
     )
 
 

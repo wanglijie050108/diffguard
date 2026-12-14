@@ -1,4 +1,4 @@
-"""Sandbox execution and failure diagnosis domain models (TDD Section 5.3)."""
+"""Sandbox execution and failure diagnosis domain models."""
 
 from enum import StrEnum
 
@@ -28,6 +28,7 @@ class FailureDiagnosis(BaseModel):
     reason: str
     oracle_confidence: float | None = None
     differential_verified: bool | None = None
+    behavioral_delta: bool = False
 
 
 class SandboxResult(BaseModel):

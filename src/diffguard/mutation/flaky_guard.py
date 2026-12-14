@@ -26,14 +26,23 @@ class FlakyGuard:
         test_file_path: str,
         test_code: str,
         sandbox: BaseSandboxRunner,
+        companion_tests: list[str] | None = None,
     ) -> FlakyCheckResult:
         seeds = list(self.config.flaky_seeds[: self.config.flaky_rounds])
         while len(seeds) < self.config.flaky_rounds:
             seeds.append(1000 + len(seeds) * 111)
 
+        targets = [test_file_path]
+        if companion_tests:
+            for tid in companion_tests:
+                if not tid.startswith(f"{test_file_path}::") and tid != test_file_path:
+                    targets.append(tid)
+                if len(targets) >= 5:
+                    break
+
         for idx, seed in enumerate(seeds, start=1):
             exec_out = sandbox.run_pytest(
-                tests=[test_file_path],
+                tests=targets,
                 extra_files={test_file_path: test_code},
                 extra_pytest_args=["-p", "randomly", f"--randomly-seed={seed}"],
             )

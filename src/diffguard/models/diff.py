@@ -1,4 +1,4 @@
-"""Git Diff and changed symbol domain models (TDD Section 5.1)."""
+"""Git Diff and changed symbol domain models."""
 
 from enum import StrEnum
 
@@ -32,6 +32,10 @@ class FileDiff(BaseModel):
     change_type: ChangeType
     added_lines: list[int] = Field(default_factory=list)
     deleted_lines: list[int] = Field(default_factory=list)
+    base_lookup_lines: list[int] = Field(
+        default_factory=list,
+        description="Base-revision anchor lines mapped from diff hunks for coverage lookup",
+    )
     is_test_file: bool = False
     is_critical_config: bool = False  # 如 conftest.py / pyproject.toml / settings.py
     has_module_level_changes: bool = False  # 顶层全局变量/语句变更（触发保守回退）

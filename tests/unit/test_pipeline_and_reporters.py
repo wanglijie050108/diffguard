@@ -113,19 +113,21 @@ def test_markdown_report_and_git_apply_patch_exporter(tmp_path: Path) -> None:
     assert apply_check.returncode == 0, apply_check.stderr
 
 
-def test_cli_help_and_serve_and_select(tmp_path: Path) -> None:
+def test_cli_help_and_check_init_and_select(tmp_path: Path) -> None:
     runner = CliRunner()
     help_res = runner.invoke(app, ["--help"])
     assert help_res.exit_code == 0
-    assert "index" in help_res.stdout
+    assert "check" in help_res.stdout
+    assert "fix" in help_res.stdout
+    assert "init" in help_res.stdout
     assert "select" in help_res.stdout
-    assert "run" in help_res.stdout
+    assert "mcp" in help_res.stdout
 
-    serve_res = runner.invoke(app, ["serve", "--help"])
-    assert serve_res.exit_code == 0
-    plain_serve_help = re.sub(r"\x1b\[[0-9;]*m", "", serve_res.stdout)
-    assert "--port" in plain_serve_help
-    assert "--db" in plain_serve_help
+    check_res = runner.invoke(app, ["check", "--help"])
+    assert check_res.exit_code == 0
+    plain_check_help = re.sub(r"\x1b\[[0-9;]*m", "", check_res.stdout)
+    assert "--fast" in plain_check_help
+    assert "--format" in plain_check_help
 
     # Run `diffguard index` and `diffguard select` on a real tmp git repo
     def _git(*args: str) -> None:

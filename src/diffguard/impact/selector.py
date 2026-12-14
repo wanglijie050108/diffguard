@@ -9,6 +9,22 @@ from diffguard.models.diff import ChangeType, FileDiff
 from diffguard.models.graph import ImpactResult, SelectionReason
 
 
+def _resolve_commit_sha(repo_path: Path, ref: str) -> str | None:
+    if not ref or not (repo_path / ".git").exists():
+        return None
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
 def _count_commit_lag(repo_path: Path, indexed_commit: str, head_ref: str) -> int | None:
     proc = subprocess.run(
         ["git", "rev-list", "--count", f"{indexed_commit}..{head_ref}"],
@@ -69,13 +85,23 @@ class ImpactSelector:
         repo_path: Path,
         file_diffs: list[FileDiff],
         head_ref: str = "HEAD",
+        *,
+        working_tree: bool = False,
+        staged: bool = False,
+        allow_static_cold_start: bool = False,
     ) -> ImpactResult:
         """Select minimal regression test subset or fall back safely to full suite."""
         all_tests = self._gather_all_tests()
         all_tests_set = set(all_tests)
         total_tests = len(all_tests)
 
-        fallback_reason = self._check_fallback_conditions(repo_path, file_diffs, head_ref)
+        lag_ref = "HEAD" if (working_tree or staged) else head_ref
+        fallback_reason = self._check_fallback_conditions(
+            repo_path,
+            file_diffs,
+            lag_ref,
+            allow_static_cold_start=allow_static_cold_start,
+        )
         if fallback_reason is not None:
             reasons = [
                 SelectionReason(
@@ -138,12 +164,33 @@ class ImpactSelector:
                             ),
                         )
 
-        # 2. Dynamic coverage line-to-test lookup (for modified & deleted lines)
+        # 2. Dynamic coverage line-to-test lookup (hunk-mapped to base lines when needed)
         if self.coverage_index is not None:
+            idx_commit = self.coverage_index.indexed_commit
+            head_sha = (
+                None
+                if (working_tree or staged or not idx_commit)
+                else _resolve_commit_sha(repo_path, head_ref)
+            )
+            use_base_mapping = bool(idx_commit) and (
+                working_tree or staged or (head_sha is not None and head_sha != idx_commit)
+            )
+
             for fd in file_diffs:
                 if fd.is_test_file:
                     continue
-                target_lines = sorted(set(fd.added_lines) | set(fd.deleted_lines))
+                if use_base_mapping:
+                    if fd.change_type == ChangeType.ADDED:
+                        target_lines = []
+                    elif fd.base_lookup_lines:
+                        target_lines = sorted(set(fd.base_lookup_lines))
+                    else:
+                        target_lines = sorted(set(fd.deleted_lines) | set(fd.added_lines))
+                else:
+                    target_lines = sorted(set(fd.added_lines) | set(fd.deleted_lines))
+
+                if not target_lines:
+                    continue
                 hits = self.coverage_index.lookup_tests(fd.file_path, target_lines)
                 for tid in sorted(hits):
                     reasons_by_test.setdefault(
@@ -177,6 +224,29 @@ class ImpactSelector:
                     ),
                 )
 
+        # 4. In `--fast` static cold-start mode (no dynamic index), also include co-named unit
+        # test modules (`test_<stem>.py` / `<stem>_test.py`) so indirect/fixture dispatch is caught.
+        if allow_static_cold_start and self.coverage_index is None:
+            for fd in file_diffs:
+                if fd.is_test_file or fd.change_type == ChangeType.DELETED:
+                    continue
+                stem = Path(fd.file_path).stem
+                if not stem or stem == "__init__":
+                    continue
+                matching_names = {f"test_{stem}.py", f"{stem}_test.py"}
+                for tid in all_tests:
+                    test_mod = Path(tid.split("::", 1)[0]).name
+                    if test_mod in matching_names:
+                        reasons_by_test.setdefault(
+                            tid,
+                            SelectionReason(
+                                test_node_id=tid,
+                                source="filename_convention",
+                                matched_symbol=fd.file_path,
+                                hop_distance=1,
+                            ),
+                        )
+
         selected = sorted(reasons_by_test.keys())
         # Keep reduction_ratio strictly in [0.0, 1.0]
         if total_tests > 0:
@@ -204,6 +274,8 @@ class ImpactSelector:
         repo_path: Path,
         file_diffs: list[FileDiff],
         head_ref: str,
+        *,
+        allow_static_cold_start: bool = False,
     ) -> str | None:
         # Rule 1: Critical config / fixture / top-level __init__.py changed
         for fd in file_diffs:
@@ -214,6 +286,9 @@ class ImpactSelector:
         for fd in file_diffs:
             if not fd.is_test_file and fd.has_module_level_changes:
                 return f"Module-level top-level code modified: {fd.file_path}"
+
+        if allow_static_cold_start:
+            return None
 
         # Rule 3: Missing or stale dynamic coverage index (> max_index_commit_lag commits behind)
         if self.coverage_index is None:

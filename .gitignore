@@ -19,7 +19,18 @@ htmlcov/
 
 # DiffGuard runtime cache & local secrets
 .diffguard/
+**/.diffguard/
+*.db
+*.db-shm
+*.db-wal
 .env
+
+# Private learning notes, design drafts & local scratch labs (never push to GitHub)
+*LEARNING*
+*ROADMAP*
+*MASTERY*
+TDD.md
+labs/
 
 # Cloned benchmark repositories & temporary experiment outputs
 benchmarks/repos/

@@ -20,7 +20,7 @@ from diffguard.models.execution import FailureCategory, FailureDiagnosis
 from diffguard.models.mutation import MutationSummary
 from diffguard.models.pipeline import AgentStepTrace, GateStatus, GateVerdict, RunConfig
 from diffguard.mutation.flaky_guard import FlakyGuard
-from diffguard.mutation.generator import MutantGenerator
+from diffguard.mutation.generator import MutantGenerator, select_stratified_mutants
 from diffguard.mutation.runner import MutantRunner
 from diffguard.pipeline.gate import GateEvaluator
 from diffguard.reporters.markdown import render_markdown_report
@@ -30,7 +30,7 @@ from diffguard.sandbox.coverage_parser import (
     compute_incremental_coverage,
 )
 from diffguard.sandbox.runner import create_sandbox_runner
-from diffguard.utils import build_generated_test_path
+from diffguard.utils import detect_repo_src_dir, resolve_target_test_path
 
 logger = logging.getLogger(__name__)
 
@@ -39,10 +39,23 @@ def _load_base_file_overrides(
     repo_path: Path,
     base_ref: str,
     file_diffs: list[FileDiff],
+    *,
+    working_tree: bool = False,
+    staged: bool = False,
 ) -> dict[str, str]:
     """Read `base_ref` versions of modified Python source files for differential Oracle checks."""
     if not (repo_path / ".git").exists():
         return {}
+    eff_base = base_ref or "HEAD"
+    if (working_tree or staged) and eff_base == "HEAD~1":
+        chk = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"],
+            cwd=repo_path,
+            capture_output=True,
+        )
+        if chk.returncode != 0:
+            eff_base = "HEAD"
+
     overrides: dict[str, str] = {}
     for fd in file_diffs:
         if (
@@ -52,7 +65,7 @@ def _load_base_file_overrides(
         ):
             continue
         proc = subprocess.run(
-            ["git", "show", f"{base_ref}:{fd.file_path}"],
+            ["git", "show", f"{eff_base}:{fd.file_path}"],
             cwd=repo_path,
             capture_output=True,
             text=True,
@@ -106,15 +119,25 @@ class PipelineOrchestrator:
         repo_path = run_config.repo_path.resolve()
         run_id = uuid.uuid4().hex[:12]
 
+        detected_src_dir = detect_repo_src_dir(repo_path, self.config.src_dir)
         effective_config = self.config.model_copy(
-            update={"max_cost_usd_per_pr": run_config.budget_usd}
+            update={
+                "max_cost_usd_per_pr": run_config.budget_usd,
+                "src_dir": detected_src_dir,
+            }
         )
 
-        # 1. Git Diff + AST Symbol Enrichment
-        raw_diff = run_git_diff(repo_path, base=run_config.base_ref, head=run_config.head_ref)
+        # 1. Git Diff + AST Symbol Enrichment (committed range, staged index, or working tree)
+        raw_diff = run_git_diff(
+            repo_path,
+            base=run_config.base_ref,
+            head=run_config.head_ref,
+            working_tree=run_config.working_tree,
+            staged=run_config.staged,
+        )
         file_diffs = enrich_file_diffs(repo_path, parse_diff_text(raw_diff))
 
-        # 2. Hybrid RTS (Static Call Graph + Dynamic Coverage Map)
+        # 2. Hybrid RTS (Static Call Graph + Dynamic Coverage Map with Hunk Base-Line Mapping)
         call_graph = CallGraphEngine()
         call_graph.build(repo_path)
 
@@ -127,7 +150,14 @@ class PipelineOrchestrator:
             max_bfs_depth=effective_config.max_bfs_depth,
             max_index_commit_lag=effective_config.max_index_commit_lag,
         )
-        impact = selector.select(repo_path, file_diffs, head_ref=run_config.head_ref)
+        impact = selector.select(
+            repo_path,
+            file_diffs,
+            head_ref=run_config.head_ref,
+            working_tree=run_config.working_tree,
+            staged=run_config.staged,
+            allow_static_cold_start=run_config.fast_static_only,
+        )
 
         candidate_tests: dict[str, str] = {}
         accepted_tests: dict[str, str] = {}
@@ -179,6 +209,35 @@ class PipelineOrchestrator:
                         repo_root=repo_path,
                         file_diffs=file_diffs,
                     )
+                    # Self-warm dynamic coverage cache after a passing full-suite fallback run
+                    # so subsequent `diffguard check` runs get instant RTS with zero manual setup.
+                    if (
+                        baseline_targets is None
+                        and baseline_passed
+                        and (coverage_index is None or impact.fallback_full_run)
+                    ):
+                        try:
+                            head_proc = subprocess.run(
+                                ["git", "rev-parse", "HEAD"],
+                                cwd=repo_path,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                            )
+                            head_sha = (
+                                head_proc.stdout.strip() if head_proc.returncode == 0 else None
+                            )
+                            warmed_idx = CoverageMapIndex.build_from_coverage_file(
+                                cov_file=baseline_out.coverage_data_path,
+                                repo_root=repo_path,
+                                all_tests=call_graph.get_all_test_node_ids(),
+                                indexed_commit=head_sha or None,
+                            )
+                            if warmed_idx.line_to_tests:
+                                warmed_idx.save(cov_cache)
+                        except Exception as exc:
+                            logger.debug("Skipped self-warming coverage index: %s", exc)
                 else:
                     inc_cov = IncrementalCoverageResult(line_coverage=0.0, branch_coverage=0.0)
             else:
@@ -202,6 +261,17 @@ class PipelineOrchestrator:
             agent: ControlledHealingAgent | None = None
             slicer: ASTContextSlicer | None = None
             context_by_source_file: dict[str, tuple[FileDiff, str]] = {}
+            original_disk_tests: dict[str, str] = {}
+
+            def _read_original_test(rel_test_path: str) -> str:
+                if rel_test_path not in original_disk_tests:
+                    abs_test = repo_path / rel_test_path
+                    original_disk_tests[rel_test_path] = (
+                        abs_test.read_text(encoding="utf-8", errors="replace")
+                        if abs_test.is_file()
+                        else ""
+                    )
+                return original_disk_tests[rel_test_path]
 
             if ai_active:
                 client = self.llm_client or OpenAILLMClient(
@@ -212,7 +282,11 @@ class PipelineOrchestrator:
                 agent = ControlledHealingAgent(router=router, config=effective_config)
                 slicer = ASTContextSlicer(call_graph=call_graph)
                 base_file_overrides = _load_base_file_overrides(
-                    repo_path, run_config.base_ref, file_diffs
+                    repo_path,
+                    run_config.base_ref,
+                    file_diffs,
+                    working_tree=run_config.working_tree,
+                    staged=run_config.staged,
                 )
 
                 target_diffs = [
@@ -225,10 +299,14 @@ class PipelineOrchestrator:
                 ]
 
                 for fd in target_diffs:
-                    gen_test_path = build_generated_test_path(
-                        fd.file_path, effective_config.src_dir
+                    gen_test_path = resolve_target_test_path(
+                        repo_path,
+                        fd.file_path,
+                        effective_config.src_dir,
+                        selected_tests=impact.selected_tests,
                     )
                     context_by_source_file[fd.file_path] = (fd, gen_test_path)
+                    disk_test_code = _read_original_test(gen_test_path)
 
                     uncovered = inc_cov.uncovered_lines_by_file.get(fd.file_path, [])
                     # Only invoke draft generation if there are uncovered changed lines
@@ -243,22 +321,28 @@ class PipelineOrchestrator:
                         token_budget=effective_config.context_token_budget,
                         uncovered_lines=uncovered,
                     )
+                    base_existing_code = candidate_tests.get(gen_test_path, disk_test_code)
                     outcome = await agent.generate_and_heal(
                         context=ctx,
                         test_file_path=gen_test_path,
                         sandbox=sandbox,
                         base_file_overrides=base_file_overrides,
+                        existing_test_code=base_existing_code,
                     )
                     traces.extend(outcome.traces)
                     suspected_bugs.extend(outcome.suspected_bugs)
                     if outcome.accepted and outcome.test_code:
                         candidate_tests[gen_test_path] = outcome.test_code
 
-            # 5. Diff-Level Incremental AST Mutation Testing
+            # 5. Diff-Level Incremental AST Mutation Testing (with Stratified Sampling)
             generator = MutantGenerator(include_v15=effective_config.mutation_include_v15)
-            mutants, skipped_eq = generator.generate_for_diffs(repo_path, file_diffs)
-            if effective_config.max_mutants_per_run > 0:
-                mutants = mutants[: effective_config.max_mutants_per_run]
+            all_mutants, skipped_eq = generator.generate_for_diffs(repo_path, file_diffs)
+            total_candidates = len(all_mutants)
+            was_sampled = (
+                effective_config.max_mutants_per_run > 0
+                and total_candidates > effective_config.max_mutants_per_run
+            )
+            mutants = select_stratified_mutants(all_mutants, effective_config.max_mutants_per_run)
             mutant_runner = MutantRunner(config=effective_config)
 
             if mutants:
@@ -268,6 +352,10 @@ class PipelineOrchestrator:
                     selected_tests=baseline_targets,
                     extra_test_files=candidate_tests if candidate_tests else None,
                     skipped_equivalent_count=skipped_eq,
+                    total_candidates=total_candidates,
+                    sampled=was_sampled,
+                    uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
+                    line_to_tests_by_file=inc_cov.line_to_tests_by_file,
                 )
 
                 # 6. Mutation-Guided Reinforcement Loop
@@ -309,15 +397,19 @@ class PipelineOrchestrator:
                                 if not matching:
                                     continue
                                 fd = matching[0]
-                                gen_path = build_generated_test_path(
-                                    src_file, effective_config.src_dir
+                                gen_path = resolve_target_test_path(
+                                    repo_path,
+                                    src_file,
+                                    effective_config.src_dir,
+                                    selected_tests=impact.selected_tests,
                                 )
                             else:
                                 fd, gen_path = fd_pair
 
-                            existing_code = candidate_tests.get(gen_path, "")
+                            disk_code = _read_original_test(gen_path)
+                            existing_code = candidate_tests.get(gen_path, disk_code)
                             if not existing_code:
-                                # Nothing generated yet -> run generate_and_heal first
+                                # Nothing generated or present on disk yet -> run generate_and_heal
                                 ctx = slicer.build_context(
                                     repo_path=repo_path,
                                     file_diff=fd,
@@ -329,6 +421,7 @@ class PipelineOrchestrator:
                                     test_file_path=gen_path,
                                     sandbox=sandbox,
                                     base_file_overrides=base_file_overrides,
+                                    existing_test_code=disk_code,
                                 )
                                 traces.extend(outcome.traces)
                                 _record_step_suspected_bugs(
@@ -355,6 +448,7 @@ class PipelineOrchestrator:
                                 survived_mutants=surv_list,
                                 sandbox=sandbox,
                                 base_file_overrides=base_file_overrides,
+                                original_disk_test_code=disk_code,
                             )
                             traces.extend(reinforce_out.traces)
                             equivalent_claims.update(reinforce_out.equivalent_claims)
@@ -376,6 +470,9 @@ class PipelineOrchestrator:
                             selected_tests=baseline_targets,
                             extra_test_files=candidate_tests if candidate_tests else None,
                             skipped_equivalent_count=skipped_eq,
+                            total_candidates=total_candidates,
+                            sampled=was_sampled,
+                            line_to_tests_by_file=inc_cov.line_to_tests_by_file,
                         )
 
                     if equivalent_claims:
@@ -383,10 +480,15 @@ class PipelineOrchestrator:
                             if m.mutant_id in equivalent_claims:
                                 m.suspected_equivalent_reason = equivalent_claims[m.mutant_id]
 
-            # 7. Anti-Flaky Guard (pytest-randomly 3x)
+            # 7. Anti-Flaky Guard (pytest-randomly 3x, co-scheduled with companion tests)
             flaky_guard = FlakyGuard(config=effective_config)
             for test_path, test_code in candidate_tests.items():
-                flaky_res = flaky_guard.verify(test_path, test_code, sandbox)
+                flaky_res = flaky_guard.verify(
+                    test_path,
+                    test_code,
+                    sandbox,
+                    companion_tests=baseline_targets,
+                )
                 if flaky_res.passed:
                     accepted_tests[test_path] = test_code
                 else:
@@ -436,10 +538,32 @@ class PipelineOrchestrator:
         )
 
         exported_patches: list[Path] = []
-        generated_patch_content = render_test_patch(accepted_tests) if accepted_tests else None
-        if run_config.export_patch_path and accepted_tests:
-            patch_path = export_test_patch(accepted_tests, run_config.export_patch_path)
+        generated_patch_content = (
+            (render_test_patch(accepted_tests, repo_root=repo_path) or None)
+            if accepted_tests
+            else None
+        )
+        if run_config.export_patch_path and generated_patch_content:
+            patch_path = export_test_patch(
+                accepted_tests,
+                run_config.export_patch_path,
+                repo_root=repo_path,
+            )
             exported_patches.append(patch_path)
+
+        applied_test_files: list[str] = []
+        if run_config.apply_changes and accepted_tests:
+            for rel_path, test_content in sorted(accepted_tests.items()):
+                dest = (repo_path / rel_path).resolve()
+                if not dest.is_relative_to(repo_path):
+                    raise ValueError(f"Refusing to apply test outside repo root: {rel_path}")
+                if dest.is_file():
+                    prev = dest.read_text(encoding="utf-8", errors="replace")
+                    if prev == test_content:
+                        continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(test_content, encoding="utf-8")
+                applied_test_files.append(rel_path)
 
         verdict = GateVerdict(
             run_id=run_id,
@@ -447,8 +571,10 @@ class PipelineOrchestrator:
             impact=impact,
             incremental_line_coverage=inc_cov.line_coverage,
             incremental_branch_coverage=inc_cov.branch_coverage,
+            uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
             mutation_summary=mutation_summary,
             accepted_test_patches=exported_patches,
+            applied_test_files=applied_test_files,
             generated_patch_content=generated_patch_content,
             flaky_rejected_count=flaky_rejected_count,
             suspected_bugs=suspected_bugs,
