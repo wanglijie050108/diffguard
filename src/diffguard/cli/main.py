@@ -14,6 +14,10 @@ app = typer.Typer(
 )
 
 
+def _fmt_pct(val: float | None) -> str:
+    return f"{val:.1%}" if val is not None else "N/A"
+
+
 def _format_agent_brief(verdict: object, target_files: dict[str, str]) -> str:
     """Render a compact, token-efficient diagnostic briefing for Coding Agents & scripts."""
     from diffguard.models.pipeline import GateVerdict
@@ -29,16 +33,27 @@ def _format_agent_brief(verdict: object, target_files: dict[str, str]) -> str:
             f"fallback={verdict.impact.fallback_full_run})"
         ),
         (
-            f"INCREMENTAL_COVERAGE: line={verdict.incremental_line_coverage:.1%}, "
-            f"branch={verdict.incremental_branch_coverage:.1%}"
+            f"INCREMENTAL_COVERAGE: line={_fmt_pct(verdict.incremental_line_coverage)}, "
+            f"branch={_fmt_pct(verdict.incremental_branch_coverage)}"
         ),
     ]
     if ms is not None:
+        cov_mut_str = _fmt_pct(ms.covered_mutation_score)
         lines.append(
-            f"MUTATION_SCORE: {ms.mutation_score:.1%} "
-            f"(killed={ms.killed + ms.timeout_killed}, survived={ms.survived}, "
+            f"MUTATION_SCORE: {_fmt_pct(ms.mutation_score)} "
+            f"(covered_only={cov_mut_str}, killed={ms.killed + ms.timeout_killed}, "
+            f"survived={ms.survived}, no_coverage={ms.no_coverage}, "
+            f"unsafe_skipped={ms.unsafe_skipped}, hook_fallbacks={verdict.hook_fallback_count}, "
             f"evaluated={ms.total_generated}/{ms.total_candidates})"
         )
+    if verdict.untracked_non_py_files:
+        lines.append("UNTRACKED_NON_PY_CHANGES:")
+        for nfp in verdict.untracked_non_py_files:
+            lines.append(f"- {nfp}")
+    if ms is not None and ms.unsafe_warnings:
+        lines.append("UNSAFE_LOCAL_WARNINGS:")
+        for warn in ms.unsafe_warnings:
+            lines.append(f"- {warn}")
     if verdict.suspected_bugs:
         lines.append("BASELINE_OR_ORACLE_FAILURES:")
         for b in verdict.suspected_bugs:
@@ -49,6 +64,17 @@ def _format_agent_brief(verdict: object, target_files: dict[str, str]) -> str:
             tgt = target_files.get(fp, "")
             tgt_hint = f" -> add tests in `{tgt}`" if tgt else ""
             lines.append(f"- {fp}: {', '.join(str(x) for x in ln_list)}{tgt_hint}")
+    if ms is not None and ms.no_coverage_mutants:
+        lines.append("NO_COVERAGE_MUTANTS:")
+        for m in ms.no_coverage_mutants:
+            tgt = target_files.get(m.file_path, "")
+            tgt_part = f" (edit `{tgt}`)" if tgt else ""
+            lines.append(
+                f"- {m.file_path}:{m.line_no} [{m.operator_name}]{tgt_part}: "
+                f"`{m.original_code}` -> `{m.mutated_code}`"
+            )
+            if m.kill_hint:
+                lines.append(f"  KILL_HINT: {m.kill_hint}")
     if ms is not None and ms.survived_mutants:
         lines.append("SURVIVED_MUTANTS:")
         for m in ms.survived_mutants:
@@ -138,6 +164,11 @@ def check(
         "", "--src-dir", help="Override source dir (auto-detected if empty)"
     ),
     max_mutants: int = typer.Option(20, "--max-mutants", help="Max stratified mutants (0 = all)"),
+    skip_unsafe_local: bool = typer.Option(
+        False,
+        "--skip-unsafe-local",
+        help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
+    ),
     target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),
     output_format: Literal["rich", "agent", "json", "markdown"] = typer.Option(
         "rich",
@@ -167,6 +198,7 @@ def check(
     updates: dict[str, object] = {
         "src_dir": eff_src,
         "max_mutants_per_run": max(0, max_mutants),
+        "skip_unsafe_local": skip_unsafe_local,
         "sandbox_mode": "local" if base_cfg.sandbox_mode == "auto" else base_cfg.sandbox_mode,
     }
     if target_python.strip():
@@ -229,26 +261,44 @@ def check(
             GateStatus.FAIL: "red",
         }[verdict.status]
         ms = verdict.mutation_summary
-        if ms is not None:
+        if ms is not None and ms.mutation_score is not None:
             killed_total = ms.killed + ms.timeout_killed
-            valid_total = killed_total + ms.survived
-            mut_str = f"{ms.mutation_score:.1%} ({killed_total}/{valid_total})"
+            valid_total = killed_total + ms.survived + ms.no_coverage
+            mut_str = (
+                f"{ms.mutation_score:.1%} ({killed_total}/{valid_total}, "
+                f"covered-only={_fmt_pct(ms.covered_mutation_score)})"
+            )
         else:
             mut_str = "N/A"
         sel_cnt = len(verdict.impact.selected_tests)
         tot_cnt = verdict.impact.total_tests_in_repo
+        extra_notes: list[str] = []
+        if verdict.untracked_non_py_files:
+            extra_notes.append(
+                "[yellow]UNTRACKED_NON_PY_CHANGES:[/yellow] "
+                + ", ".join(verdict.untracked_non_py_files)
+            )
+        if verdict.hook_fallback_count:
+            extra_notes.append(f"[yellow]Hook Fallbacks:[/yellow] {verdict.hook_fallback_count}")
+        if ms is not None and ms.unsafe_skipped:
+            extra_notes.append(f"[yellow]Unsafe Mutants Skipped:[/yellow] {ms.unsafe_skipped}")
+        extra_block = ("\n" + "\n".join(extra_notes)) if extra_notes else ""
         console.print(
             Panel.fit(
                 f"[bold {color}]Gate Status: {verdict.status.value}[/bold {color}]\n"
                 f"RTS Selected: {sel_cnt}/{tot_cnt} "
                 f"(Reduction {verdict.impact.reduction_ratio:.1%})\n"
-                f"Incremental Line Cov: {verdict.incremental_line_coverage:.1%} | "
-                f"Branch Cov: {verdict.incremental_branch_coverage:.1%}\n"
-                f"Mutation Score: {mut_str}",
+                f"Incremental Line Cov: {_fmt_pct(verdict.incremental_line_coverage)} | "
+                f"Branch Cov: {_fmt_pct(verdict.incremental_branch_coverage)}\n"
+                f"Mutation Score: {mut_str}{extra_block}",
                 title="DiffGuard Check (Zero-LLM)",
                 border_style=color,
             )
         )
+        if ms is not None and ms.unsafe_warnings:
+            for warn_line in ms.unsafe_warnings:
+                console.print(f"[yellow]WARNING:[/yellow] {warn_line}")
+
         if verdict.uncovered_lines_by_file:
             cov_table = Table(title="Uncovered Changed Lines")
             cov_table.add_column("File", style="cyan")
@@ -256,6 +306,19 @@ def check(
             for fp, ln_list in sorted(verdict.uncovered_lines_by_file.items()):
                 cov_table.add_row(fp, ", ".join(str(x) for x in ln_list))
             console.print(cov_table)
+
+        if ms is not None and ms.no_coverage_mutants:
+            nc_table = Table(title="No-Coverage Mutants (Add Reaching Test First)")
+            nc_table.add_column("Location", style="cyan")
+            nc_table.add_column("Mutation", style="yellow")
+            nc_table.add_column("Action", style="white")
+            for m in ms.no_coverage_mutants:
+                nc_table.add_row(
+                    f"{m.file_path}:{m.line_no}",
+                    f"{m.original_code} -> {m.mutated_code}",
+                    m.kill_hint or m.operator_name,
+                )
+            console.print(nc_table)
 
         if ms is not None and ms.survived_mutants:
             mut_table = Table(title="Survived Mutants (Actionable Blind Spots)")
@@ -294,6 +357,11 @@ def fix(
     ),
     budget_usd: float = typer.Option(0.30, "--budget-usd", help="Max LLM spend in USD"),
     export_patch: Path | None = typer.Option(None, "--export-patch", help="Optional .patch file"),
+    skip_unsafe_local: bool = typer.Option(
+        False,
+        "--skip-unsafe-local",
+        help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
+    ),
     target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),
 ) -> None:
     """Generate & heal missing boundary tests in-place into existing `tests/test_*.py` modules."""
@@ -307,7 +375,10 @@ def fix(
 
     resolved = repo.resolve()
     base_cfg = DiffGuardConfig()
-    updates: dict[str, object] = {"src_dir": detect_repo_src_dir(resolved, base_cfg.src_dir)}
+    updates: dict[str, object] = {
+        "src_dir": detect_repo_src_dir(resolved, base_cfg.src_dir),
+        "skip_unsafe_local": skip_unsafe_local,
+    }
     if target_python.strip():
         updates["target_python"] = target_python.strip()
     cfg = base_cfg.model_copy(update=updates)
@@ -337,10 +408,8 @@ def fix(
         GateStatus.WARN: "yellow",
         GateStatus.FAIL: "red",
     }[verdict.status]
-    mut_str = (
-        f"{verdict.mutation_summary.mutation_score:.1%}"
-        if verdict.mutation_summary is not None
-        else "N/A"
+    mut_str = _fmt_pct(
+        verdict.mutation_summary.mutation_score if verdict.mutation_summary is not None else None
     )
     if dry_run and verdict.generated_patch_content:
         typer.echo(verdict.generated_patch_content)
@@ -352,7 +421,7 @@ def fix(
     console.print(
         Panel.fit(
             f"[bold {color}]Gate Status: {verdict.status.value}[/bold {color}]\n"
-            f"Incremental Line Cov: {verdict.incremental_line_coverage:.1%} | "
+            f"Incremental Line Cov: {_fmt_pct(verdict.incremental_line_coverage)} | "
             f"Mutation Score: {mut_str}\n"
             f"LLM Cost: ${verdict.total_cost_usd:.4f} ({verdict.total_tokens} tokens)"
             f"{applied_line}",
@@ -540,6 +609,11 @@ def run(
         None, "--report-out", help="Output path for Markdown report"
     ),
     no_ai: bool = typer.Option(False, "--no-ai", help="Run RTS + mutation gate without LLM calls"),
+    skip_unsafe_local: bool = typer.Option(
+        False,
+        "--skip-unsafe-local",
+        help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
+    ),
     target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),
     json_out: Path | None = typer.Option(None, "--json-out", help="Optional GateVerdict JSON path"),
 ) -> None:
@@ -553,8 +627,10 @@ def run(
 
     console = Console()
     cfg = DiffGuardConfig()
+    cfg_updates: dict[str, object] = {"skip_unsafe_local": skip_unsafe_local}
     if target_python.strip():
-        cfg = cfg.model_copy(update={"target_python": target_python.strip()})
+        cfg_updates["target_python"] = target_python.strip()
+    cfg = cfg.model_copy(update=cfg_updates)
     eff_base = "HEAD" if ((working_tree or staged) and base == "HEAD~1") else base
     run_cfg = RunConfig(
         repo_path=repo.resolve(),
@@ -580,10 +656,8 @@ def run(
         GateStatus.WARN: "yellow",
         GateStatus.FAIL: "red",
     }[verdict.status]
-    mut_str = (
-        f"{verdict.mutation_summary.mutation_score:.1%}"
-        if verdict.mutation_summary is not None
-        else "N/A"
+    mut_str = _fmt_pct(
+        verdict.mutation_summary.mutation_score if verdict.mutation_summary is not None else None
     )
     applied_note = (
         f"\nApplied In-Place: {', '.join(verdict.applied_test_files)}"
@@ -597,8 +671,8 @@ def run(
             f"RTS Selected: {len(verdict.impact.selected_tests)}"
             f"/{verdict.impact.total_tests_in_repo} "
             f"(Reduction {verdict.impact.reduction_ratio:.1%})\n"
-            f"Incremental Line Cov: {verdict.incremental_line_coverage:.1%} | "
-            f"Branch Cov: {verdict.incremental_branch_coverage:.1%}\n"
+            f"Incremental Line Cov: {_fmt_pct(verdict.incremental_line_coverage)} | "
+            f"Branch Cov: {_fmt_pct(verdict.incremental_branch_coverage)}\n"
             f"Mutation Score: {mut_str} | Flaky Rejected: {verdict.flaky_rejected_count}\n"
             f"LLM Cost: ${verdict.total_cost_usd:.4f} ({verdict.total_tokens} tokens)"
             f"{applied_note}",

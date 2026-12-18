@@ -21,7 +21,10 @@ def _match_critical_files(changed_files: list[str], patterns: list[str]) -> list
             pat = raw_pat.replace("\\", "/").lstrip("./")
             if not pat:
                 continue
-            if fnmatch.fnmatch(norm, pat) or posix.match(pat):
+            candidates = [pat]
+            if pat.startswith("**/") and len(pat) > 3:
+                candidates.append(pat[3:])
+            if any(fnmatch.fnmatch(norm, c) or posix.match(c) for c in candidates):
                 matched.add(norm)
                 break
     return sorted(matched)
@@ -36,11 +39,13 @@ class GateEvaluator:
     def evaluate(
         self,
         baseline_passed: bool,
-        incremental_line_coverage: float,
-        incremental_branch_coverage: float,
+        incremental_line_coverage: float | None,
+        incremental_branch_coverage: float | None,
         mutation_summary: MutationSummary | None,
         suspected_bugs: list[FailureDiagnosis],
         changed_files: list[str] | None = None,
+        untracked_non_py_files: list[str] | None = None,
+        executed_tests_count: int | None = None,
     ) -> tuple[GateStatus, list[str]]:
         reasons: list[str] = []
         status = GateStatus.PASS
@@ -103,25 +108,27 @@ class GateEvaluator:
                     "anomaly(ies) for manual check without blocking merge."
                 )
 
-        if incremental_line_coverage < line_cov_fail:
-            status = GateStatus.FAIL
-            reasons.append(
-                f"Incremental line coverage {incremental_line_coverage:.1%} is below "
-                f"fail threshold {line_cov_fail:.1%}.{critical_tag}"
-            )
-        elif incremental_line_coverage < line_cov_pass:
-            if status != GateStatus.FAIL:
-                status = GateStatus.WARN
-            reasons.append(
-                f"Incremental line coverage {incremental_line_coverage:.1%} is below "
-                f"pass threshold {line_cov_pass:.1%}.{critical_tag}"
-            )
+        if incremental_line_coverage is not None:
+            if incremental_line_coverage < line_cov_fail:
+                status = GateStatus.FAIL
+                reasons.append(
+                    f"Incremental line coverage {incremental_line_coverage:.1%} is below "
+                    f"fail threshold {line_cov_fail:.1%}.{critical_tag}"
+                )
+            elif incremental_line_coverage < line_cov_pass:
+                if status != GateStatus.FAIL:
+                    status = GateStatus.WARN
+                reasons.append(
+                    f"Incremental line coverage {incremental_line_coverage:.1%} is below "
+                    f"pass threshold {line_cov_pass:.1%}.{critical_tag}"
+                )
 
-        if mutation_summary is not None:
+        if mutation_summary is not None and mutation_summary.mutation_score is not None:
             valid = (
                 mutation_summary.killed
                 + mutation_summary.timeout_killed
                 + mutation_summary.survived
+                + mutation_summary.no_coverage
             )
             if valid > 0:
                 score = mutation_summary.mutation_score
@@ -139,10 +146,28 @@ class GateEvaluator:
                         f"{mut_pass:.1%}.{critical_tag}"
                     )
 
-        if not reasons:
+        if untracked_non_py_files:
+            if executed_tests_count == 0 and status == GateStatus.PASS:
+                status = GateStatus.WARN
             reasons.append(
-                f"All quality gates passed (inc_line_cov={incremental_line_coverage:.1%}, "
-                f"inc_branch_cov={incremental_branch_coverage:.1%}).{critical_tag}"
+                "UNTRACKED_NON_PY_CHANGES: non-Python file(s) changed outside coverage/mutation "
+                f"tracking ({', '.join(untracked_non_py_files)})."
+            )
+
+        if not reasons:
+            line_str = (
+                f"{incremental_line_coverage:.1%}"
+                if incremental_line_coverage is not None
+                else "N/A"
+            )
+            branch_str = (
+                f"{incremental_branch_coverage:.1%}"
+                if incremental_branch_coverage is not None
+                else "N/A"
+            )
+            reasons.append(
+                f"All quality gates passed (inc_line_cov={line_str}, "
+                f"inc_branch_cov={branch_str}).{critical_tag}"
             )
 
         return status, reasons

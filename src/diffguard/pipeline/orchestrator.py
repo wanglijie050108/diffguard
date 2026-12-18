@@ -10,7 +10,11 @@ from diffguard.agent.router import ModelRouter
 from diffguard.agent.state_machine import ControlledHealingAgent
 from diffguard.config import DiffGuardConfig
 from diffguard.context.slicer import ASTContextSlicer
-from diffguard.diff_engine.git_parser import parse_diff_text, run_git_diff
+from diffguard.diff_engine.git_parser import (
+    is_ignored_doc_path,
+    parse_diff_text,
+    run_git_diff,
+)
 from diffguard.diff_engine.symbol_locator import enrich_file_diffs
 from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.impact.coverage_map import CoverageMapIndex
@@ -135,7 +139,22 @@ class PipelineOrchestrator:
             working_tree=run_config.working_tree,
             staged=run_config.staged,
         )
-        file_diffs = enrich_file_diffs(repo_path, parse_diff_text(raw_diff))
+        file_diffs = enrich_file_diffs(
+            repo_path,
+            parse_diff_text(
+                raw_diff,
+                critical_file_globs=effective_config.critical_file_globs,
+            ),
+        )
+        untracked_non_py_files = sorted(
+            {
+                fd.file_path
+                for fd in file_diffs
+                if not fd.file_path.endswith(".py")
+                and not fd.is_critical_config
+                and not is_ignored_doc_path(fd.file_path)
+            }
+        )
 
         # 2. Hybrid RTS (Static Call Graph + Dynamic Coverage Map with Hunk Base-Line Mapping)
         call_graph = CallGraphEngine()
@@ -175,6 +194,8 @@ class PipelineOrchestrator:
         ]
         equivalent_claims: dict[str, str] = {}
         evaluator = GateEvaluator(config=effective_config)
+        executed_tests_count = 0
+        hook_fallback_count = 0
 
         with create_sandbox_runner(repo_path, effective_config) as sandbox:
             # 3. Baseline RTS execution + Incremental Coverage
@@ -188,6 +209,10 @@ class PipelineOrchestrator:
                     tests=baseline_targets,
                     collect_coverage=True,
                     cov_target=effective_config.src_dir,
+                )
+                executed_tests_count = max(
+                    baseline_out.result.passed_count + baseline_out.result.failed_count,
+                    len(baseline_targets) if baseline_targets else 0,
                 )
                 if baseline_out.result.exit_code != 0 and baseline_out.result.exit_code != 5:
                     baseline_passed = False
@@ -239,7 +264,7 @@ class PipelineOrchestrator:
                         except Exception as exc:
                             logger.debug("Skipped self-warming coverage index: %s", exc)
                 else:
-                    inc_cov = IncrementalCoverageResult(line_coverage=0.0, branch_coverage=0.0)
+                    inc_cov = IncrementalCoverageResult(line_coverage=None, branch_coverage=None)
             else:
                 # No tests selected for brand-new/untested code -> 0% incremental coverage
                 inc_cov = compute_incremental_coverage(
@@ -311,7 +336,9 @@ class PipelineOrchestrator:
                     uncovered = inc_cov.uncovered_lines_by_file.get(fd.file_path, [])
                     # Only invoke draft generation if there are uncovered changed lines
                     # or no existing tests cover this file
-                    if not uncovered and inc_cov.line_coverage >= 1.0:
+                    if not uncovered and (
+                        inc_cov.line_coverage is not None and inc_cov.line_coverage >= 1.0
+                    ):
                         continue
 
                     ctx = slicer.build_context(
@@ -472,6 +499,7 @@ class PipelineOrchestrator:
                             skipped_equivalent_count=skipped_eq,
                             total_candidates=total_candidates,
                             sampled=was_sampled,
+                            uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
                             line_to_tests_by_file=inc_cov.line_to_tests_by_file,
                         )
 
@@ -522,10 +550,19 @@ class PipelineOrchestrator:
                         repo_root=repo_path,
                         file_diffs=file_diffs,
                     )
+                executed_tests_count = max(
+                    executed_tests_count,
+                    final_out.result.passed_count + final_out.result.failed_count,
+                )
 
             if router is not None:
                 total_tokens = router.total_tokens
                 total_cost_usd = router.total_cost_usd
+
+            hook_fallback_count = max(
+                int(getattr(sandbox, "hook_fallback_count", 0) or 0),
+                mutation_summary.hook_fallback_count if mutation_summary is not None else 0,
+            )
 
         # 9. Gate Verdict + Reporters
         gate_status, gate_reasons = evaluator.evaluate(
@@ -535,6 +572,8 @@ class PipelineOrchestrator:
             mutation_summary=mutation_summary,
             suspected_bugs=suspected_bugs,
             changed_files=changed_source_files,
+            untracked_non_py_files=untracked_non_py_files,
+            executed_tests_count=executed_tests_count,
         )
 
         exported_patches: list[Path] = []
@@ -572,6 +611,8 @@ class PipelineOrchestrator:
             incremental_line_coverage=inc_cov.line_coverage,
             incremental_branch_coverage=inc_cov.branch_coverage,
             uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
+            untracked_non_py_files=untracked_non_py_files,
+            hook_fallback_count=hook_fallback_count,
             mutation_summary=mutation_summary,
             accepted_test_patches=exported_patches,
             applied_test_files=applied_test_files,

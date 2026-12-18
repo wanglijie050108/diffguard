@@ -279,7 +279,9 @@ def run_rts_benchmark_for_commit(
             mutants_survived=mut_summary.survived,
             mutants_timeout=mut_summary.timeout_killed,
             mutants_skipped=mut_summary.skipped,
-            mutation_score=mut_summary.mutation_score,
+            mutation_score=mut_summary.mutation_score
+            if mut_summary.mutation_score is not None
+            else 0.0,
             mutation_duration_ms=mut_ms,
             sample_survived=sample_survived,
         )
@@ -381,8 +383,8 @@ async def _run_g0_bare_llm(
             )
             if cov_out.coverage_data_path:
                 inc = compute_incremental_coverage(cov_out.coverage_data_path, wt_dir, file_diffs)
-                inc_line = inc.line_coverage
-                inc_branch = inc.branch_coverage
+                inc_line = inc.line_coverage if inc.line_coverage is not None else 0.0
+                inc_branch = inc.branch_coverage if inc.branch_coverage is not None else 0.0
 
         gen = MutantGenerator(include_v15=False)
         mutants, skipped = gen.generate_for_diffs(wt_dir, file_diffs)
@@ -395,7 +397,8 @@ async def _run_g0_bare_llm(
                 extra_test_files=extra_for_eval,
                 skipped_equivalent_count=skipped,
             )
-            mut_score = summary.mutation_score
+            if summary.mutation_score is not None:
+                mut_score = summary.mutation_score
 
     return AblationMetrics(
         group="G0",
@@ -535,7 +538,14 @@ async def run_ablation_for_commit(
                     budget_usd=budget_usd,
                 )
             )
-            mut_score = verdict.mutation_summary.mutation_score if verdict.mutation_summary else 1.0
+            mut_score = (
+                verdict.mutation_summary.mutation_score
+                if (
+                    verdict.mutation_summary is not None
+                    and verdict.mutation_summary.mutation_score is not None
+                )
+                else 1.0
+            )
             accepted_cnt = max(
                 0,
                 sum(1 for t in verdict.traces if t.state == "ACCEPTED")
@@ -559,8 +569,16 @@ async def run_ablation_for_commit(
                 rts_selected=len(verdict.impact.selected_tests),
                 rts_total=verdict.impact.total_tests_in_repo,
                 rts_reduction_ratio=verdict.impact.reduction_ratio,
-                incremental_line_coverage=verdict.incremental_line_coverage,
-                incremental_branch_coverage=verdict.incremental_branch_coverage,
+                incremental_line_coverage=(
+                    verdict.incremental_line_coverage
+                    if verdict.incremental_line_coverage is not None
+                    else 0.0
+                ),
+                incremental_branch_coverage=(
+                    verdict.incremental_branch_coverage
+                    if verdict.incremental_branch_coverage is not None
+                    else 0.0
+                ),
                 mutation_score=mut_score,
                 flaky_rejected_count=verdict.flaky_rejected_count,
                 suspected_bugs_count=len(verdict.suspected_bugs),

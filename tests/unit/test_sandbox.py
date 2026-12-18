@@ -262,17 +262,15 @@ def test_root_package_src_dir_pythonpath_and_requirements_filtering(
     )
 
     captured_pythonpaths: list[str] = []
-    orig_run = subprocess.run
+    orig_popen = subprocess.Popen
 
-    def _spy_run(
-        cmd: list[str], *args: object, **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def _spy_popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:
         env = kwargs.get("env")
         if isinstance(env, dict) and "PYTHONPATH" in env:
             captured_pythonpaths.append(env["PYTHONPATH"])
-        return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+        return orig_popen(*args, **kwargs)  # type: ignore[call-overload]
 
-    monkeypatch.setattr(subprocess, "run", _spy_run)
+    monkeypatch.setattr(subprocess, "Popen", _spy_popen)
     cfg = DiffGuardConfig(sandbox_mode="local", src_dir="httpx")
     with LocalSandboxRunner(tmp_path, cfg) as sandbox:
         out = sandbox.run_pytest(tests=["tests/test_pkg.py"])

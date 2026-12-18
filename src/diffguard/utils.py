@@ -209,10 +209,16 @@ def normalize_repo_path(path: str | Path, repo_root: Path | None = None) -> str:
                 rel = os.path.relpath(str(resolved_cand), str(resolved_root))
                 return Path(rel).as_posix()
         else:
-            # Relative path: normalize dots and separators
-            return Path(raw).as_posix().lstrip("./")
+            # Relative path: strip leading `./` or `/` without stripping dotfiles like `.diffguard`
+            posix = Path(raw).as_posix()
+            while posix.startswith("./"):
+                posix = posix[2:]
+            return posix.lstrip("/")
 
-    return raw.replace("\\", "/").lstrip("./")
+    posix = raw.replace("\\", "/")
+    while posix.startswith("./"):
+        posix = posix[2:]
+    return posix.lstrip("/")
 
 
 def is_test_file_path(file_path: str) -> bool:

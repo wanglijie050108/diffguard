@@ -183,7 +183,8 @@ def test_mutant_runner_ignores_pytest_collection_usage_exit_codes() -> None:
     )
     summary = MutantRunner(DiffGuardConfig()).run(mutants, fake_sandbox)
     assert summary.killed == 0
-    assert summary.survived == 1
+    assert summary.survived == 0
+    assert summary.no_coverage == 1
 
 
 def test_unreachable_orelse_skips_branch_flip_to_true_without_comments() -> None:

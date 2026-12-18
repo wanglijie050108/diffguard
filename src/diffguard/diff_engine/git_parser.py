@@ -1,7 +1,8 @@
 """Git diff parsing via `unidiff` and line-number extraction."""
 
+import fnmatch
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from unidiff import PatchSet
 
@@ -21,14 +22,53 @@ CRITICAL_CONFIG_FILENAMES = frozenset(
 )
 
 
-def is_critical_config_path(file_path: str) -> bool:
-    """Return True if the changed path affects global configuration or fixtures.
+_IGNORED_DOC_FILENAMES = frozenset(
+    {
+        "license",
+        "license.md",
+        "license.txt",
+        "copying",
+        ".gitignore",
+        ".gitattributes",
+        ".editorconfig",
+        ".mcp.json",
+        "changelog",
+        "changelog.md",
+    }
+)
+
+_IGNORED_DOC_EXTENSIONS = frozenset(
+    {".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"}
+)
+
+_IGNORED_DOC_DIRS = frozenset({"docs", ".agents", ".cursor", ".vscode", ".diffguard"})
+
+
+def is_ignored_doc_path(file_path: str) -> bool:
+    """Return True for pure documentation, image, or editor/agent metadata paths."""
+    posix = normalize_repo_path(file_path)
+    parts = posix.split("/")
+    filename = parts[-1].lower()
+    if filename in _IGNORED_DOC_FILENAMES:
+        return True
+    if any(part.lower() in _IGNORED_DOC_DIRS for part in parts[:-1]):
+        return True
+    suffix = Path(filename).suffix.lower()
+    return suffix in _IGNORED_DOC_EXTENSIONS
+
+
+def is_critical_config_path(
+    file_path: str,
+    extra_globs: list[str] | None = None,
+) -> bool:
+    """Return True if the changed path affects global configuration, fixtures, or critical globs.
 
     Matches:
     - `conftest.py`, `pyproject.toml`, `setup.cfg`, `setup.py`, `settings.py`,
       `pytest.ini`, `tox.ini` anywhere in the repo.
     - Top-level package `__init__.py` (e.g. `__init__.py`, `pkg/__init__.py`,
       `src/pkg/__init__.py`).
+    - Any user-configured glob in `extra_globs`.
     """
     posix = normalize_repo_path(file_path)
     parts = posix.split("/")
@@ -39,6 +79,17 @@ def is_critical_config_path(file_path: str) -> bool:
         # Top-level __init__.py or src/<pkg>/__init__.py or <pkg>/__init__.py
         if len(parts) <= 2 or (len(parts) == 3 and parts[0] == "src"):
             return True
+    if extra_globs:
+        pure = PurePosixPath(posix)
+        for raw_pat in extra_globs:
+            pat = raw_pat.replace("\\", "/").lstrip("./")
+            if not pat:
+                continue
+            candidates = [pat]
+            if pat.startswith("**/") and len(pat) > 3:
+                candidates.append(pat[3:])
+            if any(fnmatch.fnmatch(posix, c) or pure.match(c) for c in candidates):
+                return True
     return False
 
 
@@ -63,7 +114,17 @@ def _render_untracked_file_diff(repo_path: Path, rel_posix: str) -> str:
     return "\n".join(chunks) + "\n"
 
 
-def _list_untracked_python_files(repo_path: Path) -> list[str]:
+def _render_untracked_non_py_header_diff(rel_posix: str) -> str:
+    """Synthesize a minimal header-only diff entry for untracked non-Python files."""
+    return (
+        f"diff --git a/{rel_posix} b/{rel_posix}\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        f"+++ b/{rel_posix}\n"
+    )
+
+
+def _list_untracked_relevant_files(repo_path: Path) -> list[str]:
     proc = subprocess.run(
         ["git", "ls-files", "-z", "--others", "--exclude-standard"],
         cwd=repo_path,
@@ -75,12 +136,13 @@ def _list_untracked_python_files(repo_path: Path) -> list[str]:
     out: list[str] = []
     for entry in raw_entries:
         norm = normalize_repo_path(entry)
-        if not norm or not norm.endswith(".py"):
+        if not norm:
             continue
         parts = norm.split("/")
         if any(p in {".diffguard", ".venv", "venv", "__pycache__"} for p in parts):
             continue
-        out.append(norm)
+        if norm.endswith(".py") or not is_ignored_doc_path(norm):
+            out.append(norm)
     return sorted(set(out))
 
 
@@ -141,8 +203,12 @@ def run_git_diff(
     diff_out = proc.stdout
     if working_tree:
         extra_blocks = [
-            _render_untracked_file_diff(repo_path, rel)
-            for rel in _list_untracked_python_files(repo_path)
+            (
+                _render_untracked_file_diff(repo_path, rel)
+                if rel.endswith(".py")
+                else _render_untracked_non_py_header_diff(rel)
+            )
+            for rel in _list_untracked_relevant_files(repo_path)
         ]
         extra_text = "".join(b for b in extra_blocks if b)
         if extra_text:
@@ -152,7 +218,10 @@ def run_git_diff(
     return diff_out
 
 
-def parse_diff_text(diff_text: str) -> list[FileDiff]:
+def parse_diff_text(
+    diff_text: str,
+    critical_file_globs: list[str] | None = None,
+) -> list[FileDiff]:
     """Parse Unified Diff text (`git diff --unified=0`) into `FileDiff` objects.
 
     Computes `base_lookup_lines` from unified diff hunks so that line shifts caused by
@@ -212,7 +281,9 @@ def parse_diff_text(diff_text: str) -> list[FileDiff]:
                 deleted_lines=sorted(set(deleted_lines)),
                 base_lookup_lines=sorted(set(base_lookup_lines)),
                 is_test_file=is_test_file_path(file_path),
-                is_critical_config=is_critical_config_path(file_path),
+                is_critical_config=is_critical_config_path(
+                    file_path, extra_globs=critical_file_globs
+                ),
             )
         )
 
@@ -226,6 +297,7 @@ def parse_repo_diff(
     *,
     working_tree: bool = False,
     staged: bool = False,
+    critical_file_globs: list[str] | None = None,
 ) -> list[FileDiff]:
     """Run `git diff --unified=0` on `repo_path` and parse into `FileDiff` entries."""
     diff_text = run_git_diff(
@@ -235,4 +307,4 @@ def parse_repo_diff(
         working_tree=working_tree,
         staged=staged,
     )
-    return parse_diff_text(diff_text)
+    return parse_diff_text(diff_text, critical_file_globs=critical_file_globs)

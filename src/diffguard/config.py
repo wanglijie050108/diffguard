@@ -69,10 +69,23 @@ class DiffGuardConfig(BaseSettings):
     mutation_workers: int = Field(default=4, ge=1)
     mutation_include_v15: bool = True
     max_mutants_per_run: int = Field(default=0, ge=0)
+    skip_unsafe_local: bool = Field(
+        default=False,
+        description=(
+            "In local sandbox mode, skip mutating functions with high-risk destructive calls"
+        ),
+    )
     flaky_rounds: int = Field(default=3, ge=1)
     flaky_seeds: list[int] = Field(default_factory=lambda: [101, 202, 303])
 
     # --- 门禁阈值配置 ---
+    critical_file_globs: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Non-.py file globs forcing full-suite RTS fallback "
+            "(e.g., ['**/*.sql', 'templates/**'])"
+        ),
+    )
     min_line_coverage_pass: float = Field(default=0.80, ge=0.0, le=1.0)
     min_line_coverage_fail: float = Field(default=0.50, ge=0.0, le=1.0)
     min_mutation_score_pass: float = Field(default=0.75, ge=0.0, le=1.0)

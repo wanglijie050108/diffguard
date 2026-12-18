@@ -1,7 +1,8 @@
 """Diff-scoped mutant generator with equivalent/noise context filtering."""
 
 import ast
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from diffguard.models.diff import ChangeType, FileDiff
@@ -150,12 +151,94 @@ def select_stratified_mutants(
     return selected
 
 
+_SQL_DESTRUCTIVE_RE = re.compile(
+    r"\b(DROP\s+TABLE|TRUNCATE(?:\s+TABLE)?\s+[A-Za-z_\"`\[]+|TRUNCATE\s+TABLE)\b",
+    re.IGNORECASE,
+)
+
+
+def _mark_node_lines(node: ast.AST, out: set[int]) -> None:
+    for sub in ast.walk(node):
+        ln = getattr(sub, "lineno", None)
+        if isinstance(ln, int):
+            out.add(ln)
+            end_ln = getattr(sub, "end_lineno", None)
+            if isinstance(sub, ast.expr) and isinstance(end_ln, int) and end_ln >= ln:
+                out.update(range(ln, end_ln + 1))
+
+
+def collect_import_time_lines(tree: ast.Module) -> set[int]:
+    """Return line numbers executed at module import / class definition time (outside functions)."""
+    lines: set[int] = set()
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _mark_node_lines(dec, lines)
+            for default_node in node.args.defaults:
+                _mark_node_lines(default_node, lines)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    _mark_node_lines(kw_default, lines)
+            return
+        if isinstance(node, ast.ClassDef):
+            lines.add(node.lineno)
+            for dec in node.decorator_list:
+                _mark_node_lines(dec, lines)
+            for base in node.bases:
+                _mark_node_lines(base, lines)
+            for kw in node.keywords:
+                _mark_node_lines(kw, lines)
+            for stmt in node.body:
+                _visit(stmt)
+            return
+        ln = getattr(node, "lineno", None)
+        if isinstance(ln, int):
+            lines.add(ln)
+            end_ln = getattr(node, "end_lineno", None)
+            if isinstance(node, ast.expr) and isinstance(end_ln, int) and end_ln >= ln:
+                lines.update(range(ln, end_ln + 1))
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    for stmt in tree.body:
+        _visit(stmt)
+    return lines
+
+
+def detect_unsafe_side_effects(node: ast.AST) -> list[str]:
+    """Detect narrow, high-risk destructive side effects (`shutil.rmtree`, `os.system`, SQL).
+
+    Intentionally excludes common mocked operations like `subprocess.*`, `os.remove`, and `unlink`
+    to avoid high false-positive rates in CLI and utility repositories.
+    """
+    reasons: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                if fn.value.id == "shutil" and fn.attr == "rmtree":
+                    reasons.add("shutil.rmtree")
+                elif fn.value.id == "os" and fn.attr == "system":
+                    reasons.add("os.system")
+            elif isinstance(fn, ast.Name) and fn.id == "rmtree":
+                reasons.add("shutil.rmtree")
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            match = _SQL_DESTRUCTIVE_RE.search(sub.value)
+            if match:
+                token = " ".join(match.group(1).upper().split()[:2])
+                reasons.add(f"SQL {token}")
+    return sorted(reasons)
+
+
 @dataclass
 class GeneratedMutant:
     """Executable mutant pairing a domain `Mutant` record with its full mutated file source."""
 
     mutant: Mutant
     mutated_source: str
+    is_import_time: bool = False
+    unsafe_side_effects: list[str] = field(default_factory=list)
 
 
 def _mark_subtree(node: ast.AST, ignored: set[int]) -> None:
@@ -264,6 +347,14 @@ class MutantGenerator:
 
         target_lines = set(changed_lines)
         ignored_uids = collect_ignored_node_uids(tree)
+        import_time_lines = collect_import_time_lines(tree)
+        func_unsafe_ranges: list[tuple[int, int, list[str]]] = []
+        for fn_node in ast.walk(tree):
+            if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                effects = detect_unsafe_side_effects(fn_node)
+                if effects:
+                    end_ln = int(getattr(fn_node, "end_lineno", fn_node.lineno) or fn_node.lineno)
+                    func_unsafe_ranges.append((fn_node.lineno, end_ln, effects))
 
         # Count ignored AST nodes on changed lines for observability
         skipped_count = sum(
@@ -281,6 +372,12 @@ class MutantGenerator:
             op_results = op.generate(tree, target_lines=target_lines, ignored_uids=ignored_uids)
             for res in op_results:
                 counter += 1
+                line_effects: set[str] = set()
+                for start_ln, end_ln, effs in func_unsafe_ranges:
+                    if start_ln <= res.line_no <= end_ln:
+                        line_effects.update(effs)
+                sorted_effects = sorted(line_effects)
+                is_imp_time = res.line_no in import_time_lines
                 mutant_id = f"{file_path}:{res.line_no}:{op.name}:{counter}"
                 mutant = Mutant(
                     mutant_id=mutant_id,
@@ -295,8 +392,16 @@ class MutantGenerator:
                         res.original_code,
                         res.mutated_code,
                     ),
+                    unsafe_side_effect_reasons=sorted_effects,
                 )
-                generated.append(GeneratedMutant(mutant=mutant, mutated_source=res.mutated_source))
+                generated.append(
+                    GeneratedMutant(
+                        mutant=mutant,
+                        mutated_source=res.mutated_source,
+                        is_import_time=is_imp_time,
+                        unsafe_side_effects=sorted_effects,
+                    )
+                )
 
         return generated, skipped_count
 

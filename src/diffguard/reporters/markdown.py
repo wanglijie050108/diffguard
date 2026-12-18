@@ -9,6 +9,10 @@ _STATUS_BADGES = {
 }
 
 
+def _fmt_pct(val: float | None) -> str:
+    return f"{val:.1%}" if val is not None else "N/A"
+
+
 def render_markdown_report(verdict: GateVerdict) -> str:
     """Render a `GateVerdict` into a structured Markdown report for GitHub PR comments."""
     badge = _STATUS_BADGES.get(verdict.status, verdict.status.value)
@@ -26,21 +30,23 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             f"`{verdict.impact.total_tests_in_repo}` "
             f"(Reduction: `{verdict.impact.reduction_ratio:.1%}`) |"
         ),
-        f"| **Incremental Line Coverage** | `{verdict.incremental_line_coverage:.1%}` |",
-        f"| **Incremental Branch Coverage** | `{verdict.incremental_branch_coverage:.1%}` |",
+        f"| **Incremental Line Coverage** | `{_fmt_pct(verdict.incremental_line_coverage)}` |",
+        f"| **Incremental Branch Coverage** | `{_fmt_pct(verdict.incremental_branch_coverage)}` |",
     ]
 
-    if verdict.mutation_summary is not None:
+    if verdict.mutation_summary is not None and verdict.mutation_summary.mutation_score is not None:
         ms = verdict.mutation_summary
         sample_note = (
             f", Sampled: {ms.total_generated}/{ms.total_candidates} stratified"
             if ms.sampled and ms.total_candidates > ms.total_generated
             else ""
         )
+        cov_only = _fmt_pct(ms.covered_mutation_score)
         lines.append(
             f"| **Mutation Score** | `{ms.mutation_score:.1%}` "
-            f"(Killed: {ms.killed}, Timeout: {ms.timeout_killed}, "
-            f"Survived: {ms.survived}, Skipped: {ms.skipped}{sample_note}) |"
+            f"(Covered-Only: `{cov_only}`, Killed: {ms.killed}, Timeout: {ms.timeout_killed}, "
+            f"Survived: {ms.survived}, No-Coverage: {ms.no_coverage}, "
+            f"Unsafe-Skipped: {ms.unsafe_skipped}, Skipped: {ms.skipped}{sample_note}) |"
         )
     else:
         lines.append("| **Mutation Score** | `N/A (no executable mutants on diff)` |")
@@ -66,6 +72,19 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             f"{verdict.impact.fallback_reason}\n"
         )
 
+    if verdict.untracked_non_py_files:
+        files_fmt = ", ".join(f"`{p}`" for p in verdict.untracked_non_py_files)
+        lines.append(
+            f"> [!WARNING]\n> **UNTRACKED_NON_PY_CHANGES:** Non-Python file(s) changed outside "
+            f"coverage/mutation tracking: {files_fmt}\n"
+        )
+
+    if verdict.mutation_summary and verdict.mutation_summary.unsafe_warnings:
+        lines.append("### ⚠️ Unsafe Local Side-Effect Warnings")
+        for warn in verdict.mutation_summary.unsafe_warnings:
+            lines.append(f"- {warn}")
+        lines.append("")
+
     if verdict.suspected_bugs:
         lines.extend(
             [
@@ -78,6 +97,23 @@ def render_markdown_report(verdict: GateVerdict) -> str:
         for bug in verdict.suspected_bugs:
             lines.append(
                 f"| `{bug.failed_test_name}` | `{bug.category.value}` | {bug.error_summary} |"
+            )
+        lines.append("")
+
+    if verdict.mutation_summary and verdict.mutation_summary.no_coverage_mutants:
+        lines.extend(
+            [
+                "### 🕳️ No-Coverage Mutants (Add Reaching Tests First)",
+                "",
+                "| File | Line | Operator | Original | Mutated | Action |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for m in verdict.mutation_summary.no_coverage_mutants:
+            hint = (m.kill_hint or "-").replace("|", "\\|").strip()
+            lines.append(
+                f"| `{m.file_path}` | `{m.line_no}` | `{m.operator_name}` | "
+                f"`{m.original_code}` | `{m.mutated_code}` | {hint} |"
             )
         lines.append("")
 

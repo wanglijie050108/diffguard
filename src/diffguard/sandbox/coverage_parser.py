@@ -14,8 +14,8 @@ from diffguard.utils import clean_coverage_context_test_id, normalize_repo_path
 class IncrementalCoverageResult(BaseModel):
     """PR 变更行级别的增量行覆盖率、分支覆盖率与行级精确测试映射。"""
 
-    line_coverage: float = Field(ge=0.0, le=1.0)
-    branch_coverage: float = Field(ge=0.0, le=1.0)
+    line_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
+    branch_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
     total_executable_changed_lines: int = 0
     covered_changed_lines: int = 0
     uncovered_lines_by_file: dict[str, list[int]] = Field(default_factory=dict)
@@ -38,7 +38,7 @@ def compute_incremental_coverage(
         and fd.added_lines
     ]
     if not target_diffs:
-        return IncrementalCoverageResult(line_coverage=1.0, branch_coverage=1.0)
+        return IncrementalCoverageResult(line_coverage=None, branch_coverage=None)
 
     if not cov_file.is_file():
         uncovered = {fd.file_path: list(fd.added_lines) for fd in target_diffs}
@@ -149,7 +149,18 @@ def compute_incremental_coverage(
                 total_branches += len(outgoing)
                 taken_branches += len(outgoing & executed_arcs)
 
-    line_cov = (covered_exec_lines / total_exec_lines) if total_exec_lines > 0 else 1.0
+    if total_exec_lines <= 0:
+        return IncrementalCoverageResult(
+            line_coverage=None,
+            branch_coverage=None,
+            total_executable_changed_lines=0,
+            covered_changed_lines=0,
+            uncovered_lines_by_file=uncovered_by_file,
+            covered_lines_by_file=covered_by_file,
+            line_to_tests_by_file=line_tests_by_file,
+        )
+
+    line_cov = covered_exec_lines / total_exec_lines
     branch_cov = (taken_branches / total_branches) if total_branches > 0 else line_cov
 
     return IncrementalCoverageResult(

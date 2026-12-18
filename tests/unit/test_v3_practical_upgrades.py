@@ -3,6 +3,7 @@
 import concurrent.futures
 import io
 import json
+import os
 import py_compile
 import subprocess
 import threading
@@ -28,10 +29,12 @@ from diffguard.mutation import (
     BoundaryCompareSwap,
     MutantGenerator,
     MutantRunner,
+    NumberOffset,
     ReturnNoneMutator,
     select_stratified_mutants,
 )
 from diffguard.pipeline import PipelineOrchestrator
+from diffguard.reporters.markdown import render_markdown_report
 from diffguard.reporters.patch_exporter import export_test_patch
 from diffguard.sandbox import DockerSandboxRunner, LocalSandboxRunner
 from diffguard.sandbox.runner import SandboxExecutionOutput
@@ -161,14 +164,20 @@ def test_mutant_runner_zero_ms_uncovered_skip_and_per_line_exact_routing() -> No
         },
     )
 
-    # Line 3 mutants were uncovered -> 0 subprocess calls, marked SURVIVED in 0ms!
+    # Line 3 mutants were uncovered -> 0 subprocess calls, marked NO_COVERAGE in 0ms!
     assert len(called_tests_list) == len(line2_muts)
-    assert summary.survived == len(line3_muts)
+    assert summary.no_coverage == len(line3_muts)
+    assert summary.survived == 0
     assert summary.killed == len(line2_muts)
-    for surv in summary.survived_mutants:
-        assert surv.line_no == 3
-        assert surv.duration_ms == 0
-        assert "[Uncovered line]" in surv.kill_hint
+    assert len(summary.no_coverage_mutants) == len(line3_muts)
+    expected_total_score = round(len(line2_muts) / (len(line2_muts) + len(line3_muts)), 4)
+    assert summary.mutation_score == expected_total_score
+    assert summary.covered_mutation_score == 1.0
+    for nc in summary.no_coverage_mutants:
+        assert nc.status == MutantStatus.NO_COVERAGE
+        assert nc.line_no == 3
+        assert nc.duration_ms == 0
+        assert "No test executed line 3" in nc.kill_hint
 
     # Line 2 mutants ran ONLY the 2 exact line-covering tests (NOT the 50 selected_tests!),
     # with direct unit test `tests/test_f.py::test_line2` prioritized FIRST for `pytest -x`!
@@ -696,3 +705,290 @@ async def test_orchestrator_apply_changes_in_place_and_target_python_resolution(
     assert "def test_pos():" in updated_test
     assert "def test_zero_and_neg():" in updated_test
     assert resolve_target_python(tmp_path, configured_python="custom_py") == "custom_py"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+        )
+        return str(pid) in proc.stdout
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def test_zero_copy_hook_sentinel_chainload_and_auto_copy_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify downstream sitecustomize chain-load, sentinel hit, and unhit copy fallback."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "mathx.py").write_text("def inc(x: int) -> int:\n    return x + 1\n", "utf-8")
+    (repo / "tests" / "test_mathx.py").write_text(
+        "from src.mathx import inc\n\ndef test_inc():\n    assert inc(1) == 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_noop.py").write_text(
+        "def test_noop():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    downstream_dir = tmp_path / "downstream_site"
+    downstream_dir.mkdir()
+    chain_marker = tmp_path / "chain_loaded.txt"
+    (downstream_dir / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(chain_marker)!r}).write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        f"{downstream_dir}{os.pathsep}{existing_pp}" if existing_pp else str(downstream_dir),
+    )
+
+    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    mutated = "def inc(x: int) -> int:\n    return x - 1\n"
+    with LocalSandboxRunner(repo, cfg) as sandbox:
+        hit_out = sandbox.run_pytest(
+            tests=["tests/test_mathx.py::test_inc"],
+            file_overrides={"src/mathx.py": mutated},
+        )
+        assert hit_out.result.exit_code == 1
+        assert hit_out.hook_fallback_used is False
+        assert chain_marker.read_text(encoding="utf-8") == "ok"
+        assert sandbox.hook_fallback_count == 0
+
+        # Test never imports `src/mathx.py` -> sentinel unhit -> automatic WorkspacePool fallback
+        miss_out = sandbox.run_pytest(
+            tests=["tests/test_noop.py::test_noop"],
+            file_overrides={"src/mathx.py": mutated},
+        )
+        assert miss_out.result.exit_code == 0
+        assert miss_out.hook_fallback_used is True
+        assert sandbox.hook_fallback_count == 1
+
+
+def test_local_sandbox_timeout_kills_descendant_process_tree(tmp_path: Path) -> None:
+    """Timed-out test spawning a grandchild sleeper must not leave orphan processes."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    pid_file = tmp_path / "grandchild.pid"
+    (repo / "tests" / "test_hang.py").write_text(
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n\n"
+        "def test_spawn_and_hang():\n"
+        f"    pid_path = Path({str(pid_file)!r})\n"
+        "    code = (\n"
+        "        'import os, sys, time; from pathlib import Path; '\n"
+        "        'Path(sys.argv[1]).write_text(str(os.getpid()), encoding=\"utf-8\"); '\n"
+        "        'time.sleep(30)'\n"
+        "    )\n"
+        "    proc = subprocess.Popen([sys.executable, '-c', code, str(pid_path)])\n"
+        "    for _ in range(50):\n"
+        "        if pid_path.is_file():\n"
+        "            break\n"
+        "        time.sleep(0.05)\n"
+        "    proc.wait()\n",
+        encoding="utf-8",
+    )
+
+    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_timeout_sec=2)
+    with LocalSandboxRunner(repo, cfg) as sandbox:
+        out = sandbox.run_pytest(tests=["tests/test_hang.py::test_spawn_and_hang"], timeout_sec=2)
+
+    assert out.result.timed_out is True
+    assert out.result.exit_code == 124
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and _pid_is_alive(grandchild_pid):
+        time.sleep(0.1)
+    assert not _pid_is_alive(grandchild_pid)
+
+
+def test_no_coverage_exempts_import_time_lines_from_zero_ms_shortcut() -> None:
+    """Module/class/decorator import-time lines must bypass 0ms NO_COVERAGE shortcut."""
+    src = (
+        "LIMIT = 10\n\n"
+        "def dec(v: int):\n"
+        "    return lambda fn: fn\n\n"
+        "@dec(1)\n"
+        "def work(x: int) -> int:\n"
+        "    return x + 1\n"
+    )
+    gen = MutantGenerator(operators=(NumberOffset(),))
+    mutants, _ = gen.generate_for_source(src, "src/m.py", [1, 6, 8])
+    by_line = {m.mutant.line_no: m for m in mutants}
+    assert by_line[1].is_import_time is True
+    assert by_line[6].is_import_time is True
+    assert by_line[8].is_import_time is False
+
+    executed_lines: list[int] = []
+    fake_sandbox = MagicMock()
+
+    def _fake_run(**kwargs: object) -> SandboxExecutionOutput:
+        overrides = kwargs.get("file_overrides") or {}
+        assert isinstance(overrides, dict)
+        code = next(iter(overrides.values()))
+        for gm in mutants:
+            if gm.mutated_source == code:
+                executed_lines.append(gm.mutant.line_no)
+        return SandboxExecutionOutput(
+            result=SandboxResult(exit_code=1, failed_count=1, duration_ms=5),
+            raw_failures=[{"test_name": "tests/test_m.py::test_work", "message": "killed"}],
+        )
+
+    fake_sandbox.run_pytest.side_effect = _fake_run
+
+    summary = MutantRunner(DiffGuardConfig(mutation_workers=1)).run(
+        mutants=mutants,
+        sandbox=fake_sandbox,
+        selected_tests=["tests/test_m.py::test_work"],
+        uncovered_lines_by_file={"src/m.py": [1, 6, 8]},
+    )
+
+    assert sorted(executed_lines) == [1, 6]
+    assert summary.killed == 2
+    assert summary.no_coverage == 1
+    assert summary.no_coverage_mutants[0].line_no == 8
+
+
+@pytest.mark.asyncio
+async def test_non_py_changes_visibility_warning_and_na_scores(tmp_path: Path) -> None:
+    """Verify non-.py changes never yield silent green 100% PASS and respect critical globs."""
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "app.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_app.py").write_text(
+        "from src.app import ok\n\ndef test_ok():\n    assert ok() == 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    # 1. Pure docs change -> PASS, no untracked_non_py warning, honest N/A coverage & mutation
+    (tmp_path / "README.md").write_text("# Demo\nUpdated docs.\n", encoding="utf-8")
+    doc_verdict = await PipelineOrchestrator(
+        config=DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True))
+    assert doc_verdict.status == GateStatus.PASS
+    assert doc_verdict.untracked_non_py_files == []
+    assert doc_verdict.incremental_line_coverage is None
+    assert "N/A" in render_markdown_report(doc_verdict)
+
+    # 2. Pure schema.sql untracked change -> WARN + UNTRACKED_NON_PY_CHANGES + N/A scores
+    (tmp_path / "schema.sql").write_text("CREATE TABLE users(id INT);\n", encoding="utf-8")
+    sql_verdict = await PipelineOrchestrator(
+        config=DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True))
+    assert sql_verdict.status == GateStatus.WARN
+    assert sql_verdict.untracked_non_py_files == ["schema.sql"]
+    assert sql_verdict.incremental_line_coverage is None
+    assert any("UNTRACKED_NON_PY_CHANGES" in r for r in sql_verdict.summary_reasons)
+    assert "UNTRACKED_NON_PY_CHANGES" in render_markdown_report(sql_verdict)
+
+    # 3. With critical_file_globs=['**/*.sql'], `schema.sql` escalates to fallback_full_run
+    crit_verdict = await PipelineOrchestrator(
+        config=DiffGuardConfig(
+            sandbox_mode="local",
+            src_dir="src",
+            critical_file_globs=["**/*.sql"],
+        )
+    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True))
+    assert crit_verdict.impact.fallback_full_run is True
+    assert crit_verdict.untracked_non_py_files == []
+
+    # 4. Mixed PR (`src/app.py` + `schema.sql`) still warns about untracked non-.py file
+    (tmp_path / "src" / "app.py").write_text("def ok() -> int:\n    return 2\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_app.py").write_text(
+        "from src.app import ok\n\ndef test_ok():\n    assert ok() == 2\n",
+        encoding="utf-8",
+    )
+    mixed_verdict = await PipelineOrchestrator(
+        config=DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    ).run(
+        RunConfig(
+            repo_path=tmp_path,
+            base_ref="HEAD",
+            working_tree=True,
+            fast_static_only=True,
+            no_ai=True,
+        )
+    )
+    assert mixed_verdict.untracked_non_py_files == ["schema.sql"]
+    assert any("UNTRACKED_NON_PY_CHANGES" in r for r in mixed_verdict.summary_reasons)
+
+
+def test_local_unsafe_side_effect_guard_narrow_scope(caplog: pytest.LogCaptureFixture) -> None:
+    """Narrow guard warns only on rmtree/os.system/destructive SQL, not subprocess/unlink."""
+    src = (
+        "import os, shutil, subprocess\n"
+        "from pathlib import Path\n\n"
+        "def wipe_dir(n: int, p: Path) -> int:\n"
+        "    if n > 0:\n"
+        "        shutil.rmtree(p)\n"
+        "        return 1\n"
+        "    return 0\n\n"
+        "def drop_sql(n: int) -> str:\n"
+        "    if n > 0:\n"
+        "        return 'DROP TABLE users'\n"
+        "    return ''\n\n"
+        "def run_cli(n: int, f: Path) -> int:\n"
+        "    if n > 0:\n"
+        "        f.unlink(missing_ok=True)\n"
+        "        return subprocess.run(['echo']).returncode + 1\n"
+        "    return 0\n"
+    )
+    muts, _ = MutantGenerator(operators=(BoundaryCompareSwap(),)).generate_for_source(
+        src, "src/ops.py", [5, 11, 16]
+    )
+    by_line = {m.mutant.line_no: m for m in muts}
+    assert by_line[5].unsafe_side_effects == ["shutil.rmtree"]
+    assert by_line[11].unsafe_side_effects == ["SQL DROP TABLE"]
+    assert by_line[16].unsafe_side_effects == []
+
+    fake_sandbox = MagicMock()
+    fake_sandbox.is_local = True
+    fake_sandbox.run_pytest.return_value = SandboxExecutionOutput(
+        result=SandboxResult(exit_code=1, failed_count=1, duration_ms=5),
+        raw_failures=[{"test_name": "tests/test_ops.py::test_wipe", "message": "killed"}],
+    )
+
+    caplog.set_level("WARNING")
+    default_sum = MutantRunner(DiffGuardConfig(mutation_workers=1, skip_unsafe_local=False)).run(
+        mutants=muts,
+        sandbox=fake_sandbox,
+        selected_tests=["tests/test_ops.py::test_wipe"],
+    )
+    assert len(default_sum.unsafe_warnings) == 2
+    assert any("shutil.rmtree" in w for w in default_sum.unsafe_warnings)
+    assert any("DROP TABLE" in w for w in default_sum.unsafe_warnings)
+    assert default_sum.unsafe_skipped == 0
+    assert default_sum.killed == 3
+
+    skip_sum = MutantRunner(DiffGuardConfig(mutation_workers=1, skip_unsafe_local=True)).run(
+        mutants=muts,
+        sandbox=fake_sandbox,
+        selected_tests=["tests/test_ops.py::test_wipe"],
+    )
+    assert skip_sum.unsafe_skipped == 2
+    assert skip_sum.killed == 1
+    assert len(skip_sum.unsafe_warnings) == 2

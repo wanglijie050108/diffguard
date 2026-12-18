@@ -119,6 +119,14 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "default": 20,
                         "description": "Max stratified mutants to evaluate (0 = unlimited).",
                     },
+                    "skip_unsafe_local": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Skip mutating functions containing high-risk destructive calls "
+                            "(`shutil.rmtree`, `os.system`, destructive SQL) in local mode."
+                        ),
+                    },
                 },
             },
         },
@@ -300,6 +308,7 @@ class DiffGuardMCPServer:
         eff_cfg = self.config.model_copy(
             update={
                 "max_mutants_per_run": max(0, max_mutants),
+                "skip_unsafe_local": bool(args.get("skip_unsafe_local", False)),
                 "sandbox_mode": (
                     "local" if self.config.sandbox_mode == "auto" else self.config.sandbox_mode
                 ),
@@ -344,6 +353,8 @@ class DiffGuardMCPServer:
             "incremental_line_coverage": verdict.incremental_line_coverage,
             "incremental_branch_coverage": verdict.incremental_branch_coverage,
             "uncovered_lines_by_file": verdict.uncovered_lines_by_file,
+            "untracked_non_py_files": verdict.untracked_non_py_files,
+            "hook_fallback_count": verdict.hook_fallback_count,
             "recommended_test_files": recommended_files,
             "rts": {
                 "selected_count": len(verdict.impact.selected_tests),
@@ -354,12 +365,29 @@ class DiffGuardMCPServer:
             "mutation": (
                 {
                     "mutation_score": ms.mutation_score,
+                    "covered_mutation_score": ms.covered_mutation_score,
                     "evaluated": ms.total_generated,
                     "total_candidates": ms.total_candidates,
                     "sampled": ms.sampled,
                     "killed": ms.killed,
                     "timeout_killed": ms.timeout_killed,
                     "survived": ms.survived,
+                    "no_coverage": ms.no_coverage,
+                    "unsafe_skipped": ms.unsafe_skipped,
+                    "hook_fallback_count": ms.hook_fallback_count,
+                    "unsafe_warnings": ms.unsafe_warnings,
+                    "no_coverage_mutants": [
+                        {
+                            "mutant_id": m.mutant_id,
+                            "file_path": m.file_path,
+                            "line_no": m.line_no,
+                            "operator": m.operator_name,
+                            "original_code": m.original_code,
+                            "mutated_code": m.mutated_code,
+                            "kill_hint": m.kill_hint,
+                        }
+                        for m in ms.no_coverage_mutants
+                    ],
                     "survived_mutants": [
                         {
                             "mutant_id": m.mutant_id,

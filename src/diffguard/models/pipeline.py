@@ -53,9 +53,11 @@ class GateVerdict(BaseModel):
     run_id: str
     status: GateStatus
     impact: ImpactResult
-    incremental_line_coverage: float = Field(ge=0.0, le=1.0)
-    incremental_branch_coverage: float = Field(ge=0.0, le=1.0)
+    incremental_line_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
+    incremental_branch_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
     uncovered_lines_by_file: dict[str, list[int]] = Field(default_factory=dict)
+    untracked_non_py_files: list[str] = Field(default_factory=list)
+    hook_fallback_count: int = 0
     mutation_summary: MutationSummary | None = None
     accepted_test_patches: list[Path] = Field(default_factory=list)
     applied_test_files: list[str] = Field(default_factory=list)

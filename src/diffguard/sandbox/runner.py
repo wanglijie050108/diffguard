@@ -4,6 +4,7 @@ import logging
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -44,6 +45,7 @@ class SandboxExecutionOutput:
     result: SandboxResult
     raw_failures: list[dict[str, str]] = field(default_factory=list)
     coverage_data_path: Path | None = None
+    hook_fallback_used: bool = False
 
 
 class BaseSandboxRunner(ABC):
@@ -286,28 +288,43 @@ import json
 import os
 import sys
 
-_hook_dir = os.path.normcase(os.path.abspath(os.path.dirname(__file__)))
+_hook_dir = os.path.normcase(os.path.realpath(os.path.dirname(__file__)))
 _cfg_path = os.environ.get("DIFFGUARD_OVERRIDES_JSON", "")
+_sentinel_path = os.environ.get("DIFFGUARD_HIT_SENTINEL", "")
+
+
+def _dg_mark_hit():
+    if not _sentinel_path:
+        return
+    try:
+        with open(_sentinel_path, "a", encoding="utf-8"):
+            pass
+    except OSError:
+        pass
+
+
 if _cfg_path and os.path.isfile(_cfg_path):
     with open(_cfg_path, encoding="utf-8") as _f:
         _raw_map = json.load(_f)
     _OVERRIDES = {
-        os.path.normcase(os.path.abspath(k)): v for k, v in _raw_map.items()
+        os.path.normcase(os.path.realpath(k)): v for k, v in _raw_map.items()
     }
     _orig_get_code = importlib.machinery.SourceFileLoader.get_code
     _orig_get_source = importlib.machinery.SourceFileLoader.get_source
 
     def _dg_get_code(self, fullname):
-        alt = _OVERRIDES.get(os.path.normcase(os.path.abspath(self.path)))
+        alt = _OVERRIDES.get(os.path.normcase(os.path.realpath(self.path)))
         if alt is not None:
+            _dg_mark_hit()
             with open(alt, "rb") as src_f:
                 data = src_f.read()
             return compile(data, self.path, "exec", dont_inherit=True)
         return _orig_get_code(self, fullname)
 
     def _dg_get_source(self, fullname):
-        alt = _OVERRIDES.get(os.path.normcase(os.path.abspath(self.path)))
+        alt = _OVERRIDES.get(os.path.normcase(os.path.realpath(self.path)))
         if alt is not None:
+            _dg_mark_hit()
             with open(alt, encoding="utf-8", errors="replace") as src_f:
                 return src_f.read()
         return _orig_get_source(self, fullname)
@@ -319,7 +336,7 @@ if _cfg_path and os.path.isfile(_cfg_path):
 for _entry in list(sys.path):
     if not _entry:
         continue
-    if os.path.normcase(os.path.abspath(_entry)) == _hook_dir:
+    if os.path.normcase(os.path.realpath(_entry)) == _hook_dir:
         continue
     _cand = os.path.join(_entry, "sitecustomize.py")
     if os.path.isfile(_cand):
@@ -335,17 +352,18 @@ def _prepare_zero_copy_hook(
     repo_root: Path,
     run_dir: Path,
     file_overrides: dict[str, str],
-) -> tuple[Path, Path]:
-    """Create a lightweight `sitecustomize.py` loader hook overriding Python sources in-memory."""
+) -> tuple[Path, Path, Path]:
+    """Create a `sitecustomize.py` hook overriding Python sources in-memory + hit sentinel."""
     import json
 
-    resolved_root = repo_root.resolve()
+    resolved_root = Path(os.path.realpath(repo_root))
     hook_dir = run_dir / "dg_hook"
     hook_dir.mkdir(parents=True, exist_ok=True)
+    sentinel_path = run_dir / "hook_hit.flag"
 
     mapping: dict[str, str] = {}
     for idx, (rel_path, content) in enumerate(sorted(file_overrides.items())):
-        target = (resolved_root / rel_path).resolve()
+        target = Path(os.path.realpath(resolved_root / rel_path))
         if not target.is_relative_to(resolved_root):
             raise ValueError(f"Sandbox overlay escapes workspace root: {rel_path}")
         alt_file = hook_dir / f"override_{idx}.py"
@@ -355,11 +373,87 @@ def _prepare_zero_copy_hook(
     overrides_json = hook_dir / "overrides.json"
     overrides_json.write_text(json.dumps(mapping), encoding="utf-8")
     (hook_dir / "sitecustomize.py").write_text(_SITECUSTOMIZE_HOOK_CODE, encoding="utf-8")
-    return hook_dir, overrides_json
+    return hook_dir, overrides_json, sentinel_path
+
+
+def _decode_pipe_text(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate `proc` and any descendant child processes cleanly across Windows & POSIX."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        killpg_fn = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        if killpg_fn is not None:
+            try:
+                killpg_fn(proc.pid, sigkill)
+            except OSError:
+                pass
+
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_subprocess_with_tree_kill(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: int,
+) -> tuple[int, str, str, bool]:
+    """Run subprocess in an isolated process group/session and kill the whole tree on timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        return proc.returncode, stdout or "", stderr or "", False
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(proc)
+        partial_out = _decode_pipe_text(exc.stdout)
+        partial_err = _decode_pipe_text(exc.stderr)
+        try:
+            rem_out, rem_err = proc.communicate(timeout=5)
+            stdout = partial_out + (rem_out or "")
+            stderr = partial_err + (rem_err or "")
+        except (subprocess.TimeoutExpired, OSError):
+            stdout = partial_out
+            stderr = partial_err
+        return 124, stdout, stderr, True
 
 
 class LocalSandboxRunner(BaseSandboxRunner):
     """Isolated local sandbox (zero-copy import hook by default, pooled workspace for new files)."""
+
+    is_local: bool = True
 
     def __init__(self, repo_path: Path, config: DiffGuardConfig | None = None) -> None:
         self.repo_path = repo_path.resolve()
@@ -367,9 +461,11 @@ class LocalSandboxRunner(BaseSandboxRunner):
         self._artifact_dir: Path | None = None
         self._pool_lock = threading.Lock()
         self._workspace_pool: _WorkspacePool | None = None
+        self.hook_fallback_count: int = 0
 
     def start(self) -> None:
         with self._pool_lock:
+            self.hook_fallback_count = 0
             if self._artifact_dir is None:
                 self._artifact_dir = Path(tempfile.mkdtemp(prefix="diffguard_local_artifacts_"))
             if self._workspace_pool is None:
@@ -396,6 +492,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
+        force_copy: bool = False,
     ) -> SandboxExecutionOutput:
         if self._artifact_dir is None or self._workspace_pool is None:
             self.start()
@@ -411,18 +508,20 @@ class LocalSandboxRunner(BaseSandboxRunner):
         run_tmp.mkdir(parents=True, exist_ok=True)
         run_cache.mkdir(parents=True, exist_ok=True)
 
-        use_zero_copy = not extra_files
+        use_zero_copy = (not extra_files) and (not force_copy)
         pooled_workspace: Path | None = None
         workspace = self.repo_path
         undo_log = _OverlayUndoLog()
         timed_out = False
         hook_dir: Path | None = None
         overrides_json: Path | None = None
+        sentinel_path: Path | None = None
+        needs_copy_fallback = False
 
         try:
             if use_zero_copy:
                 if file_overrides:
-                    hook_dir, overrides_json = _prepare_zero_copy_hook(
+                    hook_dir, overrides_json, sentinel_path = _prepare_zero_copy_hook(
                         self.repo_path,
                         run_dir,
                         file_overrides,
@@ -486,76 +585,69 @@ class LocalSandboxRunner(BaseSandboxRunner):
             if hook_dir is not None and overrides_json is not None:
                 pp_parts.insert(0, str(hook_dir))
                 env["DIFFGUARD_OVERRIDES_JSON"] = str(overrides_json)
+                if sentinel_path is not None:
+                    env["DIFFGUARD_HIT_SENTINEL"] = str(sentinel_path)
             if env.get("PYTHONPATH"):
                 pp_parts.append(env["PYTHONPATH"])
             env["PYTHONPATH"] = os.pathsep.join(pp_parts)
 
-            stdout = ""
-            stderr = ""
-            exit_code = 1
-
-            try:
-                proc = subprocess.run(
-                    pytest_cmd,
-                    cwd=workspace,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=effective_timeout,
-                )
-                exit_code = proc.returncode
-                stdout = proc.stdout
-                stderr = proc.stderr
-            except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                exit_code = 124
-                stdout = (
-                    exc.stdout.decode("utf-8", errors="replace")
-                    if isinstance(exc.stdout, bytes)
-                    else (exc.stdout or "")
-                )
-                stderr = (
-                    exc.stderr.decode("utf-8", errors="replace")
-                    if isinstance(exc.stderr, bytes)
-                    else (exc.stderr or "")
-                )
-
-            duration_ms = int((time.perf_counter() - t0) * 1000)
-
-            passed, failed, failures = parse_junit_xml(junit_path)
-            if exit_code != 0 and not timed_out and not failures and (passed + failed == 0):
-                passed, failed, failures = parse_pytest_stdout_fallback(stdout, stderr)
-            if timed_out and not failures:
-                failures = [
-                    {
-                        "test_name": tests[0] if tests else "<sandbox>",
-                        "message": f"Execution exceeded timeout of {effective_timeout}s",
-                        "traceback": stdout[-2000:] + "\n" + stderr[-1000:],
-                    }
-                ]
-                failed = max(failed, 1)
-
-            persisted_cov: Path | None = None
-            if collect_coverage and cov_file.is_file():
-                persisted_cov = self._artifact_dir / f"cov_{uuid.uuid4().hex}.sqlite"
-                shutil.copy2(cov_file, persisted_cov)
-
-            result = SandboxResult(
-                exit_code=exit_code,
-                passed_count=passed,
-                failed_count=failed,
-                duration_ms=duration_ms,
-                stdout_tail="\n".join(stdout.splitlines()[-40:]),
-                stderr_tail="\n".join(stderr.splitlines()[-30:]),
-                timed_out=timed_out,
+            exit_code, stdout, stderr, timed_out = _run_subprocess_with_tree_kill(
+                pytest_cmd,
+                cwd=workspace,
+                env=env,
+                timeout_sec=effective_timeout,
             )
-            return SandboxExecutionOutput(
-                result=result,
-                raw_failures=failures,
-                coverage_data_path=persisted_cov,
-            )
+
+            if (
+                use_zero_copy
+                and file_overrides
+                and not timed_out
+                and exit_code == 0
+                and sentinel_path is not None
+                and not sentinel_path.is_file()
+            ):
+                needs_copy_fallback = True
+                logger.warning(
+                    "Zero-copy hook was not triggered for %s; falling back to copied workspace.",
+                    sorted(file_overrides.keys()),
+                )
+
+            if not needs_copy_fallback:
+                duration_ms = int((time.perf_counter() - t0) * 1000)
+
+                passed, failed, failures = parse_junit_xml(junit_path)
+                if exit_code != 0 and not timed_out and not failures and (passed + failed == 0):
+                    passed, failed, failures = parse_pytest_stdout_fallback(stdout, stderr)
+                if timed_out and not failures:
+                    failures = [
+                        {
+                            "test_name": tests[0] if tests else "<sandbox>",
+                            "message": f"Execution exceeded timeout of {effective_timeout}s",
+                            "traceback": stdout[-2000:] + "\n" + stderr[-1000:],
+                        }
+                    ]
+                    failed = max(failed, 1)
+
+                persisted_cov: Path | None = None
+                if collect_coverage and cov_file.is_file():
+                    persisted_cov = self._artifact_dir / f"cov_{uuid.uuid4().hex}.sqlite"
+                    shutil.copy2(cov_file, persisted_cov)
+
+                result = SandboxResult(
+                    exit_code=exit_code,
+                    passed_count=passed,
+                    failed_count=failed,
+                    duration_ms=duration_ms,
+                    stdout_tail="\n".join(stdout.splitlines()[-40:]),
+                    stderr_tail="\n".join(stderr.splitlines()[-30:]),
+                    timed_out=timed_out,
+                )
+                return SandboxExecutionOutput(
+                    result=result,
+                    raw_failures=failures,
+                    coverage_data_path=persisted_cov,
+                    hook_fallback_used=force_copy,
+                )
         finally:
             if pooled_workspace is not None:
                 self._workspace_pool.restore_and_release(
@@ -564,6 +656,20 @@ class LocalSandboxRunner(BaseSandboxRunner):
                     poisoned=timed_out,
                 )
             shutil.rmtree(run_dir, ignore_errors=True)
+
+        with self._pool_lock:
+            self.hook_fallback_count += 1
+        return self.run_pytest(
+            tests=tests,
+            extra_files=extra_files,
+            file_overrides=file_overrides,
+            collect_coverage=collect_coverage,
+            cov_target=cov_target,
+            fail_fast=fail_fast,
+            extra_pytest_args=extra_pytest_args,
+            timeout_sec=timeout_sec,
+            force_copy=True,
+        )
 
 
 @dataclass
