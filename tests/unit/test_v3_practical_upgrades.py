@@ -1,27 +1,27 @@
-"""Comprehensive unit & integration tests for focused developer-first DiffGuard architecture."""
+"""Unit & integration tests for v2.0 deterministic DiffGuard core and official async MCP."""
 
-import concurrent.futures
-import io
+import importlib.metadata
 import json
 import os
 import py_compile
 import subprocess
-import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import anyio
 import pytest
 from typer.testing import CliRunner
 
-from diffguard.agent import ControlledHealingAgent, ModelRouter
-from diffguard.agent.llm_client import BaseLLMClient, LLMResponse, estimate_cost_usd
 from diffguard.cli.main import app as cli_app
 from diffguard.config import DiffGuardConfig
-from diffguard.context.slicer import ContextBundle
 from diffguard.diff_engine import enrich_file_diffs, parse_repo_diff
 from diffguard.impact import CallGraphEngine, CoverageMapIndex, ImpactSelector
-from diffguard.mcp import run_mcp_stdio_server
+from diffguard.mcp.server import (
+    DiffGuardMCPServer,
+    build_official_mcp_server,
+    extract_test_exemplars,
+)
 from diffguard.models.execution import SandboxResult
 from diffguard.models.mutation import MutantStatus
 from diffguard.models.pipeline import GateStatus, RunConfig
@@ -35,15 +35,9 @@ from diffguard.mutation import (
 )
 from diffguard.pipeline import PipelineOrchestrator
 from diffguard.reporters.markdown import render_markdown_report
-from diffguard.reporters.patch_exporter import export_test_patch
-from diffguard.sandbox import DockerSandboxRunner, LocalSandboxRunner
+from diffguard.sandbox import LocalSandboxRunner
 from diffguard.sandbox.runner import SandboxExecutionOutput
-from diffguard.utils import (
-    detect_repo_src_dir,
-    merge_generated_tests_non_destructively,
-    resolve_target_python,
-    resolve_target_test_path,
-)
+from diffguard.utils import detect_repo_src_dir, resolve_target_python
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -58,29 +52,6 @@ def _git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-class _ScriptedLLM(BaseLLMClient):
-    def __init__(self, payloads: list[str]) -> None:
-        self.payloads = list(payloads)
-        self.calls: list[str] = []
-
-    async def complete_json(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        model: str,
-        temperature: float = 0.0,
-    ) -> LLMResponse:
-        self.calls.append(model)
-        raw = self.payloads.pop(0)
-        return LLMResponse(
-            content=raw,
-            model=model,
-            prompt_tokens=200,
-            completion_tokens=100,
-            estimated_cost_usd=0.0005,
-        )
-
-
 def test_zero_copy_sitecustomize_loader_bypasses_pyc_without_copying_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -92,8 +63,6 @@ def test_zero_copy_sitecustomize_loader_bypasses_pyc_without_copying_repo(
     (tmp_path / "tests").mkdir()
     src_file = tmp_path / "src" / "engine.py"
     src_file.write_text("def compute(x: int) -> int:\n    return x + 10\n", encoding="utf-8")
-    # Pre-compile a .pyc file in __pycache__ to prove our SourceFileLoader.get_code hook
-    # overrides bytecode cache cleanly without modifying host files!
     py_compile.compile(str(src_file), doraise=True)
     assert any((tmp_path / "src" / "__pycache__").glob("engine.*.pyc"))
 
@@ -112,9 +81,8 @@ def test_zero_copy_sitecustomize_loader_bypasses_pyc_without_copying_repo(
 
     monkeypatch.setattr(runner_mod, "_copy_repo_tree", _fail_if_copied)
 
-    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    cfg = DiffGuardConfig(src_dir="src")
     with LocalSandboxRunner(tmp_path, cfg) as sandbox:
-        # 1. Mutated override must fail test (proving mutated code ran despite cached .pyc!)
         mut_out = sandbox.run_pytest(
             tests=["tests/test_engine.py"],
             file_overrides={"src/engine.py": "def compute(x: int) -> int:\n    return x - 999\n"},
@@ -122,7 +90,6 @@ def test_zero_copy_sitecustomize_loader_bypasses_pyc_without_copying_repo(
         )
         assert mut_out.result.exit_code != 0
 
-        # 2. Immediate clean run must pass (host repo & .pyc untouched!)
         ok_out = sandbox.run_pytest(tests=["tests/test_engine.py"])
         assert ok_out.result.exit_code == 0
 
@@ -164,7 +131,6 @@ def test_mutant_runner_zero_ms_uncovered_skip_and_per_line_exact_routing() -> No
         },
     )
 
-    # Line 3 mutants were uncovered -> 0 subprocess calls, marked NO_COVERAGE in 0ms!
     assert len(called_tests_list) == len(line2_muts)
     assert summary.no_coverage == len(line3_muts)
     assert summary.survived == 0
@@ -179,17 +145,15 @@ def test_mutant_runner_zero_ms_uncovered_skip_and_per_line_exact_routing() -> No
         assert nc.duration_ms == 0
         assert "No test executed line 3" in nc.kill_hint
 
-    # Line 2 mutants ran ONLY the 2 exact line-covering tests (NOT the 50 selected_tests!),
-    # with direct unit test `tests/test_f.py::test_line2` prioritized FIRST for `pytest -x`!
     for targets in called_tests_list:
         assert targets == ["tests/test_f.py::test_line2", "tests/test_integration.py::test_slow"]
 
 
 @pytest.mark.asyncio
-async def test_zero_config_flat_package_autodetect_self_warming_cache_and_fast_mode(
+async def test_zero_config_flat_package_autodetect_self_warming_cache_and_static_only(
     tmp_path: Path,
 ) -> None:
-    """Flat-layout repo auto-detects src_dir, self-warms RTS cache, and supports --fast."""
+    """Flat-layout repo auto-detects src_dir, self-warms cache, and returns PARTIAL on static."""
     _git(tmp_path, "init")
     _git(tmp_path, "config", "user.email", "dev@example.com")
     _git(tmp_path, "config", "user.name", "Dev")
@@ -223,50 +187,38 @@ async def test_zero_config_flat_package_autodetect_self_warming_cache_and_fast_m
 
     assert detect_repo_src_dir(tmp_path) == "myhttp"
 
-    # Uncommitted edit to myhttp/client.py
     (tmp_path / "myhttp" / "client.py").write_text(
         "def status_ok(code: int) -> bool:\n    return 200 <= code <= 299\n",
         encoding="utf-8",
     )
 
-    # 1. `--fast` mode on cold repo (no coverage_map.json yet) skips full-suite fallback!
-    orch = PipelineOrchestrator(config=DiffGuardConfig(sandbox_mode="local"))
-    fast_verdict = await orch.run(
-        RunConfig(
-            repo_path=tmp_path,
-            base_ref="HEAD",
-            working_tree=True,
-            fast_static_only=True,
-            no_ai=True,
-        )
+    # 1. `--static-only` on cold repo skips full-suite fallback AND honestly reports PARTIAL!
+    orch = PipelineOrchestrator(config=DiffGuardConfig())
+    static_verdict = await orch.run(
+        RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, static_only=True)
     )
-    assert fast_verdict.impact.fallback_full_run is False
-    assert fast_verdict.impact.selected_tests == ["tests/test_client.py::test_status"]
+    assert static_verdict.impact.fallback_full_run is False
+    assert static_verdict.recall_confidence == "LOW_STATIC_ONLY"
+    assert static_verdict.status == GateStatus.PARTIAL
+    assert static_verdict.impact.selected_tests == ["tests/test_client.py::test_status"]
     assert not CoverageMapIndex.default_cache_path(tmp_path).is_file()
 
-    # 2. Normal Run #1 (cold dirty working tree) updates `.diffguard/index.db` WITHOUT
-    # polluting `coverage_map.json` stamped with HEAD!
-    v1 = await orch.run(
-        RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True)
-    )
+    # 2. Normal dirty run updates `.diffguard/index.db` WITHOUT polluting `coverage_map.json`
+    v1 = await orch.run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True))
     assert v1.impact.fallback_full_run is True
     assert not CoverageMapIndex.default_cache_path(tmp_path).is_file()
     assert (tmp_path / ".diffguard" / "index.db").is_file()
 
-    # 3. Clean committed Run warms `coverage_map.json` + `index_meta['indexed_commit']`,
-    # enabling instant RTS reduction on the next change!
+    # 3. Clean committed run warms `coverage_map.json` + `indexed_commit`
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-m", "commit client change")
-    v_clean = await orch.run(
-        RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD", no_ai=True)
-    )
+    v_clean = await orch.run(RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD"))
     assert v_clean.impact.fallback_full_run is True
     assert CoverageMapIndex.default_cache_path(tmp_path).is_file()
 
-    v2 = await orch.run(
-        RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD", no_ai=True)
-    )
+    v2 = await orch.run(RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD"))
     assert v2.impact.fallback_full_run is False
+    assert v2.recall_confidence == "HIGH_DYNAMIC"
     assert v2.impact.selected_tests == ["tests/test_client.py::test_status"]
     assert v2.status == GateStatus.PASS
 
@@ -300,8 +252,6 @@ def test_working_tree_and_untracked_diff_plus_hunk_line_shift_rts(tmp_path: Path
     cg.build(tmp_path)
     cov_idx = CoverageMapIndex.run_and_build(tmp_path, src_dir="src")
 
-    # Shift beta down by 30 comment lines at top AND insert inside beta without deleting lines,
-    # plus create an untracked Python module without committing!
     shifted_header = "".join(f"# header comment {i}\n" for i in range(30))
     (tmp_path / "src" / "calc.py").write_text(
         shifted_header + "def alpha(x: int) -> int:\n"
@@ -334,185 +284,7 @@ def test_working_tree_and_untracked_diff_plus_hunk_line_shift_rts(tmp_path: Path
     assert "tests/test_calc.py::test_alpha" not in impact.selected_tests
 
 
-def test_docker_container_pool_isolates_concurrent_timeout_from_sibling_worker(
-    tmp_path: Path,
-) -> None:
-    """Killing a timed-out mutant's container must NEVER kill concurrent sibling workers."""
-    (tmp_path / "src").mkdir()
-    c_slow = MagicMock(name="container_slow")
-    c_fast = MagicMock(name="container_fast")
-    c_replacement = MagicMock(name="container_replacement")
-
-    both_started = threading.Event()
-    slow_entered = threading.Event()
-
-    def _slow_exec(cmd: object, workdir: object, environment: object, demux: object) -> MagicMock:
-        slow_entered.set()
-        both_started.wait(timeout=2.0)
-        time.sleep(1.4)
-        return MagicMock(exit_code=137, output=(b"", b"killed"))
-
-    def _fast_exec(
-        cmd: list[str], workdir: object, environment: object, demux: object
-    ) -> MagicMock:
-        slow_entered.wait(timeout=2.0)
-        both_started.set()
-        time.sleep(0.7)
-        junit_arg = next(a for a in cmd if a.startswith("--junitxml="))
-        run_dir_name = junit_arg.split("=", 1)[1].split("/")[3]
-        assert runner._host_out_dir is not None
-        (runner._host_out_dir / run_dir_name / "junit.xml").write_text(
-            '<testsuite><testcase classname="t" name="test_fast"/></testsuite>',
-            encoding="utf-8",
-        )
-        return MagicMock(exit_code=0, output=(b"1 passed\n", b""))
-
-    c_slow.exec_run.side_effect = _slow_exec
-    c_fast.exec_run.side_effect = _fast_exec
-
-    mock_client = MagicMock()
-    mock_client.containers.run.side_effect = [c_slow, c_fast, c_replacement]
-
-    cfg = DiffGuardConfig(sandbox_mode="docker", mutation_workers=2, sandbox_timeout_sec=5)
-    runner = DockerSandboxRunner(tmp_path, cfg, docker_client=mock_client)
-
-    with runner:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            f_slow = pool.submit(runner.run_pytest, ["tests/test_slow.py"], timeout_sec=1)
-            time.sleep(0.05)
-            f_fast = pool.submit(runner.run_pytest, ["tests/test_fast.py"], timeout_sec=5)
-            res_slow = f_slow.result()
-            res_fast = f_fast.result()
-
-    assert res_slow.result.timed_out is True
-    assert res_slow.result.exit_code == 124
-    c_slow.kill.assert_called_once()
-    assert res_fast.result.timed_out is False
-    assert res_fast.result.exit_code == 0
-    assert res_fast.result.passed_count == 1
-    c_fast.kill.assert_not_called()
-
-
-def test_existing_test_merge_and_modification_patch_git_apply(tmp_path: Path) -> None:
-    """Evolving an existing test file preserves human tests and produces a clean git-apply diff."""
-    _git(tmp_path, "init")
-    (tmp_path / "src").mkdir()
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "src" / "pricing.py").write_text(
-        "def calc(x: int) -> int:\n    return x * 2 if x > 0 else 0\n",
-        encoding="utf-8",
-    )
-    existing_test = (
-        '"""Human tests for pricing."""\n'
-        "from src.pricing import calc\n\n\n"
-        "def test_positive() -> None:\n"
-        "    assert calc(4) == 8\n"
-    )
-    test_file = tmp_path / "tests" / "test_pricing.py"
-    test_file.write_text(existing_test, encoding="utf-8")
-
-    resolved_rel = resolve_target_test_path(tmp_path, "src/pricing.py", src_dir="src")
-    assert resolved_rel == "tests/test_pricing.py"
-
-    ai_generated = (
-        "import pytest\n"
-        "from src.pricing import calc\n\n"
-        "def test_positive() -> None:\n"
-        "    assert calc(4) == 999  # attempted overwrite must be ignored!\n\n"
-        "def test_zero_and_negative_boundary() -> None:\n"
-        "    assert calc(0) == 0\n"
-        "    assert calc(-3) == 0\n"
-    )
-    merged = merge_generated_tests_non_destructively(existing_test, ai_generated)
-    assert "assert calc(4) == 8" in merged
-    assert "999" not in merged
-    assert "import pytest" in merged
-    assert "def test_zero_and_negative_boundary() -> None:" in merged
-
-    patch_path = export_test_patch(
-        {"tests/test_pricing.py": merged},
-        tmp_path / "evolve.patch",
-        repo_root=tmp_path,
-    )
-    patch_text = patch_path.read_text(encoding="utf-8")
-    assert "new file mode" not in patch_text
-    assert "--- a/tests/test_pricing.py" in patch_text
-    assert "+++ b/tests/test_pricing.py" in patch_text
-
-    _git(tmp_path, "apply", "--check", str(patch_path))
-    _git(tmp_path, "apply", str(patch_path))
-    applied_disk = test_file.read_text(encoding="utf-8")
-    assert "assert calc(4) == 8" in applied_disk
-    assert "def test_zero_and_negative_boundary" in applied_disk
-
-
-@pytest.mark.asyncio
-async def test_behavioral_delta_oracle_regenerates_on_intentional_bugfix_pr(
-    tmp_path: Path,
-) -> None:
-    """Intentional PR behavior change must NOT hard-fail when Tier-1 asserts old behavior."""
-    (tmp_path / "src").mkdir()
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "src" / "tax.py").write_text(
-        "def tax(x: int) -> int:\n    return x * 3\n",
-        encoding="utf-8",
-    )
-
-    obsolete_draft = json.dumps(
-        {
-            "test_code": "from src.tax import tax\ndef test_tax():\n    assert tax(5) == 10\n",
-            "explanation": "mistakenly asserted old 2x formula",
-        }
-    )
-    tier2_delta_review = json.dumps(
-        {
-            "likely_source_bug": False,
-            "confidence": 0.92,
-            "analysis": (
-                "PR diff intentionally changed multiplier from 2 to 3; "
-                "test asserted obsolete pre-PR behavior."
-            ),
-        }
-    )
-    corrected_regen = json.dumps(
-        {
-            "test_code": "from src.tax import tax\ndef test_tax():\n    assert tax(5) == 15\n",
-            "explanation": "asserts new intentional 3x formula",
-        }
-    )
-
-    cfg = DiffGuardConfig(
-        sandbox_mode="local",
-        tier1_model="deepseek-chat",
-        tier2_model="deepseek-reasoner",
-        max_regen_after_dismiss=1,
-    )
-    llm = _ScriptedLLM([obsolete_draft, tier2_delta_review, corrected_regen])
-    agent = ControlledHealingAgent(router=ModelRouter(llm, cfg), config=cfg)
-
-    ctx = ContextBundle(
-        file_path="src/tax.py",
-        p0_diff_and_targets="-    return x * 2\n+    return x * 3",
-        p1_callee_signatures="",
-        p2_style_examples="",
-        prompt_text="Diff:\n-    return x * 2\n+    return x * 3",
-    )
-    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
-        outcome = await agent.generate_and_heal(
-            context=ctx,
-            test_file_path="tests/test_tax.py",
-            sandbox=sandbox,
-            base_file_overrides={"src/tax.py": "def tax(x: int) -> int:\n    return x * 2\n"},
-        )
-
-    assert outcome.accepted is True
-    assert outcome.suspected_bugs == []
-    assert any(t.state == "ORACLE_DISMISSED" for t in outcome.traces)
-    assert any(t.state == "REGENERATE_AFTER_DISMISS" for t in outcome.traces)
-    assert llm.calls == ["deepseek-chat", "deepseek-reasoner", "deepseek-chat"]
-
-
-def test_stratified_mutant_sampling_and_dynamic_model_pricing() -> None:
+def test_stratified_mutant_sampling() -> None:
     gen = MutantGenerator(include_v15=True)
     src_a = "\n".join(
         [
@@ -532,24 +304,46 @@ def test_stratified_mutant_sampling_and_dynamic_model_pricing() -> None:
     assert len(sampled) == 4
     assert {m.mutant.file_path for m in sampled} == {"src/file_a.py", "src/file_b.py"}
 
-    cfg = DiffGuardConfig(tier1_model="deepseek-chat", tier2_model="deepseek-reasoner")
-    ds_chat_cost = estimate_cost_usd("deepseek-chat", 100_000, 10_000, cfg)
-    ds_r1_cost = estimate_cost_usd("deepseek-reasoner", 100_000, 10_000, cfg)
-    ds_cached_cost = estimate_cost_usd(
-        "deepseek-chat", 100_000, 10_000, cfg, cached_prompt_tokens=80_000
+
+def test_extract_test_exemplars_strips_context_suffix_and_reads_fixtures(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_sample.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('val', [1, 2])\n"
+        "def test_param(tmp_path, val):\n"
+        "    assert val > 0\n\n"
+        "async def test_async_case(client):\n"
+        "    assert client is not None\n",
+        encoding="utf-8",
     )
-    assert ds_chat_cost == pytest.approx(0.038, rel=1e-3)
-    assert ds_r1_cost == pytest.approx(0.0769, rel=1e-3)
-    assert ds_cached_cost < ds_chat_cost
+    exemplars = extract_test_exemplars(
+        tmp_path,
+        [
+            "tests/test_sample.py::test_param[1]|run",
+            "tests/test_sample.py::test_async_case|setup",
+            "tests/test_sample.py::test_param[1]|teardown",
+        ],
+    )
+    assert len(exemplars) == 2
+    assert exemplars[0]["test_node_id"] == "tests/test_sample.py::test_param[1]"
+    assert exemplars[0]["fixtures"] == ["tmp_path"]
+    assert exemplars[0]["start_line"] == 4
+    assert exemplars[0]["is_async"] is False
+    assert exemplars[1]["test_node_id"] == "tests/test_sample.py::test_async_case"
+    assert exemplars[1]["fixtures"] == ["client"]
+    assert exemplars[1]["is_async"] is True
 
 
-def test_init_onboarding_mcp_stdio_and_cli_agent_formats(tmp_path: Path) -> None:
-    """Verify `diffguard init --pre-push`, `diffguard mcp`, `check -f agent`, and `select --raw`."""
+@pytest.mark.asyncio
+async def test_init_onboarding_cli_agent_and_official_mcp_sdk_roundtrip(tmp_path: Path) -> None:
+    """Verify `diffguard init`, `check --static-only -f agent`, and official mcp SDK server."""
+    from mcp.client.session import ClientSession
+    from mcp.shared.memory import create_client_server_memory_streams
+
     _git(tmp_path, "init")
     _git(tmp_path, "config", "user.email", "dev@example.com")
     _git(tmp_path, "config", "user.name", "Dev")
 
-    # Pre-populate `.mcp.json` with another MCP server to prove non-destructive merge
     (tmp_path / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"existing": {"command": "node", "args": ["s.js"]}}}),
         encoding="utf-8",
@@ -571,16 +365,6 @@ def test_init_onboarding_mcp_stdio_and_cli_agent_formats(tmp_path: Path) -> None
     assert (tmp_path / ".git" / "hooks" / "pre-push").is_file()
     assert ".diffguard/" in (tmp_path / ".gitignore").read_text(encoding="utf-8")
 
-    no_agy = tmp_path / "no_agy"
-    no_agy.mkdir()
-    no_agy_res = CliRunner().invoke(
-        cli_app,
-        ["init", "--repo", str(no_agy), "--no-antigravity"],
-    )
-    assert no_agy_res.exit_code == 0
-    assert (no_agy / ".mcp.json").is_file()
-    assert not (no_agy / ".agents" / "rules" / "diffguard.md").exists()
-
     (tmp_path / "src").mkdir()
     (tmp_path / "tests").mkdir()
     (tmp_path / "src" / "quota.py").write_text(
@@ -594,128 +378,164 @@ def test_init_onboarding_mcp_stdio_and_cli_agent_formats(tmp_path: Path) -> None
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-m", "initial")
 
-    # Uncommitted edit introducing untested `<=` boundary
     (tmp_path / "src" / "quota.py").write_text(
         "def allow(used: int, limit: int) -> bool:\n    return used <= limit\n",
         encoding="utf-8",
     )
 
-    # 1. `diffguard select --working-tree --fast --raw` outputs bare pytest node IDs
     raw_sel = CliRunner().invoke(
         cli_app,
-        ["select", "--repo", str(tmp_path), "--working-tree", "--fast", "--raw"],
+        ["select", "--repo", str(tmp_path), "--working-tree", "--static-only", "--raw"],
     )
     assert raw_sel.exit_code == 0
     assert raw_sel.stdout.strip() == "tests/test_quota.py::test_allow_basic"
 
-    # 2. `diffguard check --fast --format agent` emits compact Coding-Agent instructions
-    agent_out = CliRunner().invoke(
-        cli_app,
-        ["check", "--repo", str(tmp_path), "--fast", "--format", "agent", "--max-mutants", "5"],
+    agent_out = await anyio.to_thread.run_sync(
+        lambda: CliRunner().invoke(
+            cli_app,
+            [
+                "check",
+                "--repo",
+                str(tmp_path),
+                "--static-only",
+                "--format",
+                "agent",
+                "--max-mutants",
+                "5",
+            ],
+        )
     )
     assert agent_out.exit_code == 0
+    assert "DIFFGUARD_STATUS: PARTIAL" in agent_out.stdout
+    assert "RECALL_CONFIDENCE: LOW_STATIC_ONLY" in agent_out.stdout
     assert "SURVIVED_MUTANTS:" in agent_out.stdout
     assert "tests/test_quota.py" in agent_out.stdout
     assert "KILL_HINT:" in agent_out.stdout
 
-    # 3. MCP server stdio JSON-RPC round-trip
-    requests = [
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": "2024-11-05"},
-        },
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "diffguard_check_diff",
-                "arguments": {
-                    "repo_path": str(tmp_path),
-                    "working_tree": True,
-                    "fast": True,
-                    "max_mutants": 5,
-                },
-            },
-        },
-    ]
-    in_buf = io.BytesIO("".join(json.dumps(r) + "\n" for r in requests).encode("utf-8"))
-    out_buf = io.BytesIO()
-    run_mcp_stdio_server(
-        repo_path=tmp_path,
-        config=DiffGuardConfig(sandbox_mode="local"),
-        in_stream=in_buf,
-        out_stream=out_buf,
-    )
-    responses = [
-        json.loads(line.decode("utf-8")) for line in out_buf.getvalue().splitlines() if line.strip()
-    ]
-    assert [r["id"] for r in responses] == [1, 2]
-    check_payload = responses[1]["result"]["structuredContent"]
-    assert check_payload["mutation"]["survived"] >= 1
+    # Official mcp Python SDK in-memory round-trip with dynamic version & progress events
+    server = build_official_mcp_server(repo_path=tmp_path, config=DiffGuardConfig())
+    progress_events: list[tuple[float, float | None, str | None]] = []
+
+    async with create_client_server_memory_streams() as (
+        (client_read, client_write),
+        (server_read, server_write),
+    ):
+
+        async def _run_server() -> None:
+            await server.run(
+                server_read,
+                server_write,
+                server.create_initialization_options(),
+            )
+
+        async def _run_client() -> None:
+            async with ClientSession(client_read, client_write) as session:
+                init_info = await session.initialize()
+                expected_ver = importlib.metadata.version("diffguard")
+                assert init_info.server_info.version == expected_ver
+
+                listed = await session.list_tools()
+                names = {t.name for t in listed.tools}
+                assert {
+                    "diffguard_mutation_hints",
+                    "diffguard_select_tests",
+                    "diffguard_check_diff",
+                    "diffguard_index_repo",
+                } <= names
+
+                async def _on_prog(
+                    progress: float, total: float | None, message: str | None
+                ) -> None:
+                    progress_events.append((progress, total, message))
+
+                call_res = await session.call_tool(
+                    "diffguard_check_diff",
+                    arguments={
+                        "repo_path": str(tmp_path),
+                        "working_tree": True,
+                        "static_only": True,
+                        "max_mutants": 5,
+                    },
+                    progress_callback=_on_prog,
+                )
+                assert call_res.is_error is False
+                payload = call_res.structured_content
+                assert payload is not None
+                assert payload["gate_status"] == "PARTIAL"
+                assert payload["recall_confidence"] == "LOW_STATIC_ONLY"
+                assert payload["mutation"]["survived"] >= 1
+                assert payload["exemplars"]
+                assert all("|run" not in e["test_node_id"] for e in payload["exemplars"])
+                assert progress_events
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_server)
+            await _run_client()
+            tg.cancel_scope.cancel()
+
+    assert resolve_target_python(tmp_path, configured_python="custom_py") == "custom_py"
     assert MutantStatus.SURVIVED.value == "survived"
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_apply_changes_in_place_and_target_python_resolution(
+async def test_mcp_check_diff_enforces_time_budget_truncation(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """When time_budget_sec expires mid-run, MCP returns truncated=True gracefully."""
+    import diffguard.mutation.runner as mut_runner_mod
+
     _git(tmp_path, "init")
     _git(tmp_path, "config", "user.email", "dev@example.com")
     _git(tmp_path, "config", "user.name", "Dev")
-
     (tmp_path / "src").mkdir()
     (tmp_path / "tests").mkdir()
-    (tmp_path / "src" / "util.py").write_text(
-        "def sign(n: int) -> int:\n    if n > 0:\n        return 1\n    return -1\n",
-        encoding="utf-8",
+    (tmp_path / "src" / "m.py").write_text(
+        "def calc(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8"
     )
-    (tmp_path / "tests" / "test_util.py").write_text(
-        "from src.util import sign\n\ndef test_pos():\n    assert sign(5) == 1\n",
+    (tmp_path / "tests" / "test_m.py").write_text(
+        "from src.m import calc\ndef test_calc():\n    assert calc(1, 2) == 3\n",
         encoding="utf-8",
     )
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-m", "base")
-
-    (tmp_path / "src" / "util.py").write_text(
-        "def sign(n: int) -> int:\n"
-        "    if n > 0:\n        return 1\n"
-        "    if n == 0:\n        return 0\n"
-        "    return -1\n",
+    (tmp_path / "src" / "m.py").write_text(
+        "def calc(a: int, b: int) -> int:\n"
+        "    if a > 0 and b > 0:\n"
+        "        return a + b\n"
+        "    if a < 0 or b < 0:\n"
+        "        return a - b\n"
+        "    return 0\n",
         encoding="utf-8",
     )
 
-    ai_addition = json.dumps(
-        {
-            "test_code": (
-                "from src.util import sign\n\n"
-                "def test_zero_and_neg():\n"
-                "    assert sign(0) == 0\n"
-                "    assert sign(-2) == -1\n"
-            ),
-            "explanation": "covers zero and negative branches",
-        }
-    )
-    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
-    orch = PipelineOrchestrator(config=cfg, llm_client=_ScriptedLLM([ai_addition]))
-    verdict = await orch.run(
-        RunConfig(
-            repo_path=tmp_path,
-            base_ref="HEAD",
-            working_tree=True,
-            apply_changes=True,
-        )
-    )
+    orig_run_async = mut_runner_mod.MutantRunner.run_async
 
-    assert verdict.status == GateStatus.PASS
-    assert verdict.applied_test_files == ["tests/test_util.py"]
-    updated_test = (tmp_path / "tests" / "test_util.py").read_text(encoding="utf-8")
-    assert "def test_pos():" in updated_test
-    assert "def test_zero_and_neg():" in updated_test
-    assert resolve_target_python(tmp_path, configured_python="custom_py") == "custom_py"
+    async def _slow_run_async(self, *args, **kwargs):
+        return await orig_run_async(
+            self,
+            *args,
+            **{**kwargs, "time_budget_sec": 0.001},
+        )
+
+    monkeypatch.setattr(mut_runner_mod.MutantRunner, "run_async", _slow_run_async)
+    # Wait briefly by setting a negative deadline via a monkeypatched monotonic only during mutation
+    server = DiffGuardMCPServer(
+        default_repo_path=tmp_path,
+        config=DiffGuardConfig(mutation_workers=1),
+    )
+    payload = await server.call_tool_async(
+        "diffguard_check_diff",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "static_only": True,
+            "max_mutants": 6,
+            "time_budget_sec": 1,
+        },
+    )
+    assert payload["truncated"] is True
+    assert payload["gate_status"] in ("PARTIAL", "WARN", "FAIL")
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -768,7 +588,7 @@ def test_zero_copy_hook_sentinel_chainload_and_auto_copy_fallback(
         f"{downstream_dir}{os.pathsep}{existing_pp}" if existing_pp else str(downstream_dir),
     )
 
-    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    cfg = DiffGuardConfig(src_dir="src")
     mutated = "def inc(x: int) -> int:\n    return x - 1\n"
     with LocalSandboxRunner(repo, cfg) as sandbox:
         hit_out = sandbox.run_pytest(
@@ -780,8 +600,6 @@ def test_zero_copy_hook_sentinel_chainload_and_auto_copy_fallback(
         assert chain_marker.read_text(encoding="utf-8") == "ok"
         assert sandbox.hook_fallback_count == 0
 
-        # Test never imports `src/mathx.py` -> sentinel unhit -> reported as hook_hit=False
-        # (never silently treated as SURVIVED) unless fallback_worktree=True is enabled.
         miss_out = sandbox.run_pytest(
             tests=["tests/test_noop.py::test_noop"],
             file_overrides={"src/mathx.py": mutated},
@@ -791,7 +609,7 @@ def test_zero_copy_hook_sentinel_chainload_and_auto_copy_fallback(
         assert miss_out.hook_fallback_used is False
         assert sandbox.hook_fallback_count == 0
 
-    fb_cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src", fallback_worktree=True)
+    fb_cfg = DiffGuardConfig(src_dir="src", fallback_worktree=True)
     with LocalSandboxRunner(repo, fb_cfg) as fb_sandbox:
         fb_out = fb_sandbox.run_pytest(
             tests=["tests/test_noop.py::test_noop"],
@@ -828,7 +646,7 @@ def test_local_sandbox_timeout_kills_descendant_process_tree(tmp_path: Path) -> 
         encoding="utf-8",
     )
 
-    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_timeout_sec=2)
+    cfg = DiffGuardConfig(sandbox_timeout_sec=2)
     with LocalSandboxRunner(repo, cfg) as sandbox:
         out = sandbox.run_pytest(tests=["tests/test_hang.py::test_spawn_and_hang"], timeout_sec=2)
 
@@ -907,56 +725,46 @@ async def test_non_py_changes_visibility_warning_and_na_scores(tmp_path: Path) -
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-m", "base")
 
-    # 1. Pure docs change -> PASS, no untracked_non_py warning, honest N/A coverage & mutation
     (tmp_path / "README.md").write_text("# Demo\nUpdated docs.\n", encoding="utf-8")
-    doc_verdict = await PipelineOrchestrator(
-        config=DiffGuardConfig(sandbox_mode="local", src_dir="src")
-    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True))
+    doc_verdict = await PipelineOrchestrator(config=DiffGuardConfig(src_dir="src")).run(
+        RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True)
+    )
     assert doc_verdict.status == GateStatus.PASS
     assert doc_verdict.untracked_non_py_files == []
     assert doc_verdict.incremental_line_coverage is None
     assert "N/A" in render_markdown_report(doc_verdict)
 
-    # 2. Pure schema.sql untracked change -> WARN + UNTRACKED_NON_PY_CHANGES + N/A scores
     (tmp_path / "schema.sql").write_text("CREATE TABLE users(id INT);\n", encoding="utf-8")
-    sql_verdict = await PipelineOrchestrator(
-        config=DiffGuardConfig(sandbox_mode="local", src_dir="src")
-    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True))
+    sql_verdict = await PipelineOrchestrator(config=DiffGuardConfig(src_dir="src")).run(
+        RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True)
+    )
     assert sql_verdict.status == GateStatus.WARN
     assert sql_verdict.untracked_non_py_files == ["schema.sql"]
     assert sql_verdict.incremental_line_coverage is None
     assert any("UNTRACKED_NON_PY_CHANGES" in r for r in sql_verdict.summary_reasons)
     assert "UNTRACKED_NON_PY_CHANGES" in render_markdown_report(sql_verdict)
 
-    # 3. With critical_file_globs=['**/*.sql'], `schema.sql` escalates to fallback_full_run
     crit_verdict = await PipelineOrchestrator(
-        config=DiffGuardConfig(
-            sandbox_mode="local",
-            src_dir="src",
-            critical_file_globs=["**/*.sql"],
-        )
-    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True))
+        config=DiffGuardConfig(src_dir="src", critical_file_globs=["**/*.sql"])
+    ).run(RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True))
     assert crit_verdict.impact.fallback_full_run is True
     assert crit_verdict.untracked_non_py_files == []
 
-    # 4. Mixed PR (`src/app.py` + `schema.sql`) still warns about untracked non-.py file
     (tmp_path / "src" / "app.py").write_text("def ok() -> int:\n    return 2\n", encoding="utf-8")
     (tmp_path / "tests" / "test_app.py").write_text(
         "from src.app import ok\n\ndef test_ok():\n    assert ok() == 2\n",
         encoding="utf-8",
     )
-    mixed_verdict = await PipelineOrchestrator(
-        config=DiffGuardConfig(sandbox_mode="local", src_dir="src")
-    ).run(
+    mixed_verdict = await PipelineOrchestrator(config=DiffGuardConfig(src_dir="src")).run(
         RunConfig(
             repo_path=tmp_path,
             base_ref="HEAD",
             working_tree=True,
-            fast_static_only=True,
-            no_ai=True,
+            static_only=True,
         )
     )
     assert mixed_verdict.untracked_non_py_files == ["schema.sql"]
+    assert mixed_verdict.status == GateStatus.PARTIAL
     assert any("UNTRACKED_NON_PY_CHANGES" in r for r in mixed_verdict.summary_reasons)
 
 

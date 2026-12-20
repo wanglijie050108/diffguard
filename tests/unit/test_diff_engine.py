@@ -141,3 +141,31 @@ def test_parse_repo_diff_detects_rename_old_path(tmp_path: Path) -> None:
     assert len(diffs) == 1
     assert diffs[0].old_path == "src/old_mod.py"
     assert diffs[0].file_path == "src/new_mod.py"
+
+
+def test_diff_context_identifies_pure_deletions(tmp_path: Path) -> None:
+    from diffguard.diff_engine import DiffContext
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    _git("init")
+    _git("config", "user.email", "t@e.com")
+    _git("config", "user.name", "T")
+    (tmp_path / "src").mkdir()
+    mod = tmp_path / "src" / "rules.py"
+    mod.write_text(
+        "def check(x: int) -> bool:\n    if x < 0:\n        return False\n    return True\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "base")
+
+    # Pure deletion: remove lines 2-3 with zero added lines
+    mod.write_text("def check(x: int) -> bool:\n    return True\n", encoding="utf-8")
+    ctx = DiffContext.build(tmp_path, base_ref="HEAD", working_tree=True)
+    assert ctx.src_dir == "src"
+    assert len(ctx.pure_deletion_files) == 1
+    assert ctx.pure_deletion_files[0].file_path == "src/rules.py"
+    assert ctx.pure_deletion_files[0].deleted_lines == [2, 3]
+    assert ctx.pure_deletion_files[0].added_lines == []

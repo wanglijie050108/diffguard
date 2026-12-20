@@ -211,8 +211,7 @@ def _is_type_checking_guard_node(node: tree_sitter.Node, source_bytes: bytes) ->
     if cond.type == "attribute":
         attr = cond.child_by_field_name("attribute")
         return (
-            attr is not None
-            and source_bytes[attr.start_byte : attr.end_byte] == b"TYPE_CHECKING"
+            attr is not None and source_bytes[attr.start_byte : attr.end_byte] == b"TYPE_CHECKING"
         )
     return False
 
@@ -623,9 +622,8 @@ class BranchConstantFlip(BaseMutationOperator):
             orig_cond_text = _decode(orig_cond_bytes)
             start_ln, _ = _node_line_range(node)
             _, end_ln = _node_line_range(cond)
-            unreachable_else = (
-                parent_if.type == "if_statement"
-                and _has_unreachable_else(parent_if, source_bytes)
+            unreachable_else = parent_if.type == "if_statement" and _has_unreachable_else(
+                parent_if, source_bytes
             )
 
             for const_val in (True, False):
@@ -719,10 +717,7 @@ def _is_deduped_boundary_literal(node: tree_sitter.Node, raw_bytes: bytes) -> bo
         parent = parent.parent
     if parent is None or parent.type != "comparison_operator":
         return False
-    return any(
-        op.type in ("<", "<=", ">", ">=")
-        for op in _comparison_operator_nodes(parent)
-    )
+    return any(op.type in ("<", "<=", ">", ">=") for op in _comparison_operator_nodes(parent))
 
 
 def _is_tuning_constant_context(node: tree_sitter.Node, source_bytes: bytes) -> bool:

@@ -1,19 +1,21 @@
-"""Zero-bloat MCP (Model Context Protocol) stdio server for Claude Code, Cursor & Antigravity.
+"""Async lazy-loaded MCP server built on the official `mcp` Python SDK.
 
-Turns DiffGuard into a deterministic test-selection, incremental-coverage, and Diff-level
-AST mutation verification engine that local Coding Agents can invoke before/after writing tests.
+CRITICAL: Do NOT import `mcp` or `starlette` at module top level so CLI cold start stays fast.
+The SDK is imported exclusively inside `build_official_mcp_server()` and `run_mcp_stdio_server()`.
 """
 
+import ast
 import asyncio
 import json
 import logging
 import sys
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
+from diffguard import get_diffguard_version
 from diffguard.config import DiffGuardConfig
-from diffguard.diff_engine.git_parser import parse_diff_text, run_git_diff
-from diffguard.diff_engine.symbol_locator import enrich_file_diffs
+from diffguard.diff_engine.context import DiffContext
 from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.impact.coverage_map import CoverageMapIndex
 from diffguard.impact.selector import ImpactSelector
@@ -21,10 +23,14 @@ from diffguard.models.diff import ChangeType
 from diffguard.models.pipeline import RunConfig
 from diffguard.mutation.generator import MutantGenerator, select_stratified_mutants
 from diffguard.pipeline.orchestrator import PipelineOrchestrator
-from diffguard.utils import detect_repo_src_dir, resolve_target_test_path
+from diffguard.utils import (
+    clean_coverage_context_test_id,
+    detect_repo_src_dir,
+    normalize_repo_path,
+    resolve_target_test_path,
+)
 
-SUPPORTED_MCP_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
-DEFAULT_MCP_VERSION = "2024-11-05"
+ProgressCallback = Callable[[int, int, str], Awaitable[None]]
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -32,9 +38,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "diffguard_mutation_hints",
             "description": (
-                "Fast (<200ms, no pytest execution) static AST inspection of current git changes. "
+                "Fast (<150ms, no pytest execution) static tree-sitter inspection of git changes. "
                 "Returns changed symbols, target existing test files to edit, and Diff-level "
-                "AST boundary mutation points with actionable `kill_hint` assertions to write."
+                "AST boundary mutation points with actionable `kill_hint` assertions."
             ),
             "inputSchema": {
                 "type": "object",
@@ -75,7 +81,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "diffguard_select_tests",
             "description": (
                 "Run Hybrid Dynamic + Static Regression Test Selection (RTS) on git changes "
-                "using hunk-aligned base coverage + import-scoped call-graph reverse BFS."
+                "using content-addressed coverage + SQLite call-graph reverse BFS."
             ),
             "inputSchema": {
                 "type": "object",
@@ -85,10 +91,18 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "head_ref": {"type": "string", "default": "HEAD"},
                     "working_tree": {"type": "boolean", "default": True},
                     "staged": {"type": "boolean", "default": False},
+                    "static_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Skip full-suite fallback when coverage cache is missing "
+                            "(returns recall_confidence='LOW_STATIC_ONLY')."
+                        ),
+                    },
                     "fast": {
                         "type": "boolean",
                         "default": False,
-                        "description": "Skip full-suite fallback when coverage cache is missing.",
+                        "description": "Deprecated alias for `static_only`.",
                     },
                 },
             },
@@ -98,8 +112,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "Deterministic zero-LLM verification gate for local Coding Agents: runs impacted "
                 "pytest subset, computes incremental line/branch coverage, and executes stratified "
-                "Diff-level AST mutation testing. Returns uncovered lines and surviving mutants "
-                "with `kill_hint` guidance so you can strengthen assertions in existing test files."
+                "Diff-level AST mutation testing with `audit-ro` isolation and progress events."
             ),
             "inputSchema": {
                 "type": "object",
@@ -109,22 +122,35 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "head_ref": {"type": "string", "default": "HEAD"},
                     "working_tree": {"type": "boolean", "default": True},
                     "staged": {"type": "boolean", "default": False},
+                    "static_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Skip full-suite fallback when coverage cache is missing "
+                            "(returns verdict PARTIAL and recall_confidence='LOW_STATIC_ONLY')."
+                        ),
+                    },
                     "fast": {
                         "type": "boolean",
                         "default": False,
-                        "description": "Skip full-suite fallback when coverage cache is missing.",
+                        "description": "Deprecated alias for `static_only`.",
                     },
                     "max_mutants": {
                         "type": "integer",
                         "default": 12,
                         "description": "Max stratified mutants to evaluate (0 = unlimited).",
                     },
+                    "time_budget_sec": {
+                        "type": "number",
+                        "default": 20,
+                        "description": "Wall-clock budget in seconds before graceful truncation.",
+                    },
                     "skip_unsafe_local": {
                         "type": "boolean",
                         "default": True,
                         "description": (
                             "Skip mutating functions containing high-risk destructive calls "
-                            "(`shutil.rmtree`, `os.system`, destructive SQL) in local mode."
+                            "in local sandbox mode."
                         ),
                     },
                 },
@@ -133,8 +159,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "diffguard_index_repo",
             "description": (
-                "Build or refresh `.diffguard/cache/` (static call graph + per-test dynamic "
-                "coverage map via `pytest --cov-context=test`) for fast, accurate test selection."
+                "Build or refresh `.diffguard/index.db` (SQLite call graph) and per-test "
+                "dynamic coverage map via `pytest --cov-context=test`."
             ),
             "inputSchema": {
                 "type": "object",
@@ -148,8 +174,128 @@ def _tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
+def _extract_parametrize_names(decorators: list[ast.expr]) -> set[str]:
+    names: set[str] = set()
+    for dec in decorators:
+        if not isinstance(dec, ast.Call):
+            continue
+        func_name = ""
+        if isinstance(dec.func, ast.Attribute):
+            func_name = dec.func.attr
+        elif isinstance(dec.func, ast.Name):
+            func_name = dec.func.id
+        if func_name != "parametrize" or not dec.args:
+            continue
+        arg0 = dec.args[0]
+        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+            for part in arg0.value.split(","):
+                clean = part.strip()
+                if clean:
+                    names.add(clean)
+        elif isinstance(arg0, (ast.List, ast.Tuple)):
+            for elt in arg0.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    names.add(elt.value.strip())
+    return names
+
+
+def _find_test_node_meta(
+    tree: ast.Module,
+    class_name: str | None,
+    func_name: str,
+) -> dict[str, Any] | None:
+    nodes: list[ast.stmt] = tree.body
+    if class_name is not None:
+        target_cls: ast.ClassDef | None = None
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef) and stmt.name == class_name:
+                target_cls = stmt
+                break
+        if target_cls is None:
+            return None
+        nodes = target_cls.body
+
+    for stmt in nodes:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == func_name:
+            param_names = _extract_parametrize_names(stmt.decorator_list)
+            raw_args = [
+                a.arg
+                for a in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)
+                if a.arg not in ("self", "cls")
+            ]
+            fixtures = [a for a in raw_args if a not in param_names]
+            return {
+                "start_line": int(stmt.lineno),
+                "end_line": int(stmt.end_lineno or stmt.lineno),
+                "fixtures": fixtures,
+                "is_async": isinstance(stmt, ast.AsyncFunctionDef),
+            }
+    return None
+
+
+def extract_test_exemplars(
+    repo_path: Path,
+    raw_test_ids: Iterable[str],
+    max_exemplars: int = 5,
+) -> list[dict[str, Any]]:
+    """Return normalized test exemplars (stripping `|run`/`|setup`/`|teardown` suffixes)."""
+    resolved = repo_path.resolve()
+    ast_cache: dict[str, ast.Module | None] = {}
+    seen_ids: set[str] = set()
+    exemplars: list[dict[str, Any]] = []
+
+    for raw_id in raw_test_ids:
+        if len(exemplars) >= max_exemplars:
+            break
+        cleaned = clean_coverage_context_test_id(raw_id)
+        if cleaned is None:
+            raw_strip = str(raw_id).strip()
+            if "::" in raw_strip:
+                cleaned = raw_strip
+            else:
+                continue
+        if cleaned in seen_ids:
+            continue
+        seen_ids.add(cleaned)
+
+        parts = cleaned.split("::")
+        rel_file = normalize_repo_path(parts[0])
+        qual_parts = [p.split("[", 1)[0] for p in parts[1:] if p]
+        if not qual_parts:
+            continue
+        class_name = qual_parts[-2] if len(qual_parts) >= 2 else None
+        func_name = qual_parts[-1]
+
+        if rel_file not in ast_cache:
+            abs_file = resolved / rel_file
+            if abs_file.is_file():
+                try:
+                    ast_cache[rel_file] = ast.parse(
+                        abs_file.read_text(encoding="utf-8", errors="replace"),
+                        filename=rel_file,
+                    )
+                except (OSError, SyntaxError):
+                    ast_cache[rel_file] = None
+            else:
+                ast_cache[rel_file] = None
+
+        tree = ast_cache[rel_file]
+        meta = _find_test_node_meta(tree, class_name, func_name) if tree is not None else None
+        exemplars.append(
+            {
+                "test_node_id": cleaned,
+                "file_path": rel_file,
+                "start_line": meta["start_line"] if meta else None,
+                "end_line": meta["end_line"] if meta else None,
+                "fixtures": meta["fixtures"] if meta else [],
+                "is_async": meta["is_async"] if meta else False,
+            }
+        )
+    return exemplars
+
+
 class DiffGuardMCPServer:
-    """In-process & stdio JSON-RPC 2.0 MCP server wrapping deterministic DiffGuard engines."""
+    """Async deterministic DiffGuard tool dispatcher shared by CLI & official MCP Server."""
 
     def __init__(
         self,
@@ -163,45 +309,60 @@ class DiffGuardMCPServer:
         raw = str(args.get("repo_path") or "").strip()
         return Path(raw).resolve() if raw else self.default_repo_path
 
-    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        args = arguments or {}
-        if name == "diffguard_mutation_hints":
-            return self._tool_mutation_hints(args)
-        if name == "diffguard_select_tests":
-            return self._tool_select_tests(args)
-        if name == "diffguard_check_diff":
-            return self._tool_check_diff(args)
-        if name == "diffguard_index_repo":
-            return self._tool_index_repo(args)
-        raise ValueError(f"Unknown MCP tool: {name}")
-
-    def _tool_mutation_hints(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _build_diff_context(self, args: dict[str, Any]) -> DiffContext:
         repo = self._resolve_repo(args)
         working_tree = bool(args.get("working_tree", True))
         staged = bool(args.get("staged", False))
         base_ref = str(args.get("base_ref") or ("HEAD" if (working_tree or staged) else "HEAD~1"))
         head_ref = str(args.get("head_ref") or "HEAD")
-        max_mutants = int(args.get("max_mutants", 25))
-
-        raw_diff = run_git_diff(
+        return DiffContext.build(
             repo,
-            base=base_ref,
-            head=head_ref,
+            base_ref=base_ref,
+            head_ref=head_ref,
             working_tree=working_tree,
             staged=staged,
+            configured_src_dir=self.config.src_dir,
+            critical_file_globs=self.config.critical_file_globs,
         )
-        file_diffs = enrich_file_diffs(repo, parse_diff_text(raw_diff))
+
+    async def call_tool_async(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        progress_callback: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        args = arguments or {}
+        if name == "diffguard_mutation_hints":
+            return await asyncio.to_thread(self._tool_mutation_hints, args)
+        if name == "diffguard_select_tests":
+            return await asyncio.to_thread(self._tool_select_tests, args)
+        if name == "diffguard_check_diff":
+            return await self._tool_check_diff_async(args, progress_callback=progress_callback)
+        if name == "diffguard_index_repo":
+            return await asyncio.to_thread(self._tool_index_repo, args)
+        raise ValueError(f"Unknown MCP tool: {name}")
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Synchronous convenience wrapper for non-async tests/callers."""
+        return asyncio.run(self.call_tool_async(name, arguments))
+
+    def _tool_mutation_hints(self, args: dict[str, Any]) -> dict[str, Any]:
+        ctx = self._build_diff_context(args)
+        repo = ctx.repo_path
+        max_mutants = int(args.get("max_mutants", 25))
         source_diffs = [
-            fd for fd in file_diffs if not fd.is_test_file and fd.change_type != ChangeType.DELETED
+            fd
+            for fd in ctx.file_diffs
+            if not fd.is_test_file and fd.change_type != ChangeType.DELETED
         ]
 
         gen = MutantGenerator(include_v15=self.config.mutation_include_v15)
-        all_mutants, skipped_eq = gen.generate_for_diffs(repo, file_diffs)
+        all_mutants, skipped_eq = gen.generate_for_diffs(repo, ctx.file_diffs)
         sampled = select_stratified_mutants(all_mutants, max_mutants)
 
-        eff_src_dir = detect_repo_src_dir(repo, self.config.src_dir)
         target_test_files = {
-            fd.file_path: resolve_target_test_path(repo, fd.file_path, eff_src_dir)
+            fd.file_path: resolve_target_test_path(repo, fd.file_path, ctx.src_dir)
             for fd in source_diffs
             if fd.file_path.endswith(".py")
         }
@@ -213,6 +374,7 @@ class DiffGuardMCPServer:
                     "file_path": fd.file_path,
                     "change_type": fd.change_type.value,
                     "added_lines": fd.added_lines,
+                    "deleted_lines": fd.deleted_lines,
                     "changed_symbols": [s.symbol_name for s in fd.changed_symbols],
                     "recommended_test_file": target_test_files.get(fd.file_path),
                     "test_file_exists": (
@@ -230,6 +392,7 @@ class DiffGuardMCPServer:
                     "mutant_id": gm.mutant.mutant_id,
                     "file_path": gm.mutant.file_path,
                     "line_no": gm.mutant.line_no,
+                    "end_line": gm.mutant.end_line,
                     "operator": gm.mutant.operator_name,
                     "original_code": gm.mutant.original_code,
                     "mutated_code": gm.mutant.mutated_code,
@@ -240,20 +403,9 @@ class DiffGuardMCPServer:
         }
 
     def _tool_select_tests(self, args: dict[str, Any]) -> dict[str, Any]:
-        repo = self._resolve_repo(args)
-        working_tree = bool(args.get("working_tree", True))
-        staged = bool(args.get("staged", False))
-        base_ref = str(args.get("base_ref") or ("HEAD" if (working_tree or staged) else "HEAD~1"))
-        head_ref = str(args.get("head_ref") or "HEAD")
-
-        raw_diff = run_git_diff(
-            repo,
-            base=base_ref,
-            head=head_ref,
-            working_tree=working_tree,
-            staged=staged,
-        )
-        file_diffs = enrich_file_diffs(repo, parse_diff_text(raw_diff))
+        ctx = self._build_diff_context(args)
+        repo = ctx.repo_path
+        static_only = bool(args.get("static_only", False) or args.get("fast", False))
 
         cg = CallGraphEngine()
         cg.build(repo)
@@ -268,21 +420,20 @@ class DiffGuardMCPServer:
         )
         impact = selector.select(
             repo,
-            file_diffs,
-            head_ref=head_ref,
-            working_tree=working_tree,
-            staged=staged,
-            allow_static_cold_start=bool(args.get("fast", False)),
+            ctx.file_diffs,
+            head_ref=ctx.head_ref,
+            working_tree=ctx.working_tree,
+            staged=ctx.staged,
+            allow_static_cold_start=static_only,
         )
-        eff_src_dir = detect_repo_src_dir(repo, self.config.src_dir)
         recommended_files = {
             fd.file_path: resolve_target_test_path(
                 repo,
                 fd.file_path,
-                eff_src_dir,
+                ctx.src_dir,
                 selected_tests=impact.selected_tests,
             )
-            for fd in file_diffs
+            for fd in ctx.file_diffs
             if not fd.is_test_file
             and fd.change_type != ChangeType.DELETED
             and fd.file_path.endswith(".py")
@@ -293,54 +444,55 @@ class DiffGuardMCPServer:
             "reduction_ratio": impact.reduction_ratio,
             "fallback_full_run": impact.fallback_full_run,
             "fallback_reason": impact.fallback_reason,
+            "recall_confidence": impact.recall_confidence,
             "recommended_test_files": recommended_files,
+            "exemplars": extract_test_exemplars(repo, impact.selected_tests),
             "selection_reasons": [r.model_dump() for r in impact.selection_reasons[:50]],
         }
 
-    def _tool_check_diff(self, args: dict[str, Any]) -> dict[str, Any]:
-        repo = self._resolve_repo(args)
-        working_tree = bool(args.get("working_tree", True))
-        staged = bool(args.get("staged", False))
-        base_ref = str(args.get("base_ref") or ("HEAD" if (working_tree or staged) else "HEAD~1"))
-        head_ref = str(args.get("head_ref") or "HEAD")
+    async def _tool_check_diff_async(
+        self,
+        args: dict[str, Any],
+        *,
+        progress_callback: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        ctx = await asyncio.to_thread(self._build_diff_context, args)
+        repo = ctx.repo_path
+        static_only = bool(args.get("static_only", False) or args.get("fast", False))
         max_mutants = int(args.get("max_mutants", 12))
+        raw_budget = args.get("time_budget_sec", self.config.mcp_time_budget_sec)
+        time_budget_sec = float(raw_budget) if raw_budget is not None else None
 
         eff_cfg = self.config.model_copy(
             update={
+                "src_dir": ctx.src_dir,
                 "max_mutants_per_run": max(0, max_mutants),
                 "skip_unsafe_local": bool(args.get("skip_unsafe_local", True)),
-                "sandbox_mode": (
-                    "local" if self.config.sandbox_mode == "auto" else self.config.sandbox_mode
-                ),
             }
         )
         run_cfg = RunConfig(
             repo_path=repo,
-            base_ref=base_ref,
-            head_ref=head_ref,
-            working_tree=working_tree,
-            staged=staged,
-            fast_static_only=bool(args.get("fast", False)),
-            no_ai=True,
+            base_ref=ctx.base_ref,
+            head_ref=ctx.head_ref,
+            working_tree=ctx.working_tree,
+            staged=ctx.staged,
+            static_only=static_only,
+            time_budget_sec=time_budget_sec,
         )
-        verdict = asyncio.run(PipelineOrchestrator(config=eff_cfg).run(run_cfg))
+        verdict = await PipelineOrchestrator(config=eff_cfg).run(
+            run_cfg,
+            diff_context=ctx,
+            progress_callback=progress_callback,
+        )
 
-        raw_diff = run_git_diff(
-            repo,
-            base=base_ref,
-            head=head_ref,
-            working_tree=working_tree,
-            staged=staged,
-        )
-        file_diffs = parse_diff_text(raw_diff)
         recommended_files = {
             fd.file_path: resolve_target_test_path(
                 repo,
                 fd.file_path,
-                eff_cfg.src_dir,
+                ctx.src_dir,
                 selected_tests=verdict.impact.selected_tests,
             )
-            for fd in file_diffs
+            for fd in ctx.file_diffs
             if not fd.is_test_file
             and fd.change_type != ChangeType.DELETED
             and fd.file_path.endswith(".py")
@@ -349,18 +501,26 @@ class DiffGuardMCPServer:
         ms = verdict.mutation_summary
         return {
             "gate_status": verdict.status.value,
+            "verdict": verdict.status.value,
+            "recall_confidence": verdict.recall_confidence,
+            "truncated": verdict.truncated,
             "summary_reasons": verdict.summary_reasons,
             "incremental_line_coverage": verdict.incremental_line_coverage,
             "incremental_branch_coverage": verdict.incremental_branch_coverage,
             "uncovered_lines_by_file": verdict.uncovered_lines_by_file,
             "untracked_non_py_files": verdict.untracked_non_py_files,
+            "deletion_audit_warnings": verdict.deletion_audit_warnings,
             "hook_fallback_count": verdict.hook_fallback_count,
             "recommended_test_files": recommended_files,
+            "exemplars": await asyncio.to_thread(
+                extract_test_exemplars, repo, verdict.impact.selected_tests
+            ),
             "rts": {
                 "selected_count": len(verdict.impact.selected_tests),
                 "total_tests_in_repo": verdict.impact.total_tests_in_repo,
                 "reduction_ratio": verdict.impact.reduction_ratio,
                 "fallback_full_run": verdict.impact.fallback_full_run,
+                "recall_confidence": verdict.impact.recall_confidence,
             },
             "mutation": (
                 {
@@ -369,6 +529,7 @@ class DiffGuardMCPServer:
                     "evaluated": ms.total_generated,
                     "total_candidates": ms.total_candidates,
                     "sampled": ms.sampled,
+                    "truncated": ms.truncated,
                     "killed": ms.killed,
                     "timeout_killed": ms.timeout_killed,
                     "timeout_count": ms.timeout_count,
@@ -386,6 +547,7 @@ class DiffGuardMCPServer:
                             "mutant_id": m.mutant_id,
                             "file_path": m.file_path,
                             "line_no": m.line_no,
+                            "end_line": m.end_line,
                             "operator": m.operator_name,
                             "original_code": m.original_code,
                             "mutated_code": m.mutated_code,
@@ -398,6 +560,7 @@ class DiffGuardMCPServer:
                             "mutant_id": m.mutant_id,
                             "file_path": m.file_path,
                             "line_no": m.line_no,
+                            "end_line": m.end_line,
                             "operator": m.operator_name,
                             "original_code": m.original_code,
                             "mutated_code": m.mutated_code,
@@ -442,150 +605,91 @@ class DiffGuardMCPServer:
             "measured_files": len(cov_idx.line_to_tests),
         }
 
-    def handle_jsonrpc_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
-        """Process a single JSON-RPC 2.0 request or notification."""
-        method = str(msg.get("method") or "")
-        has_id = "id" in msg
-        req_id = msg.get("id")
-        params = msg.get("params") or {}
 
-        if not has_id:
-            # Notifications (e.g. `notifications/initialized`) require no response.
-            return None
+def build_official_mcp_server(
+    repo_path: Path | None = None,
+    config: DiffGuardConfig | None = None,
+) -> Any:
+    """Create the official `mcp.server.lowlevel.Server` (lazy-imports `mcp` SDK)."""
+    import mcp.types as types
+    from mcp.server.lowlevel import Server
 
-        if method == "initialize":
-            client_ver = str(params.get("protocolVersion") or DEFAULT_MCP_VERSION)
-            negotiated = client_ver if client_ver in SUPPORTED_MCP_VERSIONS else DEFAULT_MCP_VERSION
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": negotiated,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "diffguard", "version": "3.0.0"},
-                },
-            }
+    dispatcher = DiffGuardMCPServer(default_repo_path=repo_path, config=config)
 
-        if method == "ping":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    async def _on_list_tools(
+        ctx: Any,
+        params: types.PaginatedRequestParams | None,
+    ) -> types.ListToolsResult:
+        tools = [
+            types.Tool(
+                name=defn["name"],
+                description=defn["description"],
+                input_schema=defn["inputSchema"],
+            )
+            for defn in _tool_definitions()
+        ]
+        return types.ListToolsResult(tools=tools)
 
-        if method == "tools/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"tools": _tool_definitions()},
-            }
+    async def _on_call_tool(
+        ctx: Any,
+        params: types.CallToolRequestParams,
+    ) -> types.CallToolResult:
+        async def _send_progress(done: int, total: int, message: str) -> None:
+            await ctx.session.report_progress(
+                progress=float(done),
+                total=float(total),
+                message=message,
+            )
 
-        if method == "tools/call":
-            tool_name = str(params.get("name") or "")
-            tool_args = params.get("arguments")
-            if not isinstance(tool_args, dict):
-                tool_args = {}
-            try:
-                payload = self.call_tool(tool_name, tool_args)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(payload, indent=2, ensure_ascii=False),
-                            }
-                        ],
-                        "structuredContent": payload,
-                        "isError": False,
-                    },
-                }
-            except Exception as exc:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": f"DiffGuard tool error: {exc}"}],
-                        "isError": True,
-                    },
-                }
+        try:
+            payload = await dispatcher.call_tool_async(
+                params.name,
+                params.arguments or {},
+                progress_callback=_send_progress,
+            )
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(
+                        type="text",
+                        text=json.dumps(payload, indent=2, ensure_ascii=False),
+                    )
+                ],
+                structured_content=payload,
+                is_error=False,
+            )
+        except Exception as exc:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"DiffGuard tool error: {exc}")],
+                is_error=True,
+            )
 
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
+    return Server(
+        name="diffguard",
+        version=get_diffguard_version(),
+        on_list_tools=_on_list_tools,
+        on_call_tool=_on_call_tool,
+    )
 
 
-def _read_mcp_frame(in_stream: BinaryIO) -> tuple[dict[str, Any] | None, bool]:
-    """Read either a newline-delimited JSON-RPC frame or a Content-Length framed message.
-
-    Returns `(parsed_json_or_None_on_eof, used_content_length_framing)`.
-    """
-    while True:
-        first_line = in_stream.readline()
-        if not first_line:
-            return None, False
-        stripped = first_line.strip()
-        if not stripped:
-            continue
-
-        if stripped.lower().startswith(b"content-length:"):
-            length_str = stripped.split(b":", 1)[1].strip().decode("ascii", errors="replace")
-            content_length = int(length_str)
-            # Consume remaining headers up to empty line
-            while True:
-                hdr = in_stream.readline()
-                if not hdr or not hdr.strip():
-                    break
-            body = in_stream.read(content_length)
-            if not body:
-                return None, True
-            return json.loads(body.decode("utf-8")), True
-
-        return json.loads(stripped.decode("utf-8")), False
-
-
-def _write_mcp_frame(
-    out_stream: BinaryIO,
-    response: dict[str, Any],
-    use_content_length: bool,
+async def _serve_stdio_async(
+    repo_path: Path | None = None,
+    config: DiffGuardConfig | None = None,
 ) -> None:
-    encoded = json.dumps(response, ensure_ascii=False).encode("utf-8")
-    if use_content_length:
-        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
-        out_stream.write(header + encoded)
-    else:
-        out_stream.write(encoded + b"\n")
-    out_stream.flush()
+    from mcp.server.stdio import stdio_server
+
+    server = build_official_mcp_server(repo_path=repo_path, config=config)
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream,
+            write_stream,
+            server.create_initialization_options(),
+        )
 
 
 def run_mcp_stdio_server(
     repo_path: Path | None = None,
     config: DiffGuardConfig | None = None,
-    in_stream: BinaryIO | None = None,
-    out_stream: BinaryIO | None = None,
 ) -> None:
-    """Run the blocking MCP JSON-RPC 2.0 loop over `stdin`/`stdout`."""
-    # Ensure logging never pollutes stdout JSON-RPC channel.
+    """Run the official async MCP server over `stdin`/`stdout`."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
-
-    server = DiffGuardMCPServer(default_repo_path=repo_path, config=config)
-    reader = in_stream or sys.stdin.buffer
-    writer = out_stream or sys.stdout.buffer
-
-    while True:
-        try:
-            msg, framed = _read_mcp_frame(reader)
-        except json.JSONDecodeError as exc:
-            err_resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            _write_mcp_frame(writer, err_resp, use_content_length=False)
-            continue
-
-        if msg is None:
-            break
-
-        resp = server.handle_jsonrpc_message(msg)
-        if resp is not None:
-            _write_mcp_frame(writer, resp, use_content_length=framed)
+    asyncio.run(_serve_stdio_async(repo_path=repo_path, config=config))

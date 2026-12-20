@@ -277,9 +277,7 @@ def test_index_store_wal_three_tier_lookup_rename_and_test_change_guard(
         mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
         tables = {
             r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
     finally:
         conn.close()
@@ -292,7 +290,7 @@ def test_index_store_wal_three_tier_lookup_rename_and_test_change_guard(
         "index_meta",
     } <= tables
 
-    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    cfg = DiffGuardConfig(src_dir="src")
     with LocalSandboxRunner(tmp_path, cfg) as sb:
         base_out = sb.run_pytest(collect_coverage=True, cov_target="src")
         assert base_out.coverage_data_path is not None
@@ -326,9 +324,7 @@ def test_index_store_wal_three_tier_lookup_rename_and_test_change_guard(
     )
     assert store.detect_changed_test_files(["tests/test_mod.py"]) == ["tests/test_mod.py"]
     with LocalSandboxRunner(tmp_path, cfg) as sb:
-        t_out = sb.run_pytest(
-            tests=["tests/test_mod.py"], collect_coverage=True, cov_target="src"
-        )
+        t_out = sb.run_pytest(tests=["tests/test_mod.py"], collect_coverage=True, cov_target="src")
         assert t_out.coverage_data_path is not None
         store.update_from_coverage_file(
             t_out.coverage_data_path,
@@ -372,3 +368,84 @@ def test_index_store_wal_three_tier_lookup_rename_and_test_change_guard(
         base_ref="HEAD",
     )
     assert 2 in mapped_t3 and "tests/test_mod.py::test_f" in mapped_t3[2]
+
+
+def test_call_graph_uses_git_ls_files_sqlite_and_skips_unchanged_writes(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import diffguard.impact.call_graph as cg_mod
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    _git("init")
+    _git("config", "user.email", "t@e.com")
+    _git("config", "user.name", "T")
+    (tmp_path / ".gitignore").write_text("benchmarks/repos/\nignored_dir/\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "benchmarks" / "repos" / "vendor").mkdir(parents=True)
+    (tmp_path / "ignored_dir").mkdir()
+
+    (tmp_path / "src" / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_app.py").write_text(
+        "from src.app import run\ndef test_run():\n    assert run() == 1\n", encoding="utf-8"
+    )
+    (tmp_path / "benchmarks" / "repos" / "vendor" / "noise.py").write_text(
+        "def noise() -> int:\n    return 99\n", encoding="utf-8"
+    )
+    (tmp_path / "ignored_dir" / "skip.py").write_text(
+        "def skip() -> int:\n    return 0\n", encoding="utf-8"
+    )
+    _git("add", ".")
+    _git("commit", "-m", "base")
+
+    cg = CallGraphEngine()
+    cg.build(tmp_path)
+    db_path = CallGraphEngine.default_cache_path(tmp_path)
+    assert db_path.name == "index.db"
+    assert db_path.is_file()
+    assert not (tmp_path / ".diffguard" / "cache" / "graph.json").exists()
+    assert cg.last_build_wrote_cache is True
+    assert "src/app.py::run" in cg.symbols
+    assert not any("noise.py" in k or "skip.py" in k for k in cg.symbols)
+
+    # Second build with 0 changed files must skip SHA256 and skip disk write completely.
+    sha_calls = 0
+    orig_sha = cg_mod.sha256_bytes
+
+    def _spy_sha(data: bytes) -> str:
+        nonlocal sha_calls
+        sha_calls += 1
+        return orig_sha(data)
+
+    monkeypatch.setattr(cg_mod, "sha256_bytes", _spy_sha)
+    mtime_before = db_path.stat().st_mtime_ns
+    cg2 = CallGraphEngine()
+    cg2.build(tmp_path)
+    assert sha_calls == 0
+    assert cg2.last_build_wrote_cache is False
+    assert db_path.stat().st_mtime_ns == mtime_before
+
+
+def test_selector_static_only_reports_low_confidence(tmp_path: Path) -> None:
+    from diffguard.models.diff import ChangeType, FileDiff
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "calc.py").write_text("def add(x: int) -> int:\n    return x + 1\n")
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from src.calc import add\ndef test_add():\n    assert add(1) == 2\n"
+    )
+    cg = CallGraphEngine()
+    cg.build(tmp_path)
+    sel = ImpactSelector(call_graph=cg, coverage_index=None)
+    res = sel.select(
+        tmp_path,
+        [FileDiff(file_path="src/calc.py", change_type=ChangeType.MODIFIED, added_lines=[2])],
+        static_only=True,
+    )
+    assert res.fallback_full_run is False
+    assert res.recall_confidence == "LOW_STATIC_ONLY"
+    assert res.selected_tests == ["tests/test_calc.py::test_add"]

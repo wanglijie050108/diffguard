@@ -1,6 +1,17 @@
-"""DiffGuard — 代码变更驱动的精准测试选择、受控 AI 自愈与增量变异门禁引擎。"""
+"""DiffGuard — 轻量确定性 Diff 验证内核（CLI + MCP）。"""
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
+
+
+def get_diffguard_version() -> str:
+    """Return the installed DiffGuard package version via `importlib.metadata`."""
+    try:
+        return version("diffguard")
+    except PackageNotFoundError:
+        return "0.0.0-dev"
+
+
+__version__ = get_diffguard_version()
 
 
 def hello(target: str = "DiffGuard") -> str:
@@ -15,4 +26,4 @@ def main() -> None:
     app()
 
 
-__all__ = ["__version__", "hello", "main"]
+__all__ = ["__version__", "get_diffguard_version", "hello", "main"]

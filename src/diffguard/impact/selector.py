@@ -2,6 +2,7 @@
 
 import subprocess
 from pathlib import Path
+from typing import Literal
 
 from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.impact.coverage_map import CoverageMapIndex
@@ -89,8 +90,10 @@ class ImpactSelector:
         working_tree: bool = False,
         staged: bool = False,
         allow_static_cold_start: bool = False,
+        static_only: bool = False,
     ) -> ImpactResult:
         """Select minimal regression test subset or fall back safely to full suite."""
+        eff_static_only = allow_static_cold_start or static_only
         all_tests = self._gather_all_tests()
         all_tests_set = set(all_tests)
         total_tests = len(all_tests)
@@ -100,7 +103,7 @@ class ImpactSelector:
             repo_path,
             file_diffs,
             lag_ref,
-            allow_static_cold_start=allow_static_cold_start,
+            allow_static_cold_start=eff_static_only,
         )
         if fallback_reason is not None:
             reasons = [
@@ -118,6 +121,7 @@ class ImpactSelector:
                 total_tests_in_repo=total_tests,
                 fallback_full_run=True,
                 fallback_reason=fallback_reason,
+                recall_confidence="FALLBACK_FULL",
                 reduction_ratio=0.0,
             )
 
@@ -224,9 +228,9 @@ class ImpactSelector:
                     ),
                 )
 
-        # 4. In `--fast` static cold-start mode (no dynamic index), also include co-named unit
+        # 4. In `--static-only` cold-start mode (no dynamic index), also include co-named unit
         # test modules (`test_<stem>.py` / `<stem>_test.py`) so indirect/fixture dispatch is caught.
-        if allow_static_cold_start and self.coverage_index is None:
+        if eff_static_only and self.coverage_index is None:
             for fd in file_diffs:
                 if fd.is_test_file or fd.change_type == ChangeType.DELETED:
                     continue
@@ -255,12 +259,18 @@ class ImpactSelector:
         else:
             reduction_ratio = 0.0
 
+        recall_conf: Literal["HIGH_DYNAMIC", "FALLBACK_FULL", "LOW_STATIC_ONLY"] = (
+            "LOW_STATIC_ONLY"
+            if (eff_static_only and self.coverage_index is None)
+            else "HIGH_DYNAMIC"
+        )
         return ImpactResult(
             selected_tests=selected,
             selection_reasons=[reasons_by_test[t] for t in selected],
             total_tests_in_repo=total_tests,
             fallback_full_run=False,
             fallback_reason=None,
+            recall_confidence=recall_conf,
             reduction_ratio=round(reduction_ratio, 4),
         )
 

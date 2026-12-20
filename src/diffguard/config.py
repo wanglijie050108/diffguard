@@ -1,4 +1,4 @@
-"""Global configuration and budget thresholds via Pydantic Settings."""
+"""Global configuration and gate thresholds via Pydantic Settings."""
 
 from typing import Literal
 
@@ -16,43 +16,12 @@ class DiffGuardConfig(BaseSettings):
         extra="ignore",
     )
 
-    # --- LLM 与分级路由配置 ---
-    llm_api_key: str = Field(default="", description="OpenAI-compatible API key")
-    llm_base_url: str = Field(
-        default="https://api.openai.com/v1",
-        description="OpenAI-compatible base URL",
-    )
-    tier1_model: str = Field(
-        default="gpt-4o-mini",
-        description="Tier-1 lightweight model for drafts and simple syntax repair",
-    )
-    tier2_model: str = Field(
-        default="gpt-4o",
-        description="Tier-2 strong reasoning model for hard repairs, oracle review, and mutants",
-    )
-    tier1_input_cost_per_1m: float = 0.15
-    tier1_output_cost_per_1m: float = 0.60
-    tier2_input_cost_per_1m: float = 2.50
-    tier2_output_cost_per_1m: float = 10.00
-    max_cost_usd_per_pr: float = Field(default=0.50, ge=0.0)
-    enable_prompt_cache: bool = True
-
-    # --- 上下文与受控自愈状态机配置 ---
-    context_token_budget: int = Field(default=6000, ge=500)
-    max_repair_rounds: int = Field(default=3, ge=0)
-    max_mutation_rounds: int = Field(default=2, ge=0)
-    max_regen_after_dismiss: int = Field(default=1, ge=0)
-    max_oracle_reviews_per_pr: int = Field(default=2, ge=0)
-    oracle_fail_confidence: float = Field(default=0.85, ge=0.0, le=1.0)
-    oracle_warn_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
-
     # --- 模块一：精准选测 (RTS) 配置 ---
     max_bfs_depth: int = Field(default=4, ge=1)
     max_index_commit_lag: int = Field(default=50, ge=1)
     src_dir: str = "src"
 
-    # --- 安全沙箱配置 ---
-    sandbox_mode: Literal["auto", "docker", "local"] = "auto"
+    # --- 本地隔离沙箱配置 ---
     sandbox_policy: Literal["audit-ro", "worktree", "off"] = "audit-ro"
     fallback_worktree: bool = Field(
         default=False,
@@ -62,13 +31,9 @@ class DiffGuardConfig(BaseSettings):
         default="",
         description="Optional target repo Python executable (auto-detected from .venv if empty)",
     )
-    sandbox_image: str = "diffguard-sandbox:latest"
-    sandbox_auto_build_deps: bool = True
     sandbox_timeout_sec: int = Field(default=30, ge=1)
-    sandbox_mem_limit: str = "512m"
-    sandbox_nano_cpus: int = 1_000_000_000
-    sandbox_pids_limit: int = 128
     sandbox_pytest_args: list[str] = Field(default_factory=list)
+    mcp_time_budget_sec: int = Field(default=20, ge=1)
 
     # --- 增量变异与反 Flaky 配置 ---
     mutation_workers: int = Field(default=4, ge=1)

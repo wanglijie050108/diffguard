@@ -38,7 +38,7 @@ When creating or modifying Python source files in a Git repository with `pytest`
    tests and boundary mutation points.
 2. Add or strengthen unit tests inside the repository's **existing** `tests/**/test_*.py`
    module rather than creating throwaway test files.
-3. Call `diffguard_check_diff` (`working_tree: true`, `fast: true`) to verify:
+3. Call `diffguard_check_diff` (`working_tree: true`, `static_only: true`) to verify:
    - All impacted regression tests pass;
    - Changed lines and branches are covered;
    - Surviving Diff-level AST mutants are killed using their `kill_hint` guidance.
@@ -123,7 +123,7 @@ def _install_pre_push_hook(repo_root: Path) -> Path | None:
         "fi\n"
         "BASE_REF=$(git rev-parse --abbrev-ref --symbolic-full-name @{u} 2>/dev/null "
         '|| echo "HEAD~1")\n'
-        f'"{py_exe}" -m diffguard.cli.main check --committed --base "$BASE_REF" --fast\n'
+        f'"{py_exe}" -m diffguard.cli.main check --committed --base "$BASE_REF" --static-only\n'
     )
     hook_path.write_text(script, encoding="utf-8", newline="\n")
     try:

@@ -62,6 +62,17 @@ CREATE TABLE IF NOT EXISTS index_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS call_graph_files (
+    rel_path TEXT PRIMARY KEY,
+    mtime_ns INTEGER NOT NULL,
+    st_size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    symbols_json TEXT NOT NULL,
+    calls_json TEXT NOT NULL,
+    imports_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -420,3 +431,77 @@ class IndexStore:
             return int(cur.rowcount or 0)
         finally:
             conn.close()
+
+    def load_call_graph_entries(self) -> dict[str, tuple[int, int, str, str, str, str]]:
+        """Load cached call graph file entries as `{rel_path: (mtime_ns, st_size, sha, ...)}`."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT rel_path, mtime_ns, st_size, sha256, "
+                "symbols_json, calls_json, imports_json FROM call_graph_files"
+            ).fetchall()
+            return {
+                str(r[0]): (
+                    int(r[1]),
+                    int(r[2]),
+                    str(r[3]),
+                    str(r[4]),
+                    str(r[5]),
+                    str(r[6]),
+                )
+                for r in rows
+            }
+        finally:
+            conn.close()
+
+    def save_call_graph_delta(
+        self,
+        upserts: list[tuple[str, int, int, str, str, str, str]],
+        deleted_paths: list[str],
+    ) -> bool:
+        """Persist only changed/deleted call-graph entries; skip write transaction if empty."""
+        if not upserts and not deleted_paths:
+            return False
+        now = time.time()
+        conn = self._connect()
+        try:
+            if deleted_paths:
+                conn.executemany(
+                    "DELETE FROM call_graph_files WHERE rel_path = ?",
+                    [(p,) for p in deleted_paths],
+                )
+            if upserts:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO call_graph_files "
+                    "(rel_path, mtime_ns, st_size, sha256, symbols_json, calls_json, "
+                    "imports_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(*row, now) for row in upserts],
+                )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    def lookup_base_line_coverage(
+        self,
+        rel_path: str,
+        base_ref: str,
+        lines: Iterable[int],
+    ) -> list[str]:
+        """Look up baseline tests that covered `lines` in `base_ref:rel_path`."""
+        target_lines = sorted({int(ln) for ln in lines if ln >= 1})
+        if not target_lines:
+            return []
+        norm_rel = normalize_repo_path(rel_path)
+        base_bytes = self._load_base_bytes(norm_rel, base_ref)
+        if base_bytes is None:
+            return []
+        base_sha = sha256_bytes(base_bytes)
+        cov_map = self._query_blob_coverage(norm_rel, base_sha)
+        if not cov_map:
+            return []
+        hits: set[str] = set()
+        for ln in target_lines:
+            for tid in cov_map.get(ln, ()):
+                hits.add(tid)
+        return sorted(hits)

@@ -1,5 +1,7 @@
 """Call graph and RTS impact selection domain models."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -42,4 +44,5 @@ class ImpactResult(BaseModel):
     total_tests_in_repo: int
     fallback_full_run: bool = False
     fallback_reason: str | None = None
+    recall_confidence: Literal["HIGH_DYNAMIC", "FALLBACK_FULL", "LOW_STATIC_ONLY"] = "HIGH_DYNAMIC"
     reduction_ratio: float = Field(ge=0.0, le=1.0, description="测试集缩减比例")

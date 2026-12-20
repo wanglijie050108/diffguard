@@ -1,13 +1,14 @@
 """NetworkX static call graph builder, SHA256 incremental cache, and reverse BFS."""
 
-import hashlib
 import json
+import subprocess
 from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
 
 import networkx as nx
 
+from diffguard.impact.index_store import IndexStore, sha256_bytes
 from diffguard.impact.parser_base import AbstractCodeParser
 from diffguard.impact.python_parser import PythonTreeSitterParser
 from diffguard.models.graph import CallEdge, SymbolDef
@@ -90,14 +91,49 @@ def _module_variants_for_path(file_path: str) -> set[str]:
     return variants
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
-
-
 def _iter_python_files(repo_path: Path) -> list[Path]:
-    files: list[Path] = []
-    for path in sorted(repo_path.rglob("*.py")):
-        rel_parts = path.relative_to(repo_path).parts
+    """Enumerate Python source files via `git ls-files` (respecting `.gitignore`)."""
+    resolved_root = repo_path.resolve()
+    if (resolved_root / ".git").exists():
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    "*.py",
+                ],
+                cwd=resolved_root,
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode == 0:
+                files: list[Path] = []
+                seen: set[str] = set()
+                for raw_entry in proc.stdout.decode("utf-8", errors="replace").split("\x00"):
+                    if not raw_entry:
+                        continue
+                    norm = normalize_repo_path(raw_entry)
+                    if not norm or norm in seen:
+                        continue
+                    parts = norm.split("/")
+                    if any(part in IGNORED_DIRS or part.endswith(".egg-info") for part in parts):
+                        continue
+                    abs_path = resolved_root / norm
+                    if abs_path.is_file():
+                        seen.add(norm)
+                        files.append(abs_path)
+                return sorted(files)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    files = []
+    for path in sorted(resolved_root.rglob("*.py")):
+        rel_parts = path.relative_to(resolved_root).parts
         if any(part in IGNORED_DIRS or part.endswith(".egg-info") for part in rel_parts):
             continue
         files.append(path)
@@ -105,59 +141,114 @@ def _iter_python_files(repo_path: Path) -> list[Path]:
 
 
 class CallGraphEngine:
-    """基于 NetworkX DiGraph 的仓库静态调用图引擎（支持文件 SHA256 增量缓存与有界反向 BFS）。"""
+    """基于 NetworkX DiGraph 的仓库静态调用图引擎（SQLite 增量缓存与有界反向 BFS）。"""
 
     def __init__(self, parser: AbstractCodeParser | None = None) -> None:
         self.parser: AbstractCodeParser = parser or PythonTreeSitterParser()
         self.graph: nx.DiGraph = nx.DiGraph()
         self.symbols: dict[str, SymbolDef] = {}
         self._file_hashes: dict[str, str] = {}
+        self._file_stats: dict[str, tuple[int, int]] = {}
         self._file_symbols: dict[str, list[SymbolDef]] = {}
         self._file_calls: dict[str, list[CallEdge]] = {}
         self._file_imports: dict[str, dict[str, str]] = {}
+        self.last_build_wrote_cache: bool = False
 
     @staticmethod
     def default_cache_path(repo_path: Path) -> Path:
-        return repo_path / ".diffguard" / "cache" / "graph.json"
+        return repo_path / ".diffguard" / "index.db"
 
     def build(self, repo_path: Path, cache_path: Path | None = None) -> None:
-        """Scan `repo_path` incrementally using SHA256 file hashes and build DiGraph."""
+        """Scan `repo_path` incrementally using `(mtime_ns, st_size)` then SHA256."""
         resolved_root = repo_path.resolve()
         target_cache = cache_path or self.default_cache_path(resolved_root)
-        if target_cache.is_file():
+        use_sqlite = target_cache.suffix.lower() != ".json"
+
+        store: IndexStore | None = None
+        if use_sqlite:
+            store = IndexStore(resolved_root, db_path=target_cache)
+            self._load_sqlite_cache(store)
+        elif target_cache.is_file():
             self._load_raw_cache(target_cache)
 
         py_files = _iter_python_files(resolved_root)
         current_rel_paths: set[str] = set()
+        dirty_paths: set[str] = set()
 
         for file_path in py_files:
             rel_path = normalize_repo_path(file_path, resolved_root)
             current_rel_paths.add(rel_path)
-            source = file_path.read_text(encoding="utf-8", errors="replace")
-            file_hash = _sha256_text(source)
+            try:
+                st = file_path.stat()
+            except OSError:
+                continue
+            stat_key = (int(st.st_mtime_ns), int(st.st_size))
+
+            # Fast path: identical (mtime_ns, st_size) skips file read and SHA256 completely.
+            if (
+                self._file_stats.get(rel_path) == stat_key
+                and rel_path in self._file_symbols
+                and rel_path in self._file_imports
+            ):
+                continue
+
+            try:
+                raw_bytes = file_path.read_bytes()
+            except OSError:
+                continue
+            file_hash = sha256_bytes(raw_bytes)
 
             if (
                 self._file_hashes.get(rel_path) == file_hash
                 and rel_path in self._file_symbols
                 and rel_path in self._file_imports
             ):
+                self._file_stats[rel_path] = stat_key
+                dirty_paths.add(rel_path)
                 continue
 
+            source = raw_bytes.decode("utf-8", errors="replace")
             self._file_hashes[rel_path] = file_hash
+            self._file_stats[rel_path] = stat_key
             self._file_symbols[rel_path] = self.parser.extract_symbols(source, rel_path)
             self._file_calls[rel_path] = self.parser.extract_calls(source, rel_path)
             self._file_imports[rel_path] = self.parser.extract_imports(source, rel_path)
+            dirty_paths.add(rel_path)
 
         # Drop deleted files from cache
+        deleted_paths: list[str] = []
         for stale_path in list(self._file_hashes.keys()):
             if stale_path not in current_rel_paths:
+                deleted_paths.append(stale_path)
                 self._file_hashes.pop(stale_path, None)
+                self._file_stats.pop(stale_path, None)
                 self._file_symbols.pop(stale_path, None)
                 self._file_calls.pop(stale_path, None)
                 self._file_imports.pop(stale_path, None)
 
         self._rebuild_digraph()
-        self.save_cache(target_cache)
+
+        if not dirty_paths and not deleted_paths:
+            self.last_build_wrote_cache = False
+            return
+
+        if use_sqlite and store is not None:
+            upserts = [
+                (
+                    rp,
+                    self._file_stats[rp][0],
+                    self._file_stats[rp][1],
+                    self._file_hashes[rp],
+                    json.dumps([s.model_dump() for s in self._file_symbols.get(rp, [])]),
+                    json.dumps([e.model_dump() for e in self._file_calls.get(rp, [])]),
+                    json.dumps(self._file_imports.get(rp, {})),
+                )
+                for rp in sorted(dirty_paths)
+            ]
+            self.last_build_wrote_cache = store.save_call_graph_delta(upserts, deleted_paths)
+        else:
+            self.save_cache(target_cache)
+            self.last_build_wrote_cache = True
 
     def _ancestor_conftests(self, file_path: str) -> list[str]:
         if not is_test_file_path(file_path):
@@ -434,7 +525,49 @@ class CallGraphEngine:
 
         return hits
 
+    def _load_sqlite_cache(self, store: IndexStore) -> None:
+        try:
+            entries = store.load_call_graph_entries()
+        except Exception:
+            return
+        self._file_hashes = {}
+        self._file_stats = {}
+        self._file_symbols = {}
+        self._file_calls = {}
+        self._file_imports = {}
+        for rel_path, (mtime_ns, st_size, file_hash, syms_j, calls_j, imports_j) in entries.items():
+            try:
+                self._file_hashes[rel_path] = file_hash
+                self._file_stats[rel_path] = (mtime_ns, st_size)
+                self._file_symbols[rel_path] = [
+                    SymbolDef.model_validate(item) for item in json.loads(syms_j)
+                ]
+                self._file_calls[rel_path] = [
+                    CallEdge.model_validate(item) for item in json.loads(calls_j)
+                ]
+                self._file_imports[rel_path] = {
+                    str(k): str(v) for k, v in json.loads(imports_j).items()
+                }
+            except (ValueError, TypeError):
+                continue
+
     def save_cache(self, cache_path: Path) -> None:
+        if cache_path.suffix.lower() != ".json":
+            store = IndexStore(cache_path.parent.parent, db_path=cache_path)
+            upserts = [
+                (
+                    rp,
+                    self._file_stats.get(rp, (0, 0))[0],
+                    self._file_stats.get(rp, (0, 0))[1],
+                    self._file_hashes.get(rp, ""),
+                    json.dumps([s.model_dump() for s in self._file_symbols.get(rp, [])]),
+                    json.dumps([e.model_dump() for e in self._file_calls.get(rp, [])]),
+                    json.dumps(self._file_imports.get(rp, {})),
+                )
+                for rp in sorted(self._file_hashes.keys())
+            ]
+            store.save_call_graph_delta(upserts, [])
+            return
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "file_hashes": self._file_hashes,
@@ -470,6 +603,10 @@ class CallGraphEngine:
     @classmethod
     def load_cache(cls, cache_path: Path) -> "CallGraphEngine":
         engine = cls()
-        engine._load_raw_cache(cache_path)
+        if cache_path.suffix.lower() != ".json":
+            store = IndexStore(cache_path.parent.parent, db_path=cache_path)
+            engine._load_sqlite_cache(store)
+        else:
+            engine._load_raw_cache(cache_path)
         engine._rebuild_digraph()
         return engine

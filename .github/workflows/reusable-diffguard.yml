@@ -18,11 +18,6 @@ on:
         required: false
         type: string
         default: "src"
-      sandbox_mode:
-        description: "Sandbox execution mode (auto, docker, local)"
-        required: false
-        type: string
-        default: "local"
       sandbox_timeout_sec:
         description: "Sandbox pytest timeout in seconds"
         required: false
@@ -33,16 +28,6 @@ on:
         required: false
         type: string
         default: "20"
-      budget_usd:
-        description: "Maximum LLM cost budget per PR in USD"
-        required: false
-        type: string
-        default: "0.50"
-      no_ai:
-        description: "Disable AI test generation and run deterministic RTS + mutation gate only"
-        required: false
-        type: boolean
-        default: false
       refresh_index:
         description: "Rebuild and persist RTS coverage index (enable on main branch push)"
         required: false
@@ -63,15 +48,6 @@ on:
         required: false
         type: string
         default: ""
-    secrets:
-      DIFFGUARD_LLM_API_KEY:
-        required: false
-      DIFFGUARD_LLM_BASE_URL:
-        required: false
-      DIFFGUARD_TIER1_MODEL:
-        required: false
-      DIFFGUARD_TIER2_MODEL:
-        required: false
 
 permissions:
   contents: read
@@ -98,7 +74,6 @@ jobs:
             uv sync --dev
             echo "DG_CMD=uv run --no-sync diffguard" >> "$GITHUB_ENV"
           else
-            # Bootstrap target repo's own .venv so its third-party dependencies resolve cleanly
             if [ -f "pyproject.toml" ]; then
               uv sync --dev || (uv venv .venv && uv pip install --python .venv/bin/python -e .)
               uv pip install --python .venv/bin/python pytest pytest-cov pytest-randomly coverage
@@ -118,7 +93,7 @@ jobs:
       - name: Restore cached RTS baseline index from base branch
         uses: actions/cache@v4
         with:
-          path: .diffguard/cache
+          path: .diffguard
           key: diffguard-rts-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
           restore-keys: |
             diffguard-rts-${{ runner.os }}-${{ github.event.pull_request.base.ref || github.ref_name }}-
@@ -132,14 +107,9 @@ jobs:
       - name: Run DiffGuard quality gate
         if: github.event_name != 'push' || inputs.refresh_index == false
         env:
-          DIFFGUARD_SANDBOX_MODE: ${{ inputs.sandbox_mode }}
           DIFFGUARD_SANDBOX_TIMEOUT_SEC: ${{ inputs.sandbox_timeout_sec }}
           DIFFGUARD_SRC_DIR: ${{ inputs.src_dir }}
           DIFFGUARD_MAX_MUTANTS_PER_RUN: ${{ inputs.max_mutants }}
-          DIFFGUARD_LLM_API_KEY: ${{ secrets.DIFFGUARD_LLM_API_KEY }}
-          DIFFGUARD_LLM_BASE_URL: ${{ secrets.DIFFGUARD_LLM_BASE_URL }}
-          DIFFGUARD_TIER1_MODEL: ${{ secrets.DIFFGUARD_TIER1_MODEL }}
-          DIFFGUARD_TIER2_MODEL: ${{ secrets.DIFFGUARD_TIER2_MODEL }}
         run: |
           BASE_SHA="${{ inputs.base_ref }}"
           if [ -z "$BASE_SHA" ]; then
@@ -148,27 +118,18 @@ jobs:
           if [ -n "${{ inputs.critical_path_patterns }}" ]; then
             export DIFFGUARD_CRITICAL_PATH_PATTERNS='${{ inputs.critical_path_patterns }}'
           fi
-          NO_AI_FLAG=""
-          if [ "${{ inputs.no_ai }}" = "true" ] || [ -z "${DIFFGUARD_LLM_API_KEY:-}" ]; then
-            NO_AI_FLAG="--no-ai"
-          fi
           $DG_CMD run \
             --repo . \
             --base "$BASE_SHA" \
             --head "${{ inputs.head_ref }}" \
-            --budget-usd "${{ inputs.budget_usd }}" \
-            --report-out diffguard_report.md \
-            --export-patch ai_tests.patch \
-            $NO_AI_FLAG
+            --report-out diffguard_report.md
 
-      - name: Upload patch artifact
+      - name: Upload report artifact
         if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: diffguard-artifacts
-          path: |
-            diffguard_report.md
-            ai_tests.patch
+          path: diffguard_report.md
           if-no-files-found: ignore
 
       - name: Comment PR with DiffGuard report

@@ -1,4 +1,4 @@
-"""PR quality gate evaluator combining coverage, mutation score, and suspected bugs."""
+"""PR quality gate evaluator combining coverage, mutation score, and honest warnings."""
 
 import fnmatch
 from pathlib import PurePosixPath
@@ -31,7 +31,7 @@ def _match_critical_files(changed_files: list[str], patterns: list[str]) -> list
 
 
 class GateEvaluator:
-    """门禁决策器：综合基线通过率、增量覆盖率、变异杀死率与疑似源码 Bug 输出 PASS/WARN/FAIL。"""
+    """门禁决策器：综合基线通过率、增量覆盖率、变异得分、DeletionAudit 与诚实置信度输出裁决。"""
 
     def __init__(self, config: DiffGuardConfig | None = None) -> None:
         self.config = config or DiffGuardConfig()
@@ -46,6 +46,9 @@ class GateEvaluator:
         changed_files: list[str] | None = None,
         untracked_non_py_files: list[str] | None = None,
         executed_tests_count: int | None = None,
+        recall_confidence: str = "HIGH_DYNAMIC",
+        deletion_audit_warnings: list[str] | None = None,
+        truncated: bool = False,
     ) -> tuple[GateStatus, list[str]]:
         reasons: list[str] = []
         status = GateStatus.PASS
@@ -81,32 +84,8 @@ class GateEvaluator:
             reasons.append("Baseline regression tests failed.")
 
         if suspected_bugs:
-            high_conf_bugs = [
-                b
-                for b in suspected_bugs
-                if b.differential_verified is True
-                or b.oracle_confidence is None
-                or b.oracle_confidence >= self.config.oracle_fail_confidence
-            ]
-            warn_conf_bugs = [
-                b
-                for b in suspected_bugs
-                if b not in high_conf_bugs
-                and (b.oracle_confidence or 0.0) >= self.config.oracle_warn_confidence
-            ]
-            if high_conf_bugs:
-                status = GateStatus.FAIL
-                reasons.append(
-                    f"Test Oracle lock flagged {len(high_conf_bugs)} high-confidence suspected "
-                    "source bug(s) / regression(s) for human review."
-                )
-            if warn_conf_bugs:
-                if status != GateStatus.FAIL:
-                    status = GateStatus.WARN
-                reasons.append(
-                    f"Test Oracle lock flagged {len(warn_conf_bugs)} medium-confidence "
-                    "anomaly(ies) for manual check without blocking merge."
-                )
+            status = GateStatus.FAIL
+            reasons.append(f"Detected {len(suspected_bugs)} failing baseline regression test(s).")
 
         if incremental_line_coverage is not None:
             if incremental_line_coverage < line_cov_fail:
@@ -125,9 +104,7 @@ class GateEvaluator:
 
         if mutation_summary is not None and mutation_summary.mutation_score is not None:
             valid = (
-                mutation_summary.killed
-                + mutation_summary.survived
-                + mutation_summary.no_coverage
+                mutation_summary.killed + mutation_summary.survived + mutation_summary.no_coverage
             )
             if valid > 0:
                 score = mutation_summary.mutation_score
@@ -155,6 +132,26 @@ class GateEvaluator:
             reasons.append(
                 "UNTRACKED_NON_PY_CHANGES: non-Python file(s) changed outside coverage/mutation "
                 f"tracking ({', '.join(untracked_non_py_files)})."
+            )
+
+        if deletion_audit_warnings:
+            if status == GateStatus.PASS:
+                status = GateStatus.WARN
+            reasons.extend(deletion_audit_warnings)
+
+        if truncated:
+            if status == GateStatus.PASS:
+                status = GateStatus.PARTIAL
+            reasons.append(
+                "TIME_BUDGET_TRUNCATED: mutation testing reached time budget before "
+                "evaluating all mutants."
+            )
+
+        if recall_confidence == "LOW_STATIC_ONLY" and status != GateStatus.FAIL:
+            status = GateStatus.PARTIAL
+            reasons.append(
+                "STATIC_ONLY_PARTIAL: no dynamic coverage index available "
+                "(recall_confidence=LOW_STATIC_ONLY); run `diffguard index` for full verification."
             )
 
         if not reasons:

@@ -5,6 +5,7 @@ from diffguard.models.pipeline import GateStatus, GateVerdict
 _STATUS_BADGES = {
     GateStatus.PASS: "✅ PASS",
     GateStatus.WARN: "⚠️ WARN",
+    GateStatus.PARTIAL: "⚠️ PARTIAL",
     GateStatus.FAIL: "❌ FAIL",
 }
 
@@ -25,6 +26,7 @@ def render_markdown_report(verdict: GateVerdict) -> str:
         "| Metric | Value |",
         "| :--- | :--- |",
         f"| **Gate Status** | **{badge}** |",
+        f"| **Recall Confidence** | `{verdict.recall_confidence}` |",
         (
             f"| **RTS Selected Tests** | `{len(verdict.impact.selected_tests)}` / "
             f"`{verdict.impact.total_tests_in_repo}` "
@@ -41,6 +43,7 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             if ms.sampled and ms.total_candidates > ms.total_generated
             else ""
         )
+        trunc_note = ", Truncated: true" if (ms.truncated or verdict.truncated) else ""
         cov_only = _fmt_pct(ms.covered_mutation_score)
         lines.append(
             f"| **Mutation Score** | `{ms.mutation_score:.1%}` "
@@ -49,19 +52,12 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             f"No-Tests: {ms.no_tests}, Invalid: {ms.invalid}, "
             f"Unsafe-Local: {ms.unsafe_local}, Unsafe-Skipped: {ms.unsafe_skipped}, "
             f"Hook-Missed: {ms.hook_missed}, Timeout: {ms.timeout_count}, "
-            f"Skipped: {ms.skipped}{sample_note}) |"
+            f"Skipped: {ms.skipped}{sample_note}{trunc_note}) |"
         )
     else:
         lines.append("| **Mutation Score** | `N/A (no executable mutants on diff)` |")
 
-    lines.extend(
-        [
-            f"| **Flaky Tests Rejected** | `{verdict.flaky_rejected_count}` |",
-            f"| **LLM Tokens / Cost** | `{verdict.total_tokens}` tokens / "
-            f"`${verdict.total_cost_usd:.4f}` |",
-            "",
-        ]
-    )
+    lines.append("")
 
     if verdict.summary_reasons:
         lines.append("### Gate Decision Reasons")
@@ -74,6 +70,10 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             f"> [!WARNING]\n> **RTS Full-Run Fallback Triggered:** "
             f"{verdict.impact.fallback_reason}\n"
         )
+
+    if verdict.deletion_audit_warnings:
+        bullets = "\n".join(f"> - {w}" for w in verdict.deletion_audit_warnings)
+        lines.append(f"> [!WARNING]\n> **DeletionAudit:**\n{bullets}\n")
 
     if verdict.untracked_non_py_files:
         files_fmt = ", ".join(f"`{p}`" for p in verdict.untracked_non_py_files)
@@ -91,7 +91,7 @@ def render_markdown_report(verdict: GateVerdict) -> str:
     if verdict.suspected_bugs:
         lines.extend(
             [
-                "### 🚨 Suspected Source Bugs / Test Oracle Conflicts (Human Review Required)",
+                "### 🚨 Failing Baseline Regression Tests",
                 "",
                 "| Test | Category | Summary |",
                 "| :--- | :--- | :--- |",
@@ -136,48 +136,5 @@ def render_markdown_report(verdict: GateVerdict) -> str:
                 f"`{m.original_code}` | `{m.mutated_code}` | {hint} |"
             )
         lines.append("")
-
-        eq_mutants = [
-            m for m in verdict.mutation_summary.survived_mutants if m.suspected_equivalent_reason
-        ]
-        if eq_mutants:
-            lines.extend(
-                [
-                    "### 🔍 Suspected Equivalent Mutants (AI Claim — Not Excluded from Score)",
-                    "",
-                    "| File | Line | Mutant ID | Claimed Logical Proof |",
-                    "| :--- | :--- | :--- | :--- |",
-                ]
-            )
-            for m in eq_mutants:
-                reason_safe = (m.suspected_equivalent_reason or "").replace("|", "\\|").strip()
-                lines.append(
-                    f"| `{m.file_path}` | `{m.line_no}` | `{m.mutant_id}` | {reason_safe} |"
-                )
-            lines.append("")
-
-    if verdict.accepted_test_patches:
-        lines.append("### 📦 Exported Test Patches")
-        for p in verdict.accepted_test_patches:
-            lines.append(f"- `{p}`")
-        lines.append("")
-
-    if verdict.traces:
-        lines.extend(
-            [
-                "<details>",
-                "<summary>Agent Execution Trace</summary>",
-                "",
-                "| Step | State | Model | Exit Code | Cost (USD) | Note |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- |",
-            ]
-        )
-        for t in verdict.traces:
-            ec = str(t.sandbox_exit_code) if t.sandbox_exit_code is not None else "-"
-            lines.append(
-                f"| {t.step_index} | `{t.state}` | `{t.model_used}` | {ec} | "
-                f"${t.estimated_cost_usd:.4f} | {t.note} |"
-            )
-        lines.extend(["", "</details>", ""])
 
     return "\n".join(lines)

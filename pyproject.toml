@@ -1,14 +1,13 @@
 [project]
 name = "diffguard"
-version = "0.1.0"
-description = "DiffGuard - Diff-Aware Precision Testing & Agentic Mutation-Gated CI Engine"
+version = "2.0.0"
+description = "DiffGuard - Lightweight Deterministic Diff-Verification Kernel (CLI + MCP)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "coverage>=7.18.0",
-    "docker>=7.2.0",
+    "mcp>=1.9.0",
     "networkx>=3.7",
-    "openai>=3.68.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "rich>=15.0.0",

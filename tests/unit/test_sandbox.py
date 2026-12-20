@@ -1,19 +1,37 @@
-"""Unit tests for sandbox runners, JUnit/stdout parsers, and incremental coverage."""
+"""Unit tests for local sandbox runner, async tree-kill, JUnit parsers, and coverage."""
 
+import os
+import subprocess
+import time
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
 from diffguard.config import DiffGuardConfig
 from diffguard.models.diff import ChangeType, FileDiff
 from diffguard.sandbox import (
-    DockerSandboxRunner,
     LocalSandboxRunner,
     compute_incremental_coverage,
     parse_junit_xml,
     parse_pytest_stdout_fallback,
 )
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+        )
+        return str(pid) in proc.stdout
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 def test_parse_junit_xml_and_stdout_fallback(tmp_path: Path) -> None:
@@ -56,9 +74,8 @@ def test_local_sandbox_isolation_overrides_and_incremental_coverage(tmp_path: Pa
         encoding="utf-8",
     )
 
-    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    cfg = DiffGuardConfig(src_dir="src")
     with LocalSandboxRunner(tmp_path, cfg) as sandbox:
-        # Run with coverage: line 3 (return 0) is uncovered!
         out = sandbox.run_pytest(collect_coverage=True, cov_target="src")
         assert out.result.exit_code == 0
         assert out.coverage_data_path is not None
@@ -74,7 +91,6 @@ def test_local_sandbox_isolation_overrides_and_incremental_coverage(tmp_path: Pa
         assert cov_res.uncovered_lines_by_file == {"src/billing.py": [3]}
         assert 0.5 < cov_res.line_coverage < 1.0
 
-        # File override in sandbox must NOT mutate host repo
         override_out = sandbox.run_pytest(
             file_overrides={"src/billing.py": "def fee(amount: int) -> int:\n    return 999\n"},
             fail_fast=True,
@@ -83,70 +99,8 @@ def test_local_sandbox_isolation_overrides_and_incremental_coverage(tmp_path: Pa
         assert "return 10" in (tmp_path / "src" / "billing.py").read_text(encoding="utf-8")
 
 
-def test_docker_sandbox_runner_hardened_configuration(tmp_path: Path) -> None:
-    (tmp_path / "src").mkdir()
-    mock_container = MagicMock()
-
-    def _fake_exec_run(cmd, workdir, environment, demux):
-        # Simulate pytest creating junit.xml inside host_out_dir
-        junit_arg = next(a for a in cmd if a.startswith("--junitxml="))
-        container_junit = junit_arg.split("=", 1)[1]
-        # Map /tmp/sandbox_out/<run_id>/junit.xml back to host_out_dir
-        run_id = container_junit.split("/")[3]
-        host_junit = runner._host_out_dir / run_id / "junit.xml"
-        host_junit.write_text(
-            '<testsuite><testcase classname="t" name="test_ok"/></testsuite>',
-            encoding="utf-8",
-        )
-        return MagicMock(exit_code=0, output=(b"1 passed\n", b""))
-
-    mock_container.exec_run.side_effect = _fake_exec_run
-    mock_client = MagicMock()
-    mock_client.containers.run.return_value = mock_container
-
-    cfg = DiffGuardConfig(sandbox_mode="docker", sandbox_timeout_sec=10)
-    runner = DockerSandboxRunner(tmp_path, cfg, docker_client=mock_client)
-    with runner:
-        out = runner.run_pytest(tests=["tests/test_x.py"])
-
-    assert out.result.exit_code == 0
-    assert out.result.passed_count == 1
-    run_kwargs = mock_client.containers.run.call_args.kwargs
-    assert run_kwargs["network_disabled"] is True
-    assert run_kwargs["mem_limit"] == "512m"
-    assert run_kwargs["user"] == "1000:1000"
-    assert run_kwargs["volumes"][str(tmp_path.resolve())]["mode"] == "ro"
-    mock_container.remove.assert_called_once_with(force=True)
-
-
-def test_docker_sandbox_runner_detects_timeout_sigkill_exit_137(tmp_path: Path) -> None:
-    """Regression test: container.kill() causing exec_run exit_code=137 sets timed_out=True."""
-    import time
-
-    (tmp_path / "src").mkdir()
-    mock_container = MagicMock()
-
-    def _slow_exec_run(cmd, workdir, environment, demux):
-        time.sleep(1.5)
-        return MagicMock(exit_code=137, output=(b"", b""))
-
-    mock_container.exec_run.side_effect = _slow_exec_run
-    mock_client = MagicMock()
-    mock_client.containers.run.return_value = mock_container
-
-    cfg = DiffGuardConfig(sandbox_mode="docker", sandbox_timeout_sec=1)
-    runner = DockerSandboxRunner(tmp_path, cfg, docker_client=mock_client)
-    with runner:
-        out = runner.run_pytest(tests=["tests/test_x.py"], timeout_sec=1)
-
-    assert out.result.timed_out is True
-    assert out.result.exit_code == 124
-    mock_container.kill.assert_called_once()
-    mock_container.remove.assert_called_once_with(force=True)
-
-
 def test_workspace_pool_reuses_workers_without_full_recopy_and_isolates_overlays(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import diffguard.sandbox.runner as runner_mod
 
@@ -170,7 +124,7 @@ def test_workspace_pool_reuses_workers_without_full_recopy_and_isolates_overlays
 
     monkeypatch.setattr(runner_mod, "_copy_repo_tree", _counting_copy)
 
-    cfg = DiffGuardConfig(sandbox_mode="local", mutation_workers=2)
+    cfg = DiffGuardConfig(mutation_workers=2)
     with LocalSandboxRunner(tmp_path, cfg) as sandbox:
         for i in range(6):
             if i % 2 == 0:
@@ -181,78 +135,20 @@ def test_workspace_pool_reuses_workers_without_full_recopy_and_isolates_overlays
                 )
                 assert out.result.exit_code != 0
             else:
-                # Overlays from previous run must be byte-exact restored and unlinked
                 out = sandbox.run_pytest(tests=["tests/test_calc.py"])
                 assert out.result.exit_code == 0
 
-        # Ensure ephemeral extra_file never lingered in any worker workspace
         assert copy_calls <= 2
-        for worker_dir in (sandbox._artifact_dir / "pool").glob("worker_*"):  # type: ignore[union-attr]
+        assert sandbox._artifact_dir is not None
+        for worker_dir in (sandbox._artifact_dir / "pool").glob("worker_*"):
             assert not (worker_dir / "repo" / "tests" / "test_ephemeral.py").exists()
             assert "x * 2" in (worker_dir / "repo" / "src" / "calc.py").read_text(encoding="utf-8")
 
 
-def test_env_builder_dependency_fingerprint_and_cached_image_reuse(tmp_path: Path) -> None:
-    from diffguard.sandbox import compute_dependency_fingerprint, ensure_repo_sandbox_image
-
-    # No manifests -> empty fingerprint -> use base image directly
-    fp0, specs0, meta0 = compute_dependency_fingerprint(tmp_path)
-    assert fp0 == ""
-    assert specs0 == []
-    assert meta0 is None
-
-    (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "demo-app"\nversion = "1.2.3"\n'
-        'dependencies = ["httpx>=0.27"]\n\n'
-        '[project.optional-dependencies]\ntest = ["pytest-mock>=3.14"]\n',
-        encoding="utf-8",
-    )
-    (tmp_path / "requirements.txt").write_text("# comment\npydantic>=2.0\n", encoding="utf-8")
-
-    fp1, specs1, meta1 = compute_dependency_fingerprint(tmp_path)
-    assert len(fp1) == 64
-    assert specs1 == ["httpx>=0.27", "pytest-mock>=3.14", "pydantic>=2.0"]
-    assert meta1 == ("demo-app", "1.2.3")
-
-    expected_tag = f"diffguard-env:{fp1[:12]}"
-
-    # Cache hit skips build
-    hit_client = MagicMock()
-    hit_client.images.get.return_value = MagicMock()
-    assert (
-        ensure_repo_sandbox_image(tmp_path, "diffguard-sandbox:latest", hit_client) == expected_tag
-    )
-    hit_client.images.build.assert_not_called()
-
-    # Cache miss builds image
-    miss_client = MagicMock()
-    miss_client.images.get.side_effect = KeyError("not found")
-    assert (
-        ensure_repo_sandbox_image(tmp_path, "diffguard-sandbox:latest", miss_client) == expected_tag
-    )
-    miss_client.images.build.assert_called_once()
-    assert miss_client.images.build.call_args.kwargs["tag"] == expected_tag
-
-    # Build failure falls back gracefully to base image
-    fail_client = MagicMock()
-    fail_client.images.get.side_effect = KeyError("not found")
-    fail_client.images.build.side_effect = RuntimeError("network offline")
-    assert (
-        ensure_repo_sandbox_image(tmp_path, "diffguard-sandbox:latest", fail_client)
-        == "diffguard-sandbox:latest"
-    )
-
-
-def test_root_package_src_dir_pythonpath_and_requirements_filtering(
+def test_root_package_src_dir_pythonpath(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import os
-    import subprocess
-
-    from diffguard.sandbox import compute_dependency_fingerprint
-
-    # Root-level package `httpx/` containing `__init__.py` must NOT be added directly to PYTHONPATH
     (tmp_path / "httpx").mkdir()
     (tmp_path / "httpx" / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
     (tmp_path / "tests").mkdir()
@@ -271,36 +167,13 @@ def test_root_package_src_dir_pythonpath_and_requirements_filtering(
         return orig_popen(*args, **kwargs)  # type: ignore[call-overload]
 
     monkeypatch.setattr(subprocess, "Popen", _spy_popen)
-    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="httpx")
+    cfg = DiffGuardConfig(src_dir="httpx")
     with LocalSandboxRunner(tmp_path, cfg) as sandbox:
         out = sandbox.run_pytest(tests=["tests/test_pkg.py"])
     assert out.result.exit_code == 0
     assert captured_pythonpaths
     pp_entries = captured_pythonpaths[0].split(os.pathsep)
     assert not any(entry.replace("\\", "/").endswith("/httpx") for entry in pp_entries)
-
-    # Requirements filtering skips editable/local lines and dev-only docs tools like mkdocs
-    (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "demo-pkg"\nversion = "0.1.0"\n'
-        'dependencies = ["anyio"]\n\n'
-        "[project.optional-dependencies]\n"
-        'http2 = ["h2>=3,<5"]\n'
-        'docs = ["mkdocs>=1.6"]\n'
-        'all = ["demo-pkg[http2]"]\n',
-        encoding="utf-8",
-    )
-    (tmp_path / "requirements.txt").write_text(
-        "-e .\n"
-        ".\n"
-        "anyio==4.4.0\n"
-        "mkdocs==1.6.0\n"
-        "mkautodoc==0.2.0\n"
-        "mkdocs-material>=9.5\n"
-        "httpcore>=1.0.0 # core dep\n",
-        encoding="utf-8",
-    )
-    _, specs, _ = compute_dependency_fingerprint(tmp_path)
-    assert specs == ["anyio", "h2>=3,<5", "anyio==4.4.0", "httpcore>=1.0.0"]
 
 
 def test_build_pytest_args_large_test_list_uses_python_wrapper(tmp_path: Path) -> None:
@@ -337,7 +210,7 @@ def test_sandbox_pytest_args_filters_network_marker(tmp_path: Path) -> None:
         "    assert True\n",
         encoding="utf-8",
     )
-    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_pytest_args=["-m", "not network"])
+    cfg = DiffGuardConfig(sandbox_pytest_args=["-m", "not network"])
     with LocalSandboxRunner(tmp_path, cfg) as sandbox:
         out = sandbox.run_pytest(tests=["tests/test_net.py"])
     assert out.result.exit_code == 0
@@ -345,8 +218,6 @@ def test_sandbox_pytest_args_filters_network_marker(tmp_path: Path) -> None:
 
 
 def test_audit_ro_blocks_writes_and_side_channel_survives_except_swallow(tmp_path: Path) -> None:
-    import subprocess
-
     from diffguard.models.mutation import MutantStatus
     from diffguard.mutation import BoundaryCompareSwap, MutantGenerator, MutantRunner
 
@@ -383,7 +254,6 @@ def test_audit_ro_blocks_writes_and_side_channel_survives_except_swallow(tmp_pat
         f"        sqlite3.connect({str(repo / 'db.sqlite')!r})\n"
         "    except Exception:\n"
         "        pass\n"
-        "    # Read-only git and python child are allowed\n"
         "    assert subprocess.run([sys.executable, '-c', 'pass']).returncode == 0\n"
         "    assert subprocess.run(['git', 'status', '--short']).returncode == 0\n",
         encoding="utf-8",
@@ -394,7 +264,7 @@ def test_audit_ro_blocks_writes_and_side_channel_survives_except_swallow(tmp_pat
         "src/mod.py",
         [2],
     )
-    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_policy="audit-ro", mutation_workers=1)
+    cfg = DiffGuardConfig(sandbox_policy="audit-ro", mutation_workers=1)
     with LocalSandboxRunner(repo, cfg) as sandbox:
         summary = MutantRunner(cfg).run(
             muts, sandbox, selected_tests=["tests/test_audit.py::test_swallowed_write"]
@@ -426,7 +296,7 @@ def test_audit_ro_blocks_non_whitelisted_subprocess(tmp_path: Path) -> None:
         "    raise AssertionError('expected audit-ro block')\n",
         encoding="utf-8",
     )
-    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_policy="audit-ro")
+    cfg = DiffGuardConfig(sandbox_policy="audit-ro")
     with LocalSandboxRunner(repo, cfg) as sandbox:
         out = sandbox.run_pytest(
             tests=["tests/test_sub.py::test_bad_cmd"],
@@ -438,10 +308,9 @@ def test_audit_ro_blocks_non_whitelisted_subprocess(tmp_path: Path) -> None:
 def test_plugin_safe_pytest_args_with_addopts_cov_and_cache_fixture(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "tests").mkdir()
-    (repo_calc := tmp_path / "src" / "calc.py").write_text(
+    (tmp_path / "src" / "calc.py").write_text(
         "def inc(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
     )
-    assert repo_calc.is_file()
     (tmp_path / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\naddopts = "--cov=src"\n',
         encoding="utf-8",
@@ -453,7 +322,7 @@ def test_plugin_safe_pytest_args_with_addopts_cov_and_cache_fixture(tmp_path: Pa
         "    assert cache.get('k', None) == 2\n",
         encoding="utf-8",
     )
-    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    cfg = DiffGuardConfig(src_dir="src")
     with LocalSandboxRunner(tmp_path, cfg) as sandbox:
         out = sandbox.run_pytest(
             tests=["tests/test_cache.py::test_with_cache"],
@@ -462,3 +331,43 @@ def test_plugin_safe_pytest_args_with_addopts_cov_and_cache_fixture(tmp_path: Pa
         )
     assert out.result.exit_code == 0
     assert out.result.passed_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_pytest_async_timeout_kills_process_tree(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    pid_file = tmp_path / "async_grandchild.pid"
+    (repo / "tests" / "test_hang.py").write_text(
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n\n"
+        "def test_spawn_and_hang():\n"
+        f"    pid_path = Path({str(pid_file)!r})\n"
+        "    code = (\n"
+        "        'import os, sys, time; from pathlib import Path; '\n"
+        "        'Path(sys.argv[1]).write_text(str(os.getpid()), encoding=\"utf-8\"); '\n"
+        "        'time.sleep(30)'\n"
+        "    )\n"
+        "    proc = subprocess.Popen([sys.executable, '-c', code, str(pid_path)])\n"
+        "    for _ in range(50):\n"
+        "        if pid_path.is_file():\n"
+        "            break\n"
+        "        time.sleep(0.05)\n"
+        "    proc.wait()\n",
+        encoding="utf-8",
+    )
+    cfg = DiffGuardConfig(sandbox_timeout_sec=2)
+    with LocalSandboxRunner(repo, cfg) as sandbox:
+        out = await sandbox.run_pytest_async(
+            tests=["tests/test_hang.py::test_spawn_and_hang"], timeout_sec=2
+        )
+    assert out.result.timed_out is True
+    assert out.result.exit_code == 124
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and _pid_is_alive(grandchild_pid):
+        time.sleep(0.1)
+    assert not _pid_is_alive(grandchild_pid)

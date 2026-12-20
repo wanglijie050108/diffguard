@@ -61,6 +61,7 @@ class MutationSummary(BaseModel):
     )
     skipped: int
     hook_fallback_count: int = 0
+    truncated: bool = False
     mutation_score: float | None = Field(
         default=None,
         ge=0.0,
