@@ -1,0 +1,634 @@
+{
+  "schema_version": "2.0",
+  "since": "2026-01-01",
+  "oss_count": 20,
+  "private_count": 6,
+  "total_count": 26,
+  "variance_sample_count": 6,
+  "tasks": [
+    {
+      "task_id": "click_07c909f2",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "07c909f23f0f83b5ca137c167b9a134d66201f67",
+      "commit_date": "2026-07-08",
+      "subject": "Validate style() color arguments, fix explicit black color argument",
+      "target_test_files": [
+        "tests/test_utils/test_style.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_utils/test_style.py"
+      ],
+      "changed_src_files": [
+        "src/click/termui.py"
+      ],
+      "src_changed_lines": 42,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": true
+    },
+    {
+      "task_id": "packaging_f91ea793",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "f91ea7931fa551eb498ca2cdf5644dbbf20bcbc6",
+      "commit_date": "2026-11-19",
+      "subject": "fix: defer formatting parse exception messages (#1554)",
+      "target_test_files": [
+        "tests/test_markers.py",
+        "tests/test_requirements.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_markers.py",
+        "tests/test_requirements.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/markers.py",
+        "src/packaging/requirements.py"
+      ],
+      "src_changed_lines": 19,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": true
+    },
+    {
+      "task_id": "typer_b9b2fb21",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "b9b2fb210b0ab7e3b8b140ac1e62530e60fcebee",
+      "commit_date": "2026-11-26",
+      "subject": "🐛 Ensure that `allow_dash` works with a `Path` annotation (#2029)",
+      "target_test_files": [
+        "tests/test_coercion.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_coercion.py"
+      ],
+      "changed_src_files": [
+        "typer/_param_types.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": true
+    },
+    {
+      "task_id": "rich_73ee8232",
+      "kind": "oss",
+      "repo": "rich",
+      "src_dir": "rich",
+      "package_name": "rich",
+      "commit_sha": "73ee8232e7ea72a90130ccf67d8ffefd4122e9f4",
+      "commit_date": "2026-01-24",
+      "subject": "fix fonts",
+      "target_test_files": [
+        "tests/test_cells.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_cells.py"
+      ],
+      "changed_src_files": [
+        "rich/cells.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": true
+    },
+    {
+      "task_id": "click_7e2545f4",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "7e2545f4d99bf0233020e6e1c04d2f4e2f46b259",
+      "commit_date": "2026-11-18",
+      "subject": "Fix name clash after normalization such that name becomes unreachable",
+      "target_test_files": [
+        "tests/test_options.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_options.py"
+      ],
+      "changed_src_files": [
+        "src/click/core.py"
+      ],
+      "src_changed_lines": 31,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_0efe21aa",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "0efe21aa398df645c259ee31e54a8a4400b1fc6b",
+      "commit_date": "2026-11-16",
+      "subject": "feat: expose syntax error details on InvalidRequirement and InvalidMarker (#1547)",
+      "target_test_files": [
+        "tests/test_markers.py",
+        "tests/test_requirements.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_markers.py",
+        "tests/test_requirements.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/markers.py",
+        "src/packaging/requirements.py"
+      ],
+      "src_changed_lines": 45,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_4e70e62d",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "4e70e62d740aa301b183446cb578326f28d6253b",
+      "commit_date": "2026-11-09",
+      "subject": "🐛 Escape terminal controls in Pydantic validation errors (#2005)",
+      "target_test_files": [
+        "tests/test_coercion.py",
+        "tests/test_terminal_control_characters.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_coercion.py",
+        "tests/test_terminal_control_characters.py"
+      ],
+      "changed_src_files": [
+        "typer/_display.py"
+      ],
+      "src_changed_lines": 8,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "rich_39ee57df",
+      "kind": "oss",
+      "repo": "rich",
+      "src_dir": "rich",
+      "package_name": "rich",
+      "commit_sha": "39ee57dfe70614381c3ebce34cb35cab557af2f5",
+      "commit_date": "2026-01-23",
+      "subject": "fix background style with soft wrap",
+      "target_test_files": [
+        "tests/test_text.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_text.py"
+      ],
+      "changed_src_files": [
+        "rich/console.py"
+      ],
+      "src_changed_lines": 11,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "click_c53d3732",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "c53d3732b98c764932e146c007146ad402acb229",
+      "commit_date": "2026-10-06",
+      "subject": "Fix `show_envvar` output for a sequence or an empty `envvar`",
+      "target_test_files": [
+        "tests/test_options.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_options.py"
+      ],
+      "changed_src_files": [
+        "src/click/core.py"
+      ],
+      "src_changed_lines": 23,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_5a7d3386",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "5a7d3386d2777180a381eb947f21293124ce8df5",
+      "commit_date": "2026-11-13",
+      "subject": "fix(requirements): parse === followed by a spaced specifier (#1531)",
+      "target_test_files": [
+        "tests/test_requirements.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_requirements.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/_parser.py"
+      ],
+      "src_changed_lines": 3,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_8e75bc35",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "8e75bc3565d5dc270cd4ef3b09b5b2abf9f8491a",
+      "commit_date": "2026-06-03",
+      "subject": "🐛 Respect wait=False when launching URLs with xdg-open (#1820)",
+      "target_test_files": [
+        "tests/test_launch.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_launch.py"
+      ],
+      "changed_src_files": [
+        "typer/main.py"
+      ],
+      "src_changed_lines": 8,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "click_f58ca3e8",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "f58ca3e81424a35626c8a475eb59ab95589008ce",
+      "commit_date": "2026-08-28",
+      "subject": "Fix `copy`, `deepcopy` and `pickle` of `Sentinel` members",
+      "target_test_files": [
+        "tests/test_utils/test_sentinel.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_utils/test_sentinel.py"
+      ],
+      "changed_src_files": [
+        "src/click/_utils.py"
+      ],
+      "src_changed_lines": 9,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_8efde605",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "8efde605cc2666f4ab75e028b578b395ba288401",
+      "commit_date": "2026-11-14",
+      "subject": "fix(dependency-groups): report self-inclusion for unnormalized spellings (#1519)",
+      "target_test_files": [
+        "tests/test_dependency_groups.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_dependency_groups.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/dependency_groups.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_06fce7dc",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "06fce7dc851de662792c840320abe990ddd3566e",
+      "commit_date": "2026-06-02",
+      "subject": "🐛 Ensure that the default of a list argument is used correctly (#1821)",
+      "target_test_files": [
+        "tests/test_types.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_types.py"
+      ],
+      "changed_src_files": [
+        "typer/_click/parser.py"
+      ],
+      "src_changed_lines": 6,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "click_047adef2",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "047adef258fc25566163ffc3efd14effc0ef7352",
+      "commit_date": "2026-07-31",
+      "subject": "Preserve declaration order of help option names",
+      "target_test_files": [
+        "tests/test_commands.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_commands.py"
+      ],
+      "changed_src_files": [
+        "src/click/core.py"
+      ],
+      "src_changed_lines": 15,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_a03bde12",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "a03bde12d560b16b175c336c373040347773ce03",
+      "commit_date": "2026-11-11",
+      "subject": "fix: Requirement pickle handle inner prereleases (#1462)",
+      "target_test_files": [
+        "tests/test_requirements.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_requirements.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/requirements.py"
+      ],
+      "src_changed_lines": 46,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_5568bab2",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "5568bab22f9de34dbcd25e02a566505a11349d35",
+      "commit_date": "2026-05-27",
+      "subject": "🐛 Ensure that an envvar set for a `typer.Option` list is split on whitespace (#1791)",
+      "target_test_files": [
+        "tests/test_others.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_others.py"
+      ],
+      "changed_src_files": [
+        "typer/core.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "click_71f2bafa",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "71f2bafa541e7f798834e74076786ff4281ac83e",
+      "commit_date": "2026-07-01",
+      "subject": "Strip all ANSI sequences",
+      "target_test_files": [
+        "tests/test_compat.py",
+        "tests/test_formatting.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_compat.py",
+        "tests/test_formatting.py"
+      ],
+      "changed_src_files": [
+        "src/click/_compat.py"
+      ],
+      "src_changed_lines": 6,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_cd91074b",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "cd91074b050056e2013c08611370abb4138165e7",
+      "commit_date": "2026-11-12",
+      "subject": "fix(ranges): preserve overlapping literal pre-release opt-in (#1511)",
+      "target_test_files": [
+        "tests/test_ranges.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ranges.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/ranges.py"
+      ],
+      "src_changed_lines": 35,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_dfb21ad0",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "dfb21ad034804584702d553ebfba40d8f4d791b9",
+      "commit_date": "2026-04-26",
+      "subject": "🚸 Don't truncate code lines in traceback when formatted with Rich (#1695)",
+      "target_test_files": [
+        "tests/test_tracebacks.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_tracebacks.py"
+      ],
+      "changed_src_files": [
+        "typer/rich_utils.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "variance_sample": false
+    },
+    {
+      "task_id": "priv_01_tiered_billing",
+      "kind": "private",
+      "repo": "private",
+      "src_dir": "src",
+      "package_name": "src",
+      "module_dir": "benchmarks/private_modules/priv_01_tiered_billing",
+      "target_test_files": [
+        "tests/test_app.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ground_truth.py"
+      ],
+      "changed_src_files": [
+        "src/app.py"
+      ],
+      "pytest_extra_args": [],
+      "variance_sample": true
+    },
+    {
+      "task_id": "priv_02_subscription_fsm",
+      "kind": "private",
+      "repo": "private",
+      "src_dir": "src",
+      "package_name": "src",
+      "module_dir": "benchmarks/private_modules/priv_02_subscription_fsm",
+      "target_test_files": [
+        "tests/test_app.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ground_truth.py"
+      ],
+      "changed_src_files": [
+        "src/app.py"
+      ],
+      "pytest_extra_args": [],
+      "variance_sample": false
+    },
+    {
+      "task_id": "priv_03_rbac_policy",
+      "kind": "private",
+      "repo": "private",
+      "src_dir": "src",
+      "package_name": "src",
+      "module_dir": "benchmarks/private_modules/priv_03_rbac_policy",
+      "target_test_files": [
+        "tests/test_app.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ground_truth.py"
+      ],
+      "changed_src_files": [
+        "src/app.py"
+      ],
+      "pytest_extra_args": [],
+      "variance_sample": true
+    },
+    {
+      "task_id": "priv_04_quota_window",
+      "kind": "private",
+      "repo": "private",
+      "src_dir": "src",
+      "package_name": "src",
+      "module_dir": "benchmarks/private_modules/priv_04_quota_window",
+      "target_test_files": [
+        "tests/test_app.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ground_truth.py"
+      ],
+      "changed_src_files": [
+        "src/app.py"
+      ],
+      "pytest_extra_args": [],
+      "variance_sample": false
+    },
+    {
+      "task_id": "priv_05_inventory_ledger",
+      "kind": "private",
+      "repo": "private",
+      "src_dir": "src",
+      "package_name": "src",
+      "module_dir": "benchmarks/private_modules/priv_05_inventory_ledger",
+      "target_test_files": [
+        "tests/test_app.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ground_truth.py"
+      ],
+      "changed_src_files": [
+        "src/app.py"
+      ],
+      "pytest_extra_args": [],
+      "variance_sample": false
+    },
+    {
+      "task_id": "priv_06_webhook_retry",
+      "kind": "private",
+      "repo": "private",
+      "src_dir": "src",
+      "package_name": "src",
+      "module_dir": "benchmarks/private_modules/priv_06_webhook_retry",
+      "target_test_files": [
+        "tests/test_app.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ground_truth.py"
+      ],
+      "changed_src_files": [
+        "src/app.py"
+      ],
+      "pytest_extra_args": [],
+      "variance_sample": false
+    }
+  ]
+}

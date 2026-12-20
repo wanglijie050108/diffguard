@@ -1,0 +1,857 @@
+"""Equal-budget 3-arm (Arm A / B / C) benchmark harness for DiffGuard v2.0.
+
+Arms (identical model, temperature=0, max_turns=3, 180s cap):
+  - Arm A: Native pytest + generic self-review prompt.
+  - Arm B: pytest --cov (diff line/branch) + structured boundary checklist.
+  - Arm C: diffguard_mutation_hints + diffguard_check_diff via DiffGuardMCPServer.
+
+Supports --dry-run (0 LLM API calls), --resume, atomic JSON checkpointing, and
+hard --max-budget-usd enforcement before every LLM request.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.analyze_v2_results import (  # noqa: E402
+    DEFAULT_RESULTS_CSV,
+    DEFAULT_SUMMARY_JSON,
+    write_outputs,
+)
+from diffguard.config import DiffGuardConfig  # noqa: E402
+from diffguard.mcp.server import DiffGuardMCPServer  # noqa: E402
+
+DEFAULT_TASKS_FILE = REPO_ROOT / "benchmarks" / "v2_tasks.json"
+DEFAULT_RUNS_DIR = REPO_ROOT / "benchmarks" / "results" / "v2_runs"
+REPOS_DIR = REPO_ROOT / "benchmarks" / "repos"
+
+CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+# Conservative USD pricing per 1M tokens (input, output) for budget guarding.
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "deepseek-chat": (0.27, 1.10),
+    "deepseek-reasoner": (0.55, 2.19),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4o-mini": (0.15, 0.60),
+}
+DEFAULT_PRICING = (0.50, 2.00)
+
+
+def _load_dotenv(dotenv_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not dotenv_path.is_file():
+        return values
+    for raw in dotenv_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip().strip('"').strip("'")
+    return values
+
+
+def _estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    in_price, out_price = MODEL_PRICING_PER_1M.get(model, DEFAULT_PRICING)
+    return (prompt_tokens / 1_000_000.0) * in_price + (completion_tokens / 1_000_000.0) * out_price
+
+
+def _run(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout: int = 90,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _build_py_env(work_dir: Path, tmp_sub: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    py_paths: list[str] = []
+    if (work_dir / "src").is_dir():
+        py_paths.append(str(work_dir / "src"))
+    py_paths.append(str(work_dir))
+    existing = env.get("PYTHONPATH", "")
+    if existing:
+        py_paths.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    tmp_sub.mkdir(parents=True, exist_ok=True)
+    env["TEMP"] = str(tmp_sub)
+    env["TMP"] = str(tmp_sub)
+    env["TMPDIR"] = str(tmp_sub)
+    return env
+
+
+def _cleanup_task_workspace(task: dict[str, Any], work_dir: Path) -> None:
+    if task["kind"] == "oss":
+        repo_path = REPOS_DIR / str(task["repo"])
+        if work_dir.exists():
+            _run(["git", "worktree", "remove", "--force", str(work_dir)], cwd=repo_path, timeout=30)
+            if work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
+        _run(["git", "worktree", "prune"], cwd=repo_path, timeout=20)
+    else:
+        if work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _materialize_workspace(task: dict[str, Any], work_dir: Path) -> Path:
+    """Create an isolated repo where source changes appear as uncommitted working-tree diff."""
+    _cleanup_task_workspace(task, work_dir)
+    if task["kind"] == "oss":
+        repo_path = REPOS_DIR / str(task["repo"])
+        sha = str(task["commit_sha"])
+        res = _run(
+            ["git", "worktree", "add", "--detach", str(work_dir), sha],
+            cwd=repo_path,
+            timeout=90,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
+        # Revert target test files to C~1 so ground-truth tests never leak.
+        for tf in task["target_test_files"]:
+            co = _run(["git", "checkout", f"{sha}~1", "--", tf], cwd=work_dir, timeout=30)
+            if co.returncode != 0:
+                raise RuntimeError(f"git checkout parent test failed for {tf}: {co.stderr}")
+        # Reset index to C~1 so source diff (C~1 -> C) is a live uncommitted working-tree diff.
+        rst = _run(["git", "reset", "--mixed", f"{sha}~1"], cwd=work_dir, timeout=30)
+        if rst.returncode != 0:
+            raise RuntimeError(f"git reset --mixed failed: {rst.stderr}")
+        return work_dir
+
+    # Private module: create a fresh git repo with app_base committed as HEAD, then write app.py.
+    mod_dir = REPO_ROOT / str(task["module_dir"])
+    (work_dir / "src").mkdir(parents=True, exist_ok=True)
+    (work_dir / "tests").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(mod_dir / "src" / "app_base.py", work_dir / "src" / "app.py")
+    shutil.copy2(mod_dir / "tests" / "test_app.py", work_dir / "tests" / "test_app.py")
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "bench@diffguard.local"],
+        ["git", "config", "user.name", "DiffGuard Benchmark"],
+        ["git", "add", "."],
+        ["git", "commit", "-q", "-m", "baseline"],
+    ):
+        r = _run(cmd, cwd=work_dir, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError(f"git init private repo failed ({cmd}): {r.stderr}")
+    shutil.copy2(mod_dir / "src" / "app.py", work_dir / "src" / "app.py")
+    return work_dir
+
+
+def _extract_source_diff(task: dict[str, Any], work_dir: Path) -> str:
+    src_files = list(task["changed_src_files"])
+    res = _run(["git", "diff", "--", *src_files], cwd=work_dir, timeout=30)
+    diff_text = res.stdout.strip()
+    if len(diff_text) > 12000:
+        diff_text = diff_text[:12000] + "\n... (diff truncated)"
+    return diff_text
+
+
+def _extract_added_lines_by_file(diff_text: str) -> dict[str, set[int]]:
+    added: dict[str, set[int]] = {}
+    current_file: str | None = None
+    new_line = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            added.setdefault(current_file, set())
+        elif line.startswith("@@ "):
+            m = re.search(r"\+(\d+)", line)
+            new_line = int(m.group(1)) if m else 0
+        elif current_file is None:
+            continue
+        elif line.startswith("+") and not line.startswith("+++"):
+            added[current_file].add(new_line)
+            new_line += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            continue
+        elif line.startswith(" "):
+            new_line += 1
+    return added
+
+
+def _run_pytest_plain(
+    task: dict[str, Any],
+    work_dir: Path,
+    tmp_sub: Path,
+    label: str,
+    timeout: int = 90,
+) -> tuple[int, str]:
+    env = _build_py_env(work_dir, tmp_sub)
+    bt = tmp_sub / f"bt_{label}"
+    pc = tmp_sub / f"pc_{label}"
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-o",
+        f"cache_dir={pc}",
+        "--basetemp",
+        str(bt),
+        "--no-cov",
+        "--randomly-dont-reorganize",
+        *list(task.get("pytest_extra_args", [])),
+        "-q",
+        "--tb=short",
+        *list(task["target_test_files"]),
+    ]
+    try:
+        res = _run(cmd, cwd=work_dir, env=env, timeout=timeout)
+        out = (res.stdout + "\n" + res.stderr).strip()
+        return res.returncode, out[-2500:]
+    except subprocess.TimeoutExpired:
+        return 124, f"pytest timed out after {timeout}s"
+
+
+def _run_arm_b_cov(
+    task: dict[str, Any],
+    work_dir: Path,
+    tmp_sub: Path,
+    added_lines: dict[str, set[int]],
+    timeout: int = 90,
+) -> tuple[int, str]:
+    env = _build_py_env(work_dir, tmp_sub)
+    bt = tmp_sub / "bt_arm_b"
+    pc = tmp_sub / "pc_arm_b"
+    cov_json = tmp_sub / "cov_arm_b.json"
+    cov_file = tmp_sub / ".coverage_arm_b"
+    env["COVERAGE_FILE"] = str(cov_file)
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-o",
+        f"cache_dir={pc}",
+        "--basetemp",
+        str(bt),
+        "--randomly-dont-reorganize",
+        *list(task.get("pytest_extra_args", [])),
+        f"--cov={task['src_dir']}",
+        "--cov-branch",
+        f"--cov-report=json:{cov_json}",
+        "-q",
+        "--tb=short",
+        *list(task["target_test_files"]),
+    ]
+    try:
+        res = _run(cmd, cwd=work_dir, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"pytest --cov timed out after {timeout}s"
+
+    lines = [f"PYTEST_EXIT_CODE: {res.returncode}"]
+
+    if cov_json.is_file():
+        data = json.loads(cov_json.read_text(encoding="utf-8"))
+        files = data.get("files", {})
+        uncovered_report: list[str] = []
+        for rel_fp, expected_lines in sorted(added_lines.items()):
+            if not expected_lines:
+                continue
+            norm_rel = rel_fp.replace("\\", "/")
+            matched_entry = None
+            for k, v in files.items():
+                if k.replace("\\", "/").endswith(norm_rel):
+                    matched_entry = v
+                    break
+            if matched_entry is None:
+                continue
+            missing = sorted(expected_lines & set(matched_entry.get("missing_lines", [])))
+            partial = [
+                pair
+                for pair in matched_entry.get("missing_branches", [])
+                if pair and pair[0] in expected_lines
+            ]
+            if missing or partial:
+                uncovered_report.append(
+                    f"- {norm_rel}: missing_lines={missing}, missing_branches={partial[:8]}"
+                )
+        if uncovered_report:
+            lines.append("DIFF_COVERAGE_GAPS:")
+            lines.extend(uncovered_report)
+        else:
+            lines.append("DIFF_COVERAGE_GAPS: none (all added diff lines/branches hit)")
+    lines.append(
+        "BOUNDARY_CHECKLIST: Verify exact thresholds (< vs <=, > vs >=), empty/None inputs, "
+        "boolean combinations (and vs or), off-by-one counts, and error/edge statuses."
+    )
+    tail = (res.stdout + "\n" + res.stderr).strip()[-600:]
+    if tail:
+        lines.append("PYTEST_OUTPUT_TAIL:")
+        lines.append(tail)
+    return res.returncode, "\n".join(lines)
+
+
+def _format_arm_c_hints(payload: dict[str, Any]) -> str:
+    src_files = payload.get("changed_source_files") or []
+    target_tests = {
+        f.get("file_path"): f.get("recommended_test_file") for f in src_files if f.get("file_path")
+    }
+    symbols: list[str] = []
+    for f in src_files:
+        for sym in f.get("changed_symbols") or []:
+            if sym not in symbols:
+                symbols.append(str(sym))
+    hints = (payload.get("mutation_checkpoints") or [])[:15]
+    lines = [
+        "DIFFGUARD_MUTATION_HINTS:",
+        f"TARGET_TEST_FILES: {target_tests}",
+        f"CHANGED_SYMBOLS: {symbols[:12]}",
+        f"TOTAL_CANDIDATES: {payload.get('total_candidate_mutants', 0)}",
+    ]
+    for h in hints:
+        lines.append(
+            f"- {h.get('file_path')}:{h.get('line_no')} [{h.get('operator')}] "
+            f"`{h.get('original_code')}` -> `{h.get('mutated_code')}` | "
+            f"KILL_HINT: {h.get('kill_hint', '')}"
+        )
+    return "\n".join(lines)
+
+
+def _format_arm_c_check(payload: dict[str, Any]) -> str:
+    ms = payload.get("mutation") or {}
+    lines = [
+        f"DIFFGUARD_STATUS: {payload.get('gate_status') or payload.get('verdict')}",
+        f"RECALL_CONFIDENCE: {payload.get('recall_confidence')}",
+        f"INCREMENTAL_COVERAGE: line={payload.get('incremental_line_coverage')}, "
+        f"branch={payload.get('incremental_branch_coverage')}",
+        f"MUTATION_SUMMARY: score={ms.get('mutation_score')}, "
+        f"covered_only={ms.get('covered_mutation_score')}, "
+        f"killed={ms.get('killed')}, survived={ms.get('survived')}, "
+        f"no_coverage={ms.get('no_coverage')}",
+    ]
+    unc = payload.get("uncovered_lines_by_file") or {}
+    if unc:
+        lines.append(f"UNCOVERED_LINES: {unc}")
+    for m in (ms.get("survived_mutants") or [])[:10]:
+        lines.append(
+            f"- SURVIVED {m.get('file_path')}:{m.get('line_no')} [{m.get('operator')}]: "
+            f"`{m.get('original_code')}` -> `{m.get('mutated_code')}` | "
+            f"KILL_HINT: {m.get('kill_hint', '')}"
+        )
+    for m in (ms.get("no_coverage_mutants") or [])[:8]:
+        lines.append(
+            f"- NO_COVERAGE {m.get('file_path')}:{m.get('line_no')} [{m.get('operator')}]: "
+            f"KILL_HINT: {m.get('kill_hint', '')}"
+        )
+    exemplars = payload.get("exemplars") or []
+    if exemplars:
+        ex_ids = [e.get("test_node_id") for e in exemplars[:5] if e.get("test_node_id")]
+        lines.append(f"EXEMPLARS: {ex_ids}")
+    return "\n".join(lines)
+
+
+async def _run_arm_c_hints(work_dir: Path) -> str:
+    server = DiffGuardMCPServer(
+        default_repo_path=work_dir,
+        config=DiffGuardConfig(target_python=sys.executable),
+    )
+    payload = await server.call_tool_async(
+        "diffguard_mutation_hints",
+        {"repo_path": str(work_dir), "working_tree": True, "max_mutants": 20},
+    )
+    return _format_arm_c_hints(payload)
+
+
+async def _run_arm_c_check(work_dir: Path) -> tuple[str, bool]:
+    server = DiffGuardMCPServer(
+        default_repo_path=work_dir,
+        config=DiffGuardConfig(target_python=sys.executable),
+    )
+    payload = await server.call_tool_async(
+        "diffguard_check_diff",
+        {
+            "repo_path": str(work_dir),
+            "working_tree": True,
+            "max_mutants": 12,
+            "time_budget_sec": 30,
+        },
+    )
+    was_truncated = bool(payload.get("truncated")) or bool(
+        (payload.get("mutation") or {}).get("truncated")
+    )
+    return _format_arm_c_check(payload), was_truncated
+
+
+def _apply_test_snippet(test_path: Path, response_text: str) -> tuple[bool, str, str]:
+    """Append fenced Python code block to target test file if valid Python syntax."""
+    if response_text.strip().upper() == "DONE":
+        return False, "done", ""
+    matches = CODE_BLOCK_RE.findall(response_text)
+    if not matches:
+        return False, "no_code_block", ""
+    snippet = matches[-1].strip()
+    if not snippet:
+        return False, "empty_code_block", ""
+    original = test_path.read_text(encoding="utf-8")
+    candidate = original.rstrip() + "\n\n\n" + snippet + "\n"
+    try:
+        ast.parse(candidate, filename=str(test_path))
+    except SyntaxError as exc:
+        return False, f"syntax_error: {exc.msg} at line {exc.lineno}", original
+    test_path.write_text(candidate, encoding="utf-8")
+    return True, "applied", original
+
+
+def _evaluate_ground_truth(
+    task: dict[str, Any],
+    work_dir: Path,
+    tmp_sub: Path,
+) -> tuple[bool, bool, int, int]:
+    """Return (bug_caught, fixed_passed, fixed_exit_code, buggy_exit_code)."""
+    rc_fixed, _ = _run_pytest_plain(task, work_dir, tmp_sub, "gt_fixed")
+    fixed_passed = rc_fixed == 0
+
+    if task["kind"] == "oss":
+        # Swap ONLY source files back to C~1; keep agent's final target test file(s).
+        for sf in task["changed_src_files"]:
+            exists = _run(["git", "cat-file", "-e", f"HEAD:{sf}"], cwd=work_dir, timeout=15)
+            if exists.returncode == 0:
+                _run(["git", "checkout", "HEAD", "--", sf], cwd=work_dir, timeout=30)
+            else:
+                added_src = work_dir / sf
+                if added_src.exists():
+                    added_src.unlink()
+    else:
+        mod_dir = REPO_ROOT / str(task["module_dir"])
+        shutil.copy2(mod_dir / "src" / "app_buggy.py", work_dir / "src" / "app.py")
+
+    rc_buggy, _ = _run_pytest_plain(task, work_dir, tmp_sub, "gt_buggy")
+    bug_caught = fixed_passed and (rc_buggy == 1)
+    return bug_caught, fixed_passed, rc_fixed, rc_buggy
+
+
+def _call_chat_completion(
+    client: httpx.Client,
+    base_url: str,
+    api_key: str,
+    model: str,
+    temperature: float,
+    messages: list[dict[str, str]],
+    timeout_sec: float,
+) -> tuple[str, int, int]:
+    url = base_url.rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    body = {
+        "model": model,
+        "temperature": temperature,
+        "messages": messages,
+    }
+    resp = client.post(url, headers=headers, json=body, timeout=timeout_sec)
+    resp.raise_for_status()
+    data = resp.json()
+    content = str(data["choices"][0]["message"]["content"] or "")
+    usage = data.get("usage") or {}
+    return content, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+async def _run_single(
+    task: dict[str, Any],
+    arm: str,
+    rep: int,
+    *,
+    dry_run: bool,
+    model: str,
+    base_url: str,
+    api_key: str,
+    temperature: float,
+    max_turns: int,
+    timeout_sec: int,
+    tmp_root: Path,
+    budget_state: dict[str, float],
+    max_budget_usd: float,
+    http_client: httpx.Client | None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    work_dir = tmp_root / f"ws_{task['task_id']}_{arm}_r{rep}"
+    tmp_sub = tmp_root / f"tmp_{task['task_id']}_{arm}_r{rep}"
+    prompt_tokens = 0
+    completion_tokens = 0
+    cost_usd = 0.0
+    turns_used = 0
+    timed_out = False
+    truncated_count = 0
+    tool_elapsed_sec = 0.0
+    llm_elapsed_sec = 0.0
+    initial_prompt_chars = 0
+    prompt_chars_total = 0
+    arm_prompt_summary = {
+        "A": "native_pytest_generic_self_review",
+        "B": "pytest_cov_diff_gaps_boundary_checklist",
+        "C": "diffguard_mcp_mutation_hints_and_check_diff",
+    }.get(arm, "unknown")
+    error = ""
+    diagnostics_preview = ""
+    fixed_passed = False
+    bug_caught = False
+    rc_fixed = -1
+    rc_buggy = -1
+
+    try:
+        _materialize_workspace(task, work_dir)
+        diff_text = _extract_source_diff(task, work_dir)
+        added_lines = _extract_added_lines_by_file(diff_text)
+        target_rel = str(task["target_test_files"][0])
+        target_path = work_dir / target_rel
+        test_content = target_path.read_text(encoding="utf-8", errors="replace")
+        if len(test_content) > 10000:
+            test_content = test_content[-10000:]
+
+        if dry_run:
+            # Exercise real Arm A/B/C diagnostics with 0 LLM API calls.
+            t_tool = time.perf_counter()
+            if arm == "A":
+                rc_dry, diagnostics_preview = _run_pytest_plain(task, work_dir, tmp_sub, "dry_a")
+                if rc_dry == 124:
+                    timed_out = True
+            elif arm == "B":
+                rc_dry, diagnostics_preview = _run_arm_b_cov(task, work_dir, tmp_sub, added_lines)
+                if rc_dry == 124:
+                    timed_out = True
+            elif arm == "C":
+                h = await _run_arm_c_hints(work_dir)
+                c, was_trunc = await _run_arm_c_check(work_dir)
+                if was_trunc:
+                    truncated_count += 1
+                diagnostics_preview = h + "\n---\n" + c
+            else:
+                raise ValueError(f"Unknown arm: {arm}")
+            tool_elapsed_sec += time.perf_counter() - t_tool
+            bug_caught, fixed_passed, rc_fixed, rc_buggy = _evaluate_ground_truth(
+                task, work_dir, tmp_sub
+            )
+            turns_used = 0
+        else:
+            assert http_client is not None
+            arm_intro = ""
+            if arm == "C":
+                t_tool = time.perf_counter()
+                arm_intro = await _run_arm_c_hints(work_dir) + "\n\n"
+                tool_elapsed_sec += time.perf_counter() - t_tool
+            elif arm == "B":
+                arm_intro = (
+                    "Review diff line/branch coverage feedback carefully and check boundary "
+                    "conditions, None/empty inputs, boolean combinations, and error branches.\n\n"
+                )
+            else:
+                arm_intro = (
+                    "Write thorough regression unit tests covering the changed behavior.\n\n"
+                )
+
+            system_prompt = (
+                "You are a senior Python engineer adding regression tests to an existing pytest "
+                "file. Respond with a single fenced ```python block containing ONLY new test "
+                "functions (plus any needed imports) to append to the target test file. "
+                "Do not modify or weaken existing tests. If tests are already complete, reply DONE."
+            )
+            user_prompt = (
+                f"Target test file to append tests to: `{target_rel}`\n\n"
+                f"Source diff:\n```diff\n{diff_text}\n```\n\n"
+                f"{arm_intro}"
+                f"Existing test file (tail):\n```python\n{test_content}\n```\n"
+            )
+            initial_prompt_chars = len(system_prompt) + len(user_prompt)
+            prompt_chars_total = initial_prompt_chars
+            messages: list[dict[str, str]] = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+
+            for turn in range(1, max_turns + 1):
+                remaining_sec = timeout_sec - (time.perf_counter() - t0)
+                if remaining_sec <= 5.0:
+                    timed_out = True
+                    error = "wall_timeout"
+                    break
+                if budget_state["spent_usd"] >= max_budget_usd:
+                    error = "budget_exceeded"
+                    break
+
+                turns_used = turn
+                t_llm = time.perf_counter()
+                reply, p_tok, c_tok = _call_chat_completion(
+                    http_client,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    temperature=temperature,
+                    messages=messages,
+                    timeout_sec=min(60.0, remaining_sec),
+                )
+                llm_elapsed_sec += time.perf_counter() - t_llm
+                prompt_tokens += p_tok
+                completion_tokens += c_tok
+                delta_cost = _estimate_cost_usd(model, p_tok, c_tok)
+                cost_usd += delta_cost
+                budget_state["spent_usd"] += delta_cost
+                messages.append({"role": "assistant", "content": reply})
+
+                applied, status, backup = _apply_test_snippet(target_path, reply)
+                if status == "done":
+                    break
+                if not applied:
+                    feedback = (
+                        f"Your response was not applied ({status}). "
+                        "Provide one valid fenced ```python block or reply DONE."
+                    )
+                    prompt_chars_total += len(feedback)
+                    messages.append({"role": "user", "content": feedback})
+                    continue
+
+                t_tool = time.perf_counter()
+                if arm == "A":
+                    rc, out = _run_pytest_plain(task, work_dir, tmp_sub, f"turn{turn}_a")
+                    if rc == 124:
+                        timed_out = True
+                    diagnostics_preview = out[:600]
+                    if rc != 0:
+                        target_path.write_text(backup, encoding="utf-8")
+                    feedback = (
+                        f"pytest exit_code={rc}:\n{out}\n\n"
+                        "Self-review: if any test failed, fix your appended test; otherwise add "
+                        "missing regression assertions or reply DONE."
+                    )
+                elif arm == "B":
+                    rc, out = _run_arm_b_cov(task, work_dir, tmp_sub, added_lines)
+                    if rc == 124:
+                        timed_out = True
+                    diagnostics_preview = out[:600]
+                    if rc != 0:
+                        target_path.write_text(backup, encoding="utf-8")
+                    feedback = f"{out}\n\nAddress remaining gaps or reply DONE."
+                else:
+                    rc_plain, out_plain = _run_pytest_plain(
+                        task, work_dir, tmp_sub, f"turn{turn}_c"
+                    )
+                    if rc_plain == 124:
+                        timed_out = True
+                    if rc_plain != 0:
+                        target_path.write_text(backup, encoding="utf-8")
+                        diagnostics_preview = out_plain[:600]
+                        feedback = (
+                            f"Appended test failed (exit_code={rc_plain}):\n{out_plain}\n"
+                            "Fix the test assertions and resubmit, or reply DONE."
+                        )
+                    else:
+                        chk, was_trunc = await _run_arm_c_check(work_dir)
+                        if was_trunc:
+                            truncated_count += 1
+                        diagnostics_preview = chk[:600]
+                        feedback = f"{chk}\n\nKill remaining mutants/gaps or reply DONE."
+                tool_elapsed_sec += time.perf_counter() - t_tool
+
+                prompt_chars_total += len(feedback)
+                messages.append({"role": "user", "content": feedback})
+
+            bug_caught, fixed_passed, rc_fixed, rc_buggy = _evaluate_ground_truth(
+                task, work_dir, tmp_sub
+            )
+    except Exception as exc:
+        if "timeout" in type(exc).__name__.lower() or "timeout" in str(exc).lower():
+            timed_out = True
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        _cleanup_task_workspace(task, work_dir)
+        shutil.rmtree(tmp_sub, ignore_errors=True)
+
+    wall_elapsed_sec = round(time.perf_counter() - t0, 3)
+    return {
+        "task_id": task["task_id"],
+        "kind": task["kind"],
+        "repo": task["repo"],
+        "arm": arm,
+        "rep": rep,
+        "dry_run": dry_run,
+        "model": "dry-run" if dry_run else model,
+        "temperature": temperature,
+        "patch_strategy": "append_only_ast_validated",
+        "arm_prompt_summary": arm_prompt_summary,
+        "initial_prompt_chars": initial_prompt_chars,
+        "prompt_chars_total": prompt_chars_total,
+        "bug_caught": bug_caught,
+        "fixed_passed": fixed_passed,
+        "fixed_exit_code": rc_fixed,
+        "buggy_exit_code": rc_buggy,
+        "turns_used": turns_used,
+        "turns_completed": turns_used,
+        "timed_out": timed_out,
+        "truncated_count": truncated_count,
+        "elapsed_sec": wall_elapsed_sec,
+        "wall_elapsed_sec": wall_elapsed_sec,
+        "tool_elapsed_sec": round(tool_elapsed_sec, 3),
+        "llm_elapsed_sec": round(llm_elapsed_sec, 3),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "cost_usd": round(cost_usd, 6),
+        "diagnostics_preview": diagnostics_preview[:1000],
+        "error": error,
+    }
+
+
+def _build_schedule(
+    tasks: list[dict[str, Any]],
+    arms: list[str],
+    *,
+    dry_run: bool,
+    only_rep1: bool = False,
+) -> list[tuple[dict[str, Any], str, int]]:
+    schedule: list[tuple[dict[str, Any], str, int]] = []
+    for task in tasks:
+        reps = 1 if (dry_run or only_rep1 or not task.get("variance_sample")) else 3
+        for arm in arms:
+            for rep in range(1, reps + 1):
+                schedule.append((task, arm, rep))
+    return schedule
+
+
+async def _main_async(args: argparse.Namespace) -> int:
+    dotenv = _load_dotenv(REPO_ROOT / ".env")
+    api_key = os.environ.get(args.api_key_env) or dotenv.get(args.api_key_env, "")
+    base_url = (
+        args.base_url
+        or os.environ.get("DIFFGUARD_LLM_BASE_URL")
+        or dotenv.get("DIFFGUARD_LLM_BASE_URL", "https://api.deepseek.com/v1")
+    )
+    model = (
+        args.model
+        or os.environ.get("DIFFGUARD_TIER1_MODEL")
+        or dotenv.get("DIFFGUARD_TIER1_MODEL", "deepseek-chat")
+    )
+
+    if not args.dry_run and not api_key:
+        print(f"ERROR: Missing API key in env or .env ({args.api_key_env})", file=sys.stderr)
+        return 2
+
+    manifest = json.loads(args.tasks_file.read_text(encoding="utf-8"))
+    tasks: list[dict[str, Any]] = list(manifest["tasks"])
+    if args.task_ids:
+        wanted = {x.strip() for x in args.task_ids.split(",") if x.strip()}
+        tasks = [t for t in tasks if t["task_id"] in wanted]
+    if args.limit is not None:
+        tasks = tasks[: args.limit]
+
+    arms = [a.strip().upper() for a in args.arms.split(",") if a.strip()]
+    schedule = _build_schedule(tasks, arms, dry_run=args.dry_run, only_rep1=args.only_rep1)
+    print(
+        f"PLAN: tasks={len(tasks)} arms={arms} total_runs={len(schedule)} "
+        f"dry_run={args.dry_run} model={model}"
+    )
+
+    tmp_root: Path = args.tmp_dir.resolve()
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    budget_state = {"spent_usd": 0.0}
+    completed_records: list[dict[str, Any]] = []
+    http_client = None if args.dry_run else httpx.Client()
+
+    try:
+        for idx, (task, arm, rep) in enumerate(schedule, start=1):
+            out_path = args.output_dir / f"{task['task_id']}__{arm}__r{rep}.json"
+            if args.resume and out_path.is_file():
+                rec = json.loads(out_path.read_text(encoding="utf-8"))
+                completed_records.append(rec)
+                budget_state["spent_usd"] += float(rec.get("cost_usd", 0.0))
+                print(f"[{idx}/{len(schedule)}] SKIP (resume) {out_path.name}")
+                continue
+
+            if not args.dry_run and budget_state["spent_usd"] >= args.max_budget_usd:
+                print(
+                    f"BUDGET STOP: spent=${budget_state['spent_usd']:.4f} "
+                    f">= max=${args.max_budget_usd:.4f}"
+                )
+                break
+
+            rec = await _run_single(
+                task,
+                arm,
+                rep,
+                dry_run=args.dry_run,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                temperature=args.temperature,
+                max_turns=args.max_turns,
+                timeout_sec=args.timeout_sec,
+                tmp_root=tmp_root,
+                budget_state=budget_state,
+                max_budget_usd=args.max_budget_usd,
+                http_client=http_client,
+            )
+            _atomic_write_json(out_path, rec)
+            completed_records.append(rec)
+            print(
+                f"[{idx}/{len(schedule)}] {task['task_id']} arm={arm} r={rep} "
+                f"caught={rec['bug_caught']} fixed={rec['fixed_passed']} "
+                f"t={rec['elapsed_sec']}s err={rec['error'] or 'none'}"
+            )
+    finally:
+        if http_client is not None:
+            http_client.close()
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    if not args.dry_run:
+        write_outputs(completed_records, DEFAULT_SUMMARY_JSON, DEFAULT_RESULTS_CSV)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tasks-file", type=Path, default=DEFAULT_TASKS_FILE)
+    parser.add_argument("--model", type=str, default="")
+    parser.add_argument("--base-url", type=str, default="")
+    parser.add_argument("--api-key-env", type=str, default="DIFFGUARD_LLM_API_KEY")
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--max-turns", type=int, default=3)
+    parser.add_argument("--timeout-sec", type=int, default=180)
+    parser.add_argument("--max-budget-usd", type=float, default=10.0)
+    parser.add_argument("--arms", type=str, default="A,B,C")
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--task-ids", type=str, default="")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--only-rep1", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    parser.add_argument("--tmp-dir", type=Path, default=REPO_ROOT.parent / "_dg_bench_tmp")
+    args = parser.parse_args()
+    return asyncio.run(_main_async(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
