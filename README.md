@@ -93,12 +93,14 @@ jobs:
 | **私有匿名业务模块**（6 题，`rep=1`） | `83.3%` (`5/6`) / P50 `8.1s` | `83.3%` (`5/6`) / P50 `7.3s` | `83.3%` (`5/6`) / P50 `24.2s` | —（未重跑私有集） | `C vs A`: `p=1.0000`（零分歧）; `C vs B`: `p=1.0000` |
 
 - **v2.1 性能优化成果**：消除静默 `FALLBACK_FULL` 后，OSS 20 题 Arm C 的 **P50 墙钟耗时下降 53%**（`47.87s → 22.52s`），均值工具耗时下降 **47%**（`46.09s → 24.25s`），费用为四组最低（`$0.0934`）；Click / Typer / Rich 14 题截断从 `8 题 / 17 次` 清零至 `0`。
+- **Token 成本效率与低覆盖率表现（OSS 20 题，`rep=1`）**：DiffGuard (`v2.1`) 将高单价输出 Token（`completion_tokens`）削减了 **58.7%**（`27,757` vs Arm A `67,232`），总 API 费用为四组最低（`$0.0934`，较 Arm A `$0.1379` 降低 **32.3%**；JSON 未记录 `cached_tokens`，按无缓存折扣全价估算）。按 0-LLM 基线 diff 覆盖率分层，在低覆盖 diff（`<80%`，7 题）上捕获率为 **`71.4%`**（`5/7`，Arm A `42.9%` / Arm B `57.1%`），在高覆盖 diff（`>=80%`，10 题）上为 `60.0%`（Arm A `60.0%` / Arm B `40.0%`）。
 - **不夸大胜率**：在当前 20 道 OSS 题与 6 道私有题规模下，所有配对检验 **`p >= 0.2891`**，**未达到统计显著性**，不应宣称 DiffGuard 已显著超越原生 `pytest` 或 `pytest --cov`。
 
 ### 适用边界与已知局限
 - **样本范围**：外部真值基准限定于 2026 年 CLI/打包/终端渲染类 Python 修复（`click`、`packaging`、`typer`、`rich`）与 6 个私有匿名业务模块；`httpx` 无符合条件的 2026 源码修复，`pydantic` 因 `pydantic-core` 版本强锁未纳入。
 - **超大参数化测试文件**：如 `packaging/tests/test_requirements.py`（5,415 条用例），在 `30s` 预算内首次尝试 `--cov-context=test` 超时后自动降级为无 context 重试（实测 `8.6s–9.1s`），仍存在擦边超时风险（已通过 `--cov-fail-under=0` 避免仓库全量覆盖率阈值误报）。
 - **诚实降级**：在冷启动无索引且无匹配关联测试时，返回 `NO_COVERAGE` / `PARTIAL` 而非静默绿灯 `PASS`；含纯删除 hunk 的改动会触发 `DeletionAudit` 告警并降级 `WARN`；0 候选变异体的 Python diff 会显式标注 `NO_APPLICABLE_MUTANTS` 而非静默空白。
+- **评测审计边界披露（归入 v2.3 Roadmap，v2.2 暂未改动基准脚本）**：历史 `v2_runs/` 中 Arm B 在 4 道高覆盖 `packaging` 题上未附加 `--cov-fail-under=0`，触发仓库 `pyproject.toml` 的 `fail_under = 100` 导致测试通过仍被误回滚；Arm B 公平性对齐重验与 MCP `test_exemplars` 增强均已写入 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 10.4 节 v2.3 备忘。
 
 ---
 
