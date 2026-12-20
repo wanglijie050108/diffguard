@@ -1,17 +1,30 @@
 """DiffGuard — 轻量确定性 Diff 验证内核（CLI + MCP）。"""
 
-from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    __version__: str
+
+_CACHED_VERSION: str | None = None
 
 
 def get_diffguard_version() -> str:
-    """Return the installed DiffGuard package version via `importlib.metadata`."""
-    try:
-        return version("diffguard")
-    except PackageNotFoundError:
-        return "0.0.0-dev"
+    """Return the installed DiffGuard package version via lazy `importlib.metadata` lookup."""
+    global _CACHED_VERSION
+    if _CACHED_VERSION is None:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            _CACHED_VERSION = version("diffguard")
+        except PackageNotFoundError:
+            _CACHED_VERSION = "0.0.0-dev"
+    return _CACHED_VERSION
 
 
-__version__ = get_diffguard_version()
+def __getattr__(name: str) -> str:
+    if name == "__version__":
+        return get_diffguard_version()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def hello(target: str = "DiffGuard") -> str:

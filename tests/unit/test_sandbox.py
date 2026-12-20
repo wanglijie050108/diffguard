@@ -470,3 +470,73 @@ def test_build_pytest_args_cov_fail_under_zero_and_cov_context_toggle(tmp_path: 
     assert out.result.exit_code == 0
     assert out.result.passed_count == 1
     assert out.coverage_data_path is not None
+
+
+def test_local_sandbox_falls_back_to_repo_diffguard_tmp_on_mkdtemp_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "pkg.py").write_text("def val() -> int:\n    return 42\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_pkg.py").write_text(
+        "from src.pkg import val\ndef test_val():\n    assert val() == 42\n",
+        encoding="utf-8",
+    )
+
+    def _deny_mkdtemp(*args: object, **kwargs: object) -> str:
+        raise PermissionError("temp dir denied")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _deny_mkdtemp)
+
+    fallback_root = tmp_path / ".diffguard" / "tmp"
+    with LocalSandboxRunner(tmp_path, DiffGuardConfig(src_dir="src")) as sandbox:
+        assert sandbox._artifact_dir is not None
+        assert sandbox._artifact_dir.parent == fallback_root
+        assert sandbox._artifact_dir.is_dir()
+        artifact_dir = sandbox._artifact_dir
+        out = sandbox.run_pytest(tests=["tests/test_pkg.py"])
+        assert out.result.exit_code == 0
+        assert out.result.passed_count == 1
+
+    assert not artifact_dir.exists()
+
+
+def test_local_sandbox_falls_back_to_repo_diffguard_tmp_when_gettempdir_inside_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "pkg.py").write_text("def val() -> int:\n    return 7\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_pkg.py").write_text(
+        "from src.pkg import val\ndef test_val():\n    assert val() == 7\n",
+        encoding="utf-8",
+    )
+
+    mkdtemp_called = False
+
+    def _fail_if_mkdtemp_called(*args: object, **kwargs: object) -> str:
+        nonlocal mkdtemp_called
+        mkdtemp_called = True
+        raise AssertionError("tempfile.mkdtemp must not be called when gettempdir is inside repo")
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(tempfile, "mkdtemp", _fail_if_mkdtemp_called)
+
+    fallback_root = tmp_path / ".diffguard" / "tmp"
+    with LocalSandboxRunner(tmp_path, DiffGuardConfig(src_dir="src")) as sandbox:
+        assert sandbox._artifact_dir is not None
+        assert sandbox._artifact_dir.parent == fallback_root
+        assert sandbox._artifact_dir.is_dir()
+        artifact_dir = sandbox._artifact_dir
+        out = sandbox.run_pytest(tests=["tests/test_pkg.py"])
+        assert out.result.exit_code == 0
+        assert out.result.passed_count == 1
+
+    assert mkdtemp_called is False
+    assert not artifact_dir.exists()

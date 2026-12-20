@@ -218,55 +218,71 @@ class IndexStore:
         dirty_source_files: Iterable[str] | None = None,
         is_clean_baseline: bool = False,
         head_commit: str | None = None,
+        target_lines_by_file: dict[str, set[int]] | None = None,
     ) -> dict[str, dict[int, list[str]]]:
         """Persist per-file content-addressed coverage rows without polluting baseline SHAs."""
         if not cov_file.is_file():
             return {}
 
-        cov_data = CoverageData(basename=str(cov_file))
-        cov_data.read()
-
         now = time.time()
         norm_updated_tests = {normalize_repo_path(tf) for tf in (updated_test_files or ())}
         norm_dirty_sources = {normalize_repo_path(sf) for sf in (dirty_source_files or ())}
+        norm_target_lines: dict[str, set[int]] | None = None
+        if target_lines_by_file is not None:
+            norm_target_lines = {
+                normalize_repo_path(fp): {int(ln) for ln in lines}
+                for fp, lines in target_lines_by_file.items()
+                if lines
+            }
 
         extracted: dict[str, dict[int, list[str]]] = {}
         rows_to_insert: list[tuple[str, str, int, str, str, float]] = []
         dirty_snaps: list[tuple[str, str, bytes, float]] = []
         seen_dirty: set[str] = set()
 
-        for measured_file in cov_data.measured_files():
-            rel_path = normalize_repo_path(measured_file, self.repo_path)
-            info = file_sha256(self.repo_path / rel_path)
-            if info is None:
-                continue
-            blob_sha, raw_bytes = info
-            contexts_by_line = cov_data.contexts_by_lineno(measured_file)
-            if not contexts_by_line:
-                continue
+        if norm_target_lines is None or norm_target_lines:
+            cov_data = CoverageData(basename=str(cov_file))
+            cov_data.read()
 
-            per_file: dict[int, list[str]] = {}
-            for line_no, raw_contexts in contexts_by_line.items():
-                cleaned = sorted(
-                    {
-                        tid
-                        for raw_ctx in raw_contexts
-                        if (tid := clean_coverage_context_test_id(raw_ctx)) is not None
-                    }
-                )
-                if not cleaned:
+            for measured_file in cov_data.measured_files():
+                rel_path = normalize_repo_path(measured_file, self.repo_path)
+                allowed_lines: set[int] | None = None
+                if norm_target_lines is not None:
+                    allowed_lines = norm_target_lines.get(rel_path)
+                    if not allowed_lines:
+                        continue
+                info = file_sha256(self.repo_path / rel_path)
+                if info is None:
                     continue
-                ln_int = int(line_no)
-                per_file[ln_int] = cleaned
-                for tid in cleaned:
-                    test_file = normalize_repo_path(tid.split("::", 1)[0])
-                    rows_to_insert.append((rel_path, blob_sha, ln_int, tid, test_file, now))
+                blob_sha, raw_bytes = info
+                contexts_by_line = cov_data.contexts_by_lineno(measured_file)
+                if not contexts_by_line:
+                    continue
 
-            if per_file:
-                extracted[rel_path] = per_file
-                if rel_path in norm_dirty_sources and rel_path not in seen_dirty:
-                    seen_dirty.add(rel_path)
-                    dirty_snaps.append((rel_path, blob_sha, raw_bytes, now))
+                per_file: dict[int, list[str]] = {}
+                for line_no, raw_contexts in contexts_by_line.items():
+                    ln_int = int(line_no)
+                    if allowed_lines is not None and ln_int not in allowed_lines:
+                        continue
+                    cleaned = sorted(
+                        {
+                            tid
+                            for raw_ctx in raw_contexts
+                            if (tid := clean_coverage_context_test_id(raw_ctx)) is not None
+                        }
+                    )
+                    if not cleaned:
+                        continue
+                    per_file[ln_int] = cleaned
+                    for tid in cleaned:
+                        test_file = normalize_repo_path(tid.split("::", 1)[0])
+                        rows_to_insert.append((rel_path, blob_sha, ln_int, tid, test_file, now))
+
+                if per_file:
+                    extracted[rel_path] = per_file
+                    if rel_path in norm_dirty_sources and rel_path not in seen_dirty:
+                        seen_dirty.add(rel_path)
+                        dirty_snaps.append((rel_path, blob_sha, raw_bytes, now))
 
         test_state_rows: list[tuple[str, str, float]] = []
         for tf in sorted(norm_updated_tests):

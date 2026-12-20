@@ -18,12 +18,13 @@ DiffGuard v2.x 移除了内置的 LLM 自愈框架与 Docker 沙箱（详见 [AD
 2. **混合 RTS 与 `ON_DEMAND_LOCAL` 局部覆盖率**：
    - `.diffguard/index.db`（SQLite WAL 内容寻址缓存，CRLF/LF 归一化，单写防冲突）存储文件覆盖率、耗时与 `call_graph_files` 调用图。
    - 跨轮复用内存 `CallGraphEngine`（源码 diff 哈希未变时命中耗时 `<1ms`）。
-   - MCP `diffguard_check_diff` 默认采用 `ON_DEMAND_LOCAL` 局部覆盖率采集（优先运行改动测试文件，严禁在无缓存时静默回退全仓；无任何关联测试时显式返回 `NO_COVERAGE` / `PARTIAL`）。
+   - MCP `diffguard_check_diff` 默认采用 `ON_DEMAND_LOCAL` 局部覆盖率采集（优先运行改动测试文件，严禁在无缓存时静默回退全仓；无任何关联测试时显式返回 `NO_COVERAGE` / `PARTIAL`）；v2.2 起该模式下 `IndexStore` 仅落盘变更源码文件的 diff 变更行，避免整文件宽表写放大（实测 `click_7e2545f4`：`file_coverage` `486,001 → 4,554` 行、`index.db` `272.5 MB → 4.84 MB`、入库耗时 `5.09s/6.47s → 0.55s/0.67s`）。
 3. **字节偏移等换行 AST 变异 + `audit-ro` 只读沙箱**：
    - 基于 `tree-sitter` 字节偏移补丁，保持行号零漂移并通过 `compile()` 预检，支持 4 档分层采样（CLI 默认 `max_mutants=20`，MCP 默认 `12`）与 `-x --tb=no -q` 受控并行（1–4 workers）。
-   - 通过 `sitecustomize.py` 链式加载与 `sys.addaudithook` 侧信道审计实现零拷贝本地只读隔离。
+   - 通过 `sitecustomize.py` 链式加载与 `sys.addaudithook` 侧信道审计实现零拷贝本地只读隔离；受限环境下若 `%TEMP%` 不可写或静默回落至仓库内，自动改用 `<repo>/.diffguard/tmp` 并在结束后清理。
    - 严格 7 级裁决：`UNSAFE_LOCAL > TIMEOUT > INVALID > NO_TESTS > HOOK_MISSED > KILLED > SURVIVED`，**绝不将收集错误（含 `-x` 返回 `exit_code=1`）或超时计入 `KILLED`**。
-4. **懒加载官方 MCP Server**：基于 `mcp` SDK 的异步低级 `Server` + `stdio_server`，支持进度上报；CLI 导入阶段不加载 `mcp` / `starlette`。
+   - 当 `.py` 变更命中 0 个候选变异体（如仅改 kwargs、保序容器重构等）时，显式返回 `NO_APPLICABLE_MUTANTS` 与 `semantic_blind_spot_hint`，提示补充行为级边界断言。
+4. **懒加载官方 MCP Server**：基于 `mcp` SDK 的异步低级 `Server` + `stdio_server`，支持进度上报；`diffguard_mutation_hints` 与 `diffguard_check_diff` 响应暴露 `diffguard_version` 与 `package_path` 便于识别运行包版本。CLI 导入阶段不加载 `mcp` / `starlette` / `importlib.metadata`（版本信息按需惰性读取并缓存）。
 
 ---
 
@@ -97,7 +98,7 @@ jobs:
 ### 适用边界与已知局限
 - **样本范围**：外部真值基准限定于 2026 年 CLI/打包/终端渲染类 Python 修复（`click`、`packaging`、`typer`、`rich`）与 6 个私有匿名业务模块；`httpx` 无符合条件的 2026 源码修复，`pydantic` 因 `pydantic-core` 版本强锁未纳入。
 - **超大参数化测试文件**：如 `packaging/tests/test_requirements.py`（5,415 条用例），在 `30s` 预算内首次尝试 `--cov-context=test` 超时后自动降级为无 context 重试（实测 `8.6s–9.1s`），仍存在擦边超时风险（已通过 `--cov-fail-under=0` 避免仓库全量覆盖率阈值误报）。
-- **诚实降级**：在冷启动无索引且无匹配关联测试时，返回 `NO_COVERAGE` / `PARTIAL` 而非静默绿灯 `PASS`；含纯删除 hunk 的改动会触发 `DeletionAudit` 告警并降级 `WARN`。
+- **诚实降级**：在冷启动无索引且无匹配关联测试时，返回 `NO_COVERAGE` / `PARTIAL` 而非静默绿灯 `PASS`；含纯删除 hunk 的改动会触发 `DeletionAudit` 告警并降级 `WARN`；0 候选变异体的 Python diff 会显式标注 `NO_APPLICABLE_MUTANTS` 而非静默空白。
 
 ---
 

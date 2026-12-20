@@ -484,3 +484,64 @@ def test_call_graph_load_or_build_reuses_memory_cache_for_same_source_hash(
     e3 = CallGraphEngine.load_or_build(tmp_path, source_diff_hash="hash_v2")
     assert build_calls == 2
     assert e3 is not e1
+
+
+def test_index_store_update_filters_to_target_lines_only(tmp_path: Path) -> None:
+    import sqlite3
+
+    from coverage import CoverageData
+
+    from diffguard.impact.index_store import IndexStore
+    from diffguard.models.diff import ChangeType, FileDiff
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    a_py = tmp_path / "src" / "a.py"
+    b_py = tmp_path / "src" / "b.py"
+    t_py = tmp_path / "tests" / "test_a.py"
+    a_py.write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+    b_py.write_text("u = 1\nv = 2\n", encoding="utf-8")
+    t_py.write_text("def test_a():\n    assert True\n", encoding="utf-8")
+
+    cov_path = tmp_path / ".coverage"
+    cd = CoverageData(basename=str(cov_path))
+    cd.set_context("tests/test_a.py::test_a|run")
+    cd.add_lines({str(a_py): [1, 2, 3], str(b_py): [1, 2]})
+    cd.write()
+
+    store = IndexStore(tmp_path)
+    extracted = store.update_from_coverage_file(
+        cov_path,
+        updated_test_files=["tests/test_a.py"],
+        dirty_source_files=["src/a.py"],
+        target_lines_by_file={"src/a.py": {2}},
+    )
+    assert extracted == {"src/a.py": {2: ["tests/test_a.py::test_a"]}}
+
+    conn = sqlite3.connect(str(store.db_path))
+    try:
+        rows = conn.execute("SELECT rel_path, lineno, test_nodeid FROM file_coverage").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("src/a.py", 2, "tests/test_a.py::test_a")]
+
+    fd = FileDiff(file_path="src/a.py", change_type=ChangeType.MODIFIED, added_lines=[2])
+    assert store.lookup_file_coverage(fd) == {2: ["tests/test_a.py::test_a"]}
+
+    # Empty target_lines_by_file skips coverage scanning/writes while keeping test_file_state fresh.
+    store2_db = tmp_path / ".diffguard" / "empty_filter.db"
+    store2 = IndexStore(tmp_path, db_path=store2_db)
+    ext2 = store2.update_from_coverage_file(
+        cov_path,
+        updated_test_files=["tests/test_a.py"],
+        target_lines_by_file={},
+    )
+    assert ext2 == {}
+    conn2 = sqlite3.connect(str(store2_db))
+    try:
+        cov_cnt = conn2.execute("SELECT COUNT(*) FROM file_coverage").fetchone()[0]
+        tf_cnt = conn2.execute("SELECT COUNT(*) FROM test_file_state").fetchone()[0]
+    finally:
+        conn2.close()
+    assert cov_cnt == 0
+    assert tf_cnt == 1

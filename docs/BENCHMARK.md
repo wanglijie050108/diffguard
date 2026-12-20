@@ -424,3 +424,36 @@ uv run --no-sync python scripts/verify_v12_async_and_httpx.py
    - **0-LLM 验收**：`turn0_cold`（双文件）降至 `21.94s`（`f91ea793`）/ `15.97s`（`0efe21aa`），均 `rc=0`、`trunc=False`、`score=1.0`；`turn1_markers` 降至 `16.71s` / `17.14s`，均 `rc=0`、`trunc=False`、`baseline_failures=0`。
 
 - **已知遗留边界**：单文件 `tests/test_requirements.py`（5,415 条参数化用例）首次尝试 `cov_context=True` 超时（`16.1s`）后降级重试 `cov_context=False`（实测 `8.6s–9.1s`），在 `30s` 预算下仍存在擦边超时风险（`packaging_f91ea793` 在 `31.80s` 完成 `trunc=False`；`packaging_0efe21aa` 重试配额仅剩 `9s`，实测 `9.09s` 触发 `rc=124` / `trunc=True`）。
+
+---
+
+## 10. DiffGuard v2.2 0-LLM 诊断、写放大根治与诚实信号实测
+
+### 10.1 Step 0 漏检归因（0 次 LLM 调用，决定不新增 AST 算子）
+对第 9 节 OSS 20 题中 v2.1 Arm C 漏检的 8 题进行只读源码 diff 与 0-LLM 干跑归因：
+
+| 主因桶 | 题数 | 占比 | 代表题目 |
+| :--- | :---: | :---: | :--- |
+| `A_ZERO_MUTANTS` | `3` | `37.5%` | `click_047adef2`（保序重构）、`rich_39ee57df`（嵌套渲染循环）、`typer_dfb21ad0`（仅新增 kwargs） |
+| `B_ALL_KILLED_STILL_ESCAPED` | `1` | `12.5%` | `packaging_5a7d3386`（删除子条件 `or "===" in token.text`） |
+| `C_HINT_GIVEN_AGENT_FAILED` | `3` | `37.5%` | `rich_73ee8232`、`typer_06fce7dc`、`typer_b9b2fb21` |
+| `D_TRUNCATED_OR_NO_SIGNAL` | `1` | `12.5%` | `packaging_f91ea793`（`trunc=3`，次因：延迟求值语义盲区） |
+
+- `A_ZERO_MUTANTS + B_ALL_KILLED_STILL_ESCAPED` 共 `4` 题且形态高度碎片化，仅 `typer_dfb21ad0` 可对应通用低噪音 kwargs 算子，**不足以支撑在 v2.2 新增 AST 算子**；因此保持 `src/diffguard/mutation/operators.py`（11 个算子）不变，改为暴露显式盲区信号 `NO_APPLICABLE_MUTANTS`。
+
+### 10.2 `IndexStore.update_from_coverage_file` 写放大根治（`click_7e2545f4`）
+Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、Turn 2 占 `80.87%`），而非 `.coverage` 读取（`10.40%` / `7.28%`）。v2.2 在 `ON_DEMAND_LOCAL` 非 clean baseline 轮次仅落盘变更源码文件的 `added_lines | base_lookup_lines`，0-LLM 实测对比如下（编辑 `tests/test_options.py` 加探针）：
+
+| 指标 | v2.1 改动前 | v2.2 改动后 | 变化 |
+| :--- | :---: | :---: | :---: |
+| Turn 1 入库耗时（冷库） | `5.0945s` | **`0.5459s`** | **`-89.3%`（`9.3×`）** |
+| Turn 2 入库耗时（暖库） | `6.4726s` | **`0.6660s`** | **`-89.7%`（`9.7×`）** |
+| `file_coverage` 写入行数 | `486,001` | **`4,554`**（仅 30 个 diff 目标行） | **`-99.06%`（`106.7×`）** |
+| `.diffguard/index.db` 体积 | `272.5 MB` | **`4.84 MB`** | **`-98.22%`（`56.3×`）** |
+| 变异精度 | `ON_DEMAND_LOCAL` | `line=0.9, branch=0.8333`, no-op 探针 `1/7/0 (0.125)` | 无精度回退，完整保留 `src/click/core.py:1419/1424/1425` 存活提示 |
+
+### 10.3 其他可靠性与可观测性修复（已通过 0-LLM 与单测验收）
+- **0 候选诚实信号**：`typer_dfb21ad0` 在 `diffguard_mutation_hints` 与 `diffguard_check_diff` 均返回 `mutation_status="NO_APPLICABLE_MUTANTS"` 与 `semantic_blind_spot_hint`（`summary_reasons` 与 Markdown 报告同步透出）。
+- **MCP 可观测性**：响应新增 `diffguard_version` 与 `package_path`，避免误调旧版插件环境。
+- **受限环境 `%TEMP%` 回退**：当 `tempfile.gettempdir()` 不可写或静默回落至仓库目录内时，`LocalSandboxRunner` 主动回退至 `<repo>/.diffguard/tmp` 并在结束时自动清理。
+- **CLI `<250ms` 启动优化**：`diffguard/__init__.py` 将 `importlib.metadata.version()` 改为按需惰性读取并缓存（原顶层导入占 `138.5ms`）。

@@ -1070,3 +1070,106 @@ async def test_on_demand_prioritizes_changed_test_and_falls_back_from_cov_contex
     ]
     assert payload["incremental_line_coverage"] is not None
     assert payload["baseline_failures"] == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_exposes_version_package_path_and_no_applicable_mutants_signal(
+    tmp_path: Path,
+) -> None:
+    """MCP responses include version/package path and honest NO_APPLICABLE_MUTANTS hints."""
+    import diffguard
+    from diffguard.impact.call_graph import clear_call_graph_mem_cache
+    from diffguard.pipeline.gate import GateEvaluator
+    from diffguard.reporters.markdown import render_markdown_report
+
+    clear_call_graph_mem_cache()
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "fmt.py").write_text(
+        "def render(fn, x):\n    fn(\n        x,\n    )\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_fmt.py").write_text(
+        "from src.fmt import render\n"
+        "def test_render():\n"
+        "    seen = []\n"
+        "    render(lambda v, **kw: seen.append((v, kw)), 1)\n"
+        "    assert seen == [(1, {})]\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    # Kwargs-only diff: 0 AST mutation candidates.
+    (tmp_path / "src" / "fmt.py").write_text(
+        "def render(fn, x):\n    fn(\n        x,\n        word_wrap=True,\n    )\n",
+        encoding="utf-8",
+    )
+
+    server = DiffGuardMCPServer(default_repo_path=tmp_path, config=DiffGuardConfig())
+    expected_pkg = str(Path(diffguard.__file__).resolve()) if diffguard.__file__ else ""
+
+    hints = await server.call_tool_async(
+        "diffguard_mutation_hints",
+        {"repo_path": str(tmp_path), "working_tree": True},
+    )
+    assert hints["diffguard_version"] == diffguard.get_diffguard_version()
+    assert hints["package_path"] == expected_pkg
+    assert hints["total_candidate_mutants"] == 0
+    assert hints["mutation_status"] == "NO_APPLICABLE_MUTANTS"
+    assert hints["semantic_blind_spot_hint"]
+    assert "NO_APPLICABLE_MUTANTS" in hints["semantic_blind_spot_hint"]
+
+    chk = await server.call_tool_async(
+        "diffguard_check_diff",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "max_mutants": 6,
+            "time_budget_sec": 30,
+        },
+    )
+    assert chk["diffguard_version"] == diffguard.get_diffguard_version()
+    assert chk["package_path"] == expected_pkg
+    assert chk["mutation"] is None
+    assert chk["mutation_status"] == "NO_APPLICABLE_MUTANTS"
+    assert chk["semantic_blind_spot_hint"]
+    assert any("NO_APPLICABLE_MUTANTS" in r for r in chk["summary_reasons"])
+
+    # Verify GateEvaluator + Markdown report surface NO_APPLICABLE_MUTANTS cleanly.
+    from diffguard.models.pipeline import GateStatus, GateVerdict, ImpactResult
+
+    status, reasons = GateEvaluator().evaluate(
+        baseline_passed=True,
+        incremental_line_coverage=1.0,
+        incremental_branch_coverage=1.0,
+        mutation_summary=None,
+        suspected_bugs=[],
+        changed_files=["src/fmt.py"],
+        recall_confidence="ON_DEMAND_LOCAL",
+        truncated=False,
+    )
+    assert status == GateStatus.PASS
+    assert any("NO_APPLICABLE_MUTANTS" in r for r in reasons)
+    md = render_markdown_report(
+        GateVerdict(
+            run_id="t0",
+            status=status,
+            impact=ImpactResult(
+                selected_tests=[],
+                selection_reasons=[],
+                total_tests_in_repo=1,
+                fallback_full_run=False,
+                recall_confidence="ON_DEMAND_LOCAL",
+                reduction_ratio=0.0,
+            ),
+            recall_confidence="ON_DEMAND_LOCAL",
+            mutation_summary=None,
+            summary_reasons=reasons,
+        )
+    )
+    assert "NO_APPLICABLE_MUTANTS" in md

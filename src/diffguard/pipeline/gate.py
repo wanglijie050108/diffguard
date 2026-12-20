@@ -8,6 +8,12 @@ from diffguard.models.execution import FailureDiagnosis
 from diffguard.models.mutation import MutationSummary
 from diffguard.models.pipeline import GateStatus
 
+NO_APPLICABLE_MUTANTS_HINT = (
+    "NO_APPLICABLE_MUTANTS: Current AST mutation operators generated 0 candidates for this diff "
+    "(e.g., kwargs-only, container/order refactor, or call-structure change). Add direct "
+    "behavioral boundary assertions for the changed behavior."
+)
+
 
 def _match_critical_files(changed_files: list[str], patterns: list[str]) -> list[str]:
     """Return sorted unique changed source paths matching any critical glob pattern."""
@@ -146,6 +152,13 @@ class GateEvaluator:
                 "TIME_BUDGET_TRUNCATED: mutation testing reached time budget before "
                 "evaluating all mutants."
             )
+
+        if (
+            mutation_summary is None
+            and not truncated
+            and any(p.endswith(".py") for p in (changed_files or []))
+        ):
+            reasons.append(NO_APPLICABLE_MUTANTS_HINT)
 
         if recall_confidence == "LOW_STATIC_ONLY" and status != GateStatus.FAIL:
             status = GateStatus.PARTIAL

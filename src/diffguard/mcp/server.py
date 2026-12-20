@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+import diffguard
 from diffguard import get_diffguard_version
 from diffguard.config import DiffGuardConfig
 from diffguard.diff_engine.context import DiffContext
@@ -22,6 +23,7 @@ from diffguard.impact.selector import ImpactSelector
 from diffguard.models.diff import ChangeType
 from diffguard.models.pipeline import RunConfig
 from diffguard.mutation.generator import MutantGenerator, select_stratified_mutants
+from diffguard.pipeline.gate import NO_APPLICABLE_MUTANTS_HINT
 from diffguard.pipeline.orchestrator import PipelineOrchestrator
 from diffguard.utils import (
     clean_coverage_context_test_id,
@@ -31,6 +33,10 @@ from diffguard.utils import (
 )
 
 ProgressCallback = Callable[[int, int, str], Awaitable[None]]
+
+
+def _get_package_path() -> str:
+    return str(Path(diffguard.__file__).resolve()) if diffguard.__file__ else ""
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -381,7 +387,20 @@ class DiffGuardMCPServer:
             if fd.file_path.endswith(".py")
         }
 
+        has_py_source = any(fd.file_path.endswith(".py") for fd in source_diffs)
+        if all_mutants:
+            mutation_status = "HAS_MUTANTS"
+            semantic_blind_spot_hint: str | None = None
+        elif has_py_source:
+            mutation_status = "NO_APPLICABLE_MUTANTS"
+            semantic_blind_spot_hint = NO_APPLICABLE_MUTANTS_HINT
+        else:
+            mutation_status = "NO_SOURCE_DIFF"
+            semantic_blind_spot_hint = None
+
         return {
+            "diffguard_version": get_diffguard_version(),
+            "package_path": _get_package_path(),
             "repo_path": str(repo),
             "changed_source_files": [
                 {
@@ -401,6 +420,8 @@ class DiffGuardMCPServer:
             ],
             "total_candidate_mutants": len(all_mutants),
             "skipped_equivalent_nodes": skipped_eq,
+            "mutation_status": mutation_status,
+            "semantic_blind_spot_hint": semantic_blind_spot_hint,
             "mutation_checkpoints": [
                 {
                     "mutant_id": gm.mutant.mutant_id,
@@ -518,11 +539,33 @@ class DiffGuardMCPServer:
         }
 
         ms = verdict.mutation_summary
+        has_py_source = any(
+            not fd.is_test_file
+            and fd.change_type != ChangeType.DELETED
+            and fd.file_path.endswith(".py")
+            for fd in ctx.file_diffs
+        )
+        if ms is not None:
+            mutation_status = "EVALUATED"
+            semantic_blind_spot_hint: str | None = None
+        elif verdict.truncated:
+            mutation_status = "TRUNCATED"
+            semantic_blind_spot_hint = None
+        elif has_py_source:
+            mutation_status = "NO_APPLICABLE_MUTANTS"
+            semantic_blind_spot_hint = NO_APPLICABLE_MUTANTS_HINT
+        else:
+            mutation_status = "NO_SOURCE_DIFF"
+            semantic_blind_spot_hint = None
         return {
+            "diffguard_version": get_diffguard_version(),
+            "package_path": _get_package_path(),
             "gate_status": verdict.status.value,
             "verdict": verdict.status.value,
             "recall_confidence": verdict.recall_confidence,
             "truncated": verdict.truncated,
+            "mutation_status": mutation_status,
+            "semantic_blind_spot_hint": semantic_blind_spot_hint,
             "summary_reasons": verdict.summary_reasons,
             "incremental_line_coverage": verdict.incremental_line_coverage,
             "incremental_branch_coverage": verdict.incremental_branch_coverage,

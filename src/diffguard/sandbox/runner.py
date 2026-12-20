@@ -777,11 +777,32 @@ class LocalSandboxRunner(BaseSandboxRunner):
         self._workspace_pool: _WorkspacePool | None = None
         self.hook_fallback_count: int = 0
 
+    def _create_fallback_artifact_dir(self, reason: str) -> Path:
+        fallback_root = self.repo_path / ".diffguard" / "tmp"
+        fallback_root.mkdir(parents=True, exist_ok=True)
+        fallback_dir = fallback_root / f"diffguard_local_artifacts_{uuid.uuid4().hex[:12]}"
+        fallback_dir.mkdir(parents=True, exist_ok=False)
+        logger.debug("System temp dir unavailable (%s); falling back to %s", reason, fallback_dir)
+        return fallback_dir
+
+    def _create_artifact_dir(self) -> Path:
+        try:
+            sys_tmp = Path(tempfile.gettempdir()).resolve()
+        except (PermissionError, OSError) as exc:
+            return self._create_fallback_artifact_dir(str(exc))
+        if sys_tmp.is_relative_to(self.repo_path):
+            # System %TEMP% silently fell back to repo cwd; use .diffguard/tmp instead.
+            return self._create_fallback_artifact_dir(f"gettempdir resolved inside repo: {sys_tmp}")
+        try:
+            return Path(tempfile.mkdtemp(prefix="diffguard_local_artifacts_"))
+        except (PermissionError, OSError) as exc:
+            return self._create_fallback_artifact_dir(str(exc))
+
     def start(self) -> None:
         with self._pool_lock:
             self.hook_fallback_count = 0
             if self._artifact_dir is None:
-                self._artifact_dir = Path(tempfile.mkdtemp(prefix="diffguard_local_artifacts_"))
+                self._artifact_dir = self._create_artifact_dir()
             if self._workspace_pool is None:
                 self._workspace_pool = _WorkspacePool(
                     src_root=self.repo_path,

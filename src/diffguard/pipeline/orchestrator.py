@@ -391,6 +391,18 @@ class PipelineOrchestrator:
             else None
         )
 
+        on_demand_target_lines: dict[str, set[int]] = {}
+        for fd in file_diffs:
+            if (
+                fd.is_test_file
+                or fd.change_type == ChangeType.DELETED
+                or not fd.file_path.endswith(".py")
+            ):
+                continue
+            diff_lines = set(fd.added_lines) | set(fd.base_lookup_lines)
+            if diff_lines:
+                on_demand_target_lines[normalize_repo_path(fd.file_path)] = diff_lines
+
         with create_sandbox_runner(repo_path, effective_config) as sandbox:
             baseline_targets = (
                 impact.selected_tests
@@ -426,6 +438,11 @@ class PipelineOrchestrator:
                             updated_test_files=refresh_test_files,
                             dirty_source_files=([] if clean_tree else changed_source_files),
                             is_clean_baseline=False,
+                            target_lines_by_file=(
+                                on_demand_target_lines
+                                if impact.recall_confidence == "ON_DEMAND_LOCAL"
+                                else None
+                            ),
                         )
                 except Exception as exc:
                     logger.debug("Skipped on-demand test-file coverage refresh: %s", exc)
@@ -517,14 +534,23 @@ class PipelineOrchestrator:
                                 head_proc.stdout.strip() if head_proc.returncode == 0 else None
                             )
                         if use_cov_context:
+                            is_clean_baseline = bool(
+                                clean_tree and baseline_targets is None and baseline_passed
+                            )
                             index_store.update_from_coverage_file(
                                 cov_file=baseline_out.coverage_data_path,
                                 updated_test_files=(stale_test_files if baseline_passed else None),
                                 dirty_source_files=([] if clean_tree else changed_source_files),
-                                is_clean_baseline=bool(
-                                    clean_tree and baseline_targets is None and baseline_passed
-                                ),
+                                is_clean_baseline=is_clean_baseline,
                                 head_commit=head_sha,
+                                target_lines_by_file=(
+                                    on_demand_target_lines
+                                    if (
+                                        impact.recall_confidence == "ON_DEMAND_LOCAL"
+                                        and not is_clean_baseline
+                                    )
+                                    else None
+                                ),
                             )
                         if (
                             use_cov_context

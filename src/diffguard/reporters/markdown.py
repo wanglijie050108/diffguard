@@ -54,6 +54,11 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             f"Hook-Missed: {ms.hook_missed}, Timeout: {ms.timeout_count}, "
             f"Skipped: {ms.skipped}{sample_note}{trunc_note}) |"
         )
+    elif any("NO_APPLICABLE_MUTANTS" in r for r in verdict.summary_reasons):
+        lines.append(
+            "| **Mutation Score** | "
+            "`NO_APPLICABLE_MUTANTS (0 AST candidates; add behavioral boundary assertions)` |"
+        )
     else:
         lines.append("| **Mutation Score** | `N/A (no executable mutants on diff)` |")
 
