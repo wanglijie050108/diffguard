@@ -8,21 +8,27 @@ from pydantic import BaseModel, Field
 class MutantStatus(StrEnum):
     """单个变异体的执行状态。"""
 
-    KILLED = "killed"  # 测试失败 -> 变异体被杀死（有效拦截）
-    SURVIVED = "survived"  # 已覆盖行测试仍全过 -> 断言盲区
-    NO_COVERAGE = "no_coverage"  # 未覆盖行 -> 缺少到达路径的测试
-    UNSAFE_SKIPPED = "unsafe_skipped"  # 本地模式显式跳过的高危副作用变异
-    TIMEOUT = "timeout"  # 变异引发死循环 -> 等效杀死
+    KILLED = "killed"  # exit_code == 1 测试真实失败 -> 变异体被杀死（有效拦截）
+    SURVIVED = "survived"  # exit_code == 0 且 hook 命中 -> 断言盲区
+    NO_COVERAGE = "no_coverage"  # 未覆盖行 0ms 短路 -> 缺少到达路径的测试
+    NO_TESTS = "no_tests"  # pytest exit_code == 5（未收集到任何测试）
+    UNSAFE_LOCAL = "unsafe_local"  # audit_violation.jsonl 非空（触发写保护/越权拦截）
+    UNSAFE_SKIPPED = "unsafe_skipped"  # 本地模式显式跳过的高危副作用变异（兼容保留）
+    TIMEOUT = "timeout"  # 超过单变异体超时阈值（不计入得分分母）
+    INVALID = "invalid"  # pytest exit_code in (2, 3, 4) 或非预期非零（绝不计入 KILLED）
+    HOOK_MISSED = "hook_missed"  # hook_hit.flag 缺失（绝不判 SURVIVED）
     EQUIVALENT_SKIPPED = "skipped"  # 等价/无副作用变异（如日志、docstring）
-    COMPILE_ERROR = "compile_error"
+    SKIPPED_SYNTAX = "skipped_syntax"  # compile() 语法预检丢弃
+    COMPILE_ERROR = "compile_error"  # 兼容保留
 
 
 class Mutant(BaseModel):
-    """单个 Diff 级增量 AST 变异体。"""
+    """单个 Diff 级增量变异体。"""
 
     mutant_id: str
     file_path: str
     line_no: int
+    end_line: int | None = None
     operator_name: str  # 例如 "BoundaryCompareSwap_GtToGtE"
     original_code: str
     mutated_code: str
@@ -43,21 +49,29 @@ class MutationSummary(BaseModel):
     killed: int
     survived: int
     no_coverage: int = 0
+    no_tests: int = 0
+    unsafe_local: int = 0
     unsafe_skipped: int = 0
-    timeout_killed: int
+    invalid: int = 0
+    hook_missed: int = 0
+    timeout_count: int = 0
+    timeout_killed: int = Field(
+        default=0,
+        description="Deprecated in v2.0; always 0 because TIMEOUT is excluded from KILLED.",
+    )
     skipped: int
     hook_fallback_count: int = 0
     mutation_score: float | None = Field(
         default=None,
         ge=0.0,
         le=1.0,
-        description="(killed + timeout) / (killed + timeout + survived + no_coverage)",
+        description="killed / (killed + survived + no_coverage)",
     )
     covered_mutation_score: float | None = Field(
         default=None,
         ge=0.0,
         le=1.0,
-        description="(killed + timeout) / (killed + timeout + survived)",
+        description="killed / (killed + survived)",
     )
     survived_mutants: list[Mutant] = Field(default_factory=list)
     no_coverage_mutants: list[Mutant] = Field(default_factory=list)

@@ -16,6 +16,7 @@ from diffguard.mutation.operators import (
     BoolOpInvert,
     BoundaryCompareSwap,
     BranchConstantFlip,
+    CollectionElementDrop,
     CollectionMembershipDrop,
     EqualitySwap,
     ExceptionSwallow,
@@ -23,8 +24,10 @@ from diffguard.mutation.operators import (
     NumberOffset,
     ReturnNoneMutator,
     UnaryNotDrop,
+    apply_byte_patch,
+    parse_python_cst,
 )
-from diffguard.mutation.runner import MutantRunner
+from diffguard.mutation.runner import MutantRunner, classify_mutant_outcome
 
 __all__ = [
     "ALL_OPERATORS",
@@ -33,6 +36,7 @@ __all__ = [
     "BoolOpInvert",
     "BoundaryCompareSwap",
     "BranchConstantFlip",
+    "CollectionElementDrop",
     "CollectionMembershipDrop",
     "EqualitySwap",
     "ExceptionSwallow",
@@ -47,6 +51,9 @@ __all__ = [
     "UnaryNotDrop",
     "V15_EXTENDED_OPERATORS",
     "V1_CORE_OPERATORS",
+    "apply_byte_patch",
     "build_kill_hint",
+    "classify_mutant_outcome",
+    "parse_python_cst",
     "select_stratified_mutants",
 ]

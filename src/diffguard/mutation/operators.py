@@ -1,123 +1,303 @@
-"""10 Python AST mutation operators implemented via `ast.NodeTransformer`."""
+"""Diff-level Python mutation operators using `tree-sitter` byte-offset patching.
 
-import ast
-import copy
+Guarantees two strict invariants for every emitted mutant:
+1. Zero line-number drift: `mutated_bytes.count(b"\\n") == source_bytes.count(b"\\n")`.
+2. Syntax preflight: `compile(mutated_bytes, filename, "exec")` succeeds (else skipped).
+"""
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-_UID_ATTR = "_diffguard_uid"
+import tree_sitter
+import tree_sitter_python
+
+_PY_LANGUAGE = tree_sitter.Language(tree_sitter_python.language())
+_PY_PARSER = tree_sitter.Parser(_PY_LANGUAGE)
+
+_TUNING_NAME_TOKENS: tuple[str, ...] = (
+    "TIMEOUT",
+    "RETRY",
+    "RETRIES",
+    "BUFFER",
+    "CHUNK",
+    "WORKERS",
+    "SLEEP",
+    "DELAY",
+    "POLL",
+    "BATCH",
+    "CACHE",
+    "TTL",
+    "PORT",
+    "INDENT",
+    "LOG_LEVEL",
+)
+
+_UNREACHABLE_RAISE_NAMES = frozenset({"AssertionError", "NotImplementedError"})
+_BOUNDARY_OP_BYTES: dict[bytes, tuple[bytes, str]] = {
+    b">": (b">=", "GtToGtE"),
+    b">=": (b">", "GtEToGt"),
+    b"<": (b"<=", "LtToLtE"),
+    b"<=": (b"<", "LtEToLt"),
+}
+_BOUNDARY_OPS = frozenset(_BOUNDARY_OP_BYTES.keys())
+_EQUALITY_OP_BYTES: dict[bytes, tuple[bytes, str]] = {
+    b"==": (b"!=", "EqToNotEq"),
+    b"!=": (b"==", "NotEqToEq"),
+}
+_ARITH_OP_BYTES: dict[bytes, tuple[bytes, str]] = {
+    b"+": (b"-", "AddToSub"),
+    b"-": (b"+", "SubToAdd"),
+    b"*": (b"/", "MultToDiv"),
+    b"/": (b"*", "DivToMult"),
+}
+_NON_NUMERIC_MUL_TYPES = frozenset({"string", "concatenated_string", "list", "tuple"})
 
 
 @dataclass(frozen=True)
 class ASTMutationResult:
-    """Single-point AST mutation output."""
+    """Single-point byte-offset mutation output (zero line-number drift)."""
 
     line_no: int
     operator_name: str
     original_code: str
     mutated_code: str
     mutated_source: str
+    end_line: int = 0
 
 
-def _assign_node_uids(tree: ast.AST) -> None:
-    for idx, node in enumerate(ast.walk(tree)):
-        setattr(node, _UID_ATTR, idx)
+def parse_python_cst(source_bytes: bytes) -> tree_sitter.Tree:
+    """Parse UTF-8 Python source bytes into a `tree-sitter` CST."""
+    return _PY_PARSER.parse(source_bytes)
 
 
-def _node_uid(node: ast.AST) -> int:
-    return int(getattr(node, _UID_ATTR, -1))
+def apply_byte_patch(
+    source_bytes: bytes,
+    start_byte: int,
+    end_byte: int,
+    replacement: bytes,
+) -> bytes:
+    """Splice `replacement` into `source_bytes` at exact byte offsets."""
+    return source_bytes[:start_byte] + replacement + source_bytes[end_byte:]
 
 
-def _is_main_guard(node: ast.If) -> bool:
-    if isinstance(node.test, ast.Compare) and len(node.test.ops) == 1:
-        left = node.test.left
-        right = node.test.comparators[0] if node.test.comparators else None
-        if (
-            isinstance(left, ast.Name)
-            and left.id == "__name__"
-            and isinstance(right, ast.Constant)
-            and right.value == "__main__"
-        ):
+def _decode(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace")
+
+
+def _node_line_range(node: tree_sitter.Node) -> tuple[int, int]:
+    """Return 1-based inclusive `(start_line, end_line)` for a CST node."""
+    start_line = node.start_point.row + 1
+    end_line = node.end_point.row + 1
+    if node.end_point.column == 0 and end_line > start_line:
+        end_line -= 1
+    return start_line, end_line
+
+
+def _matches_target_lines(node: tree_sitter.Node, target_lines: set[int]) -> bool:
+    start_line, end_line = _node_line_range(node)
+    return any(ln in target_lines for ln in range(start_line, end_line + 1))
+
+
+def _walk_cst(root: tree_sitter.Node) -> list[tree_sitter.Node]:
+    """Iterative pre-order walk of a `tree-sitter` CST."""
+    out: list[tree_sitter.Node] = []
+    stack: list[tree_sitter.Node] = [root]
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        children = node.children
+        if children:
+            stack.extend(reversed(children))
+    return out
+
+
+def _is_in_ignored_range(
+    node: tree_sitter.Node,
+    ignored_ranges: list[tuple[int, int]],
+) -> bool:
+    sb = node.start_byte
+    eb = node.end_byte
+    for ir_start, ir_end in ignored_ranges:
+        if ir_start <= sb and eb <= ir_end:
             return True
     return False
 
 
-def _is_type_checking_guard(node: ast.If) -> bool:
-    if isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
-        return True
-    if isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING":
-        return True
-    return False
+def _format_expr_replacement(orig_slice: bytes, expr_bytes: bytes) -> bytes:
+    """Replace an expression while keeping exact newline count via parenthesized padding."""
+    orig_nl = orig_slice.count(b"\n")
+    if orig_nl == 0:
+        return expr_bytes
+    pad_nl = max(0, orig_nl - expr_bytes.count(b"\n"))
+    return b"(" + expr_bytes + (b"\n" * pad_nl) + b")"
 
 
-_UNREACHABLE_RAISE_NAMES = frozenset({"AssertionError", "NotImplementedError"})
+def _build_validated_patch(
+    source_bytes: bytes,
+    start_byte: int,
+    end_byte: int,
+    replacement: bytes,
+    filename: str = "<mutant>",
+) -> tuple[bytes | None, bool]:
+    """Apply byte patch and enforce zero line drift + `compile()` syntax preflight.
+
+    Returns `(mutated_bytes, skipped_syntax)`.
+    """
+    mutated = apply_byte_patch(source_bytes, start_byte, end_byte, replacement)
+    if mutated.count(b"\n") != source_bytes.count(b"\n"):
+        return None, True
+    try:
+        compile(mutated, filename, "exec")
+    except SyntaxError:
+        return None, True
+    return mutated, False
 
 
-def _is_unreachable_orelse(orelse: list[ast.stmt]) -> bool:
-    """Return True when a single-statement `else:` explicitly asserts unreachability."""
-    if len(orelse) != 1:
+def _unwrap_parens(node: tree_sitter.Node | None) -> tree_sitter.Node | None:
+    cur = node
+    while cur is not None and cur.type == "parenthesized_expression":
+        named = cur.named_children
+        if len(named) == 1:
+            cur = named[0]
+        else:
+            break
+    return cur
+
+
+def _is_numeric_node(node: tree_sitter.Node | None) -> bool:
+    cur = _unwrap_parens(node)
+    if cur is None:
         return False
-    stmt = orelse[0]
-    if isinstance(stmt, ast.Assert):
-        return isinstance(stmt.test, ast.Constant) and stmt.test.value is False
-    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-        func = stmt.value.func
-        if isinstance(func, ast.Name) and func.id == "assert_never":
+    if cur.type in ("integer", "float"):
+        return True
+    if cur.type == "unary_operator":
+        op = cur.child_by_field_name("operator")
+        arg = cur.child_by_field_name("argument")
+        if op is not None and op.type in ("+", "-") and _is_numeric_node(arg):
             return True
-        if isinstance(func, ast.Attribute) and func.attr == "assert_never":
-            return True
-    if isinstance(stmt, ast.Raise) and stmt.exc is not None:
-        exc = stmt.exc
+        return False
+    if cur.type == "binary_operator":
+        left = cur.child_by_field_name("left")
+        right = cur.child_by_field_name("right")
+        op = cur.child_by_field_name("operator")
+        if op is not None and op.type in ("+", "-", "*", "/", "//", "%", "**"):
+            return _is_numeric_node(left) or _is_numeric_node(right)
+    return False
+
+
+def _is_tuning_name(name: str) -> bool:
+    upper = name.upper()
+    return any(tok in upper for tok in _TUNING_NAME_TOKENS)
+
+
+def _is_main_guard_node(node: tree_sitter.Node, source_bytes: bytes) -> bool:
+    cond = _unwrap_parens(node.child_by_field_name("condition"))
+    if cond is None or cond.type != "comparison_operator":
+        return False
+    non_comment = [c for c in cond.children if c.type != "comment"]
+    if len(non_comment) != 3:
+        return False
+    left_txt = source_bytes[non_comment[0].start_byte : non_comment[0].end_byte].strip()
+    right_txt = source_bytes[non_comment[2].start_byte : non_comment[2].end_byte].strip()
+    return left_txt == b"__name__" and right_txt in (b'"__main__"', b"'__main__'")
+
+
+def _is_type_checking_guard_node(node: tree_sitter.Node, source_bytes: bytes) -> bool:
+    cond = _unwrap_parens(node.child_by_field_name("condition"))
+    if cond is None:
+        return False
+    if cond.type == "identifier":
+        return source_bytes[cond.start_byte : cond.end_byte] == b"TYPE_CHECKING"
+    if cond.type == "attribute":
+        attr = cond.child_by_field_name("attribute")
+        return (
+            attr is not None
+            and source_bytes[attr.start_byte : attr.end_byte] == b"TYPE_CHECKING"
+        )
+    return False
+
+
+def _is_unreachable_else_clause(else_node: tree_sitter.Node, source_bytes: bytes) -> bool:
+    body = else_node.child_by_field_name("body")
+    if body is None:
+        return False
+    stmts = [c for c in body.named_children if c.type != "comment"]
+    if len(stmts) != 1:
+        return False
+    stmt = stmts[0]
+    if stmt.type == "assert_statement":
+        named = [c for c in stmt.named_children if c.type != "comment"]
+        return len(named) >= 1 and named[0].type == "false"
+    if stmt.type == "expression_statement" and stmt.named_children:
+        expr = stmt.named_children[0]
+        if expr.type == "call":
+            fn = expr.child_by_field_name("function")
+            if fn is not None:
+                if fn.type == "identifier" and (
+                    source_bytes[fn.start_byte : fn.end_byte] == b"assert_never"
+                ):
+                    return True
+                if fn.type == "attribute":
+                    attr = fn.child_by_field_name("attribute")
+                    if attr is not None and (
+                        source_bytes[attr.start_byte : attr.end_byte] == b"assert_never"
+                    ):
+                        return True
+    if stmt.type == "raise_statement":
+        named = [c for c in stmt.named_children if c.type != "comment"]
+        if not named:
+            return False
+        exc = named[0]
         exc_name = ""
-        if isinstance(exc, ast.Name):
-            exc_name = exc.id
-        elif isinstance(exc, ast.Call):
-            if isinstance(exc.func, ast.Name):
-                exc_name = exc.func.id
-            elif isinstance(exc.func, ast.Attribute):
-                exc_name = exc.func.attr
+        if exc.type == "identifier":
+            exc_name = _decode(source_bytes[exc.start_byte : exc.end_byte])
+        elif exc.type == "call":
+            fn = exc.child_by_field_name("function")
+            if fn is not None:
+                if fn.type == "identifier":
+                    exc_name = _decode(source_bytes[fn.start_byte : fn.end_byte])
+                elif fn.type == "attribute":
+                    attr = fn.child_by_field_name("attribute")
+                    if attr is not None:
+                        exc_name = _decode(source_bytes[attr.start_byte : attr.end_byte])
         return exc_name in _UNREACHABLE_RAISE_NAMES
     return False
 
 
+def _has_unreachable_else(if_stmt: tree_sitter.Node, source_bytes: bytes) -> bool:
+    for child in if_stmt.children:
+        if child.type == "else_clause" and _is_unreachable_else_clause(child, source_bytes):
+            return True
+    return False
+
+
+def _comparison_operator_nodes(comp: tree_sitter.Node) -> list[tree_sitter.Node]:
+    ops: list[tree_sitter.Node] = []
+    for i in range(comp.child_count):
+        if comp.field_name_for_child(i) == "operators":
+            ops.append(comp.child(i))  # type: ignore[arg-type]
+    return ops
+
+
 class BaseMutationOperator(ABC):
-    """增量 AST 变异算子抽象基类（每个算子仅对单个 AST 节点做单点克隆变异）。"""
+    """增量 `tree-sitter` 字节偏移变异算子基类。"""
 
     name: str
     is_v1_core: bool = True
 
+    def __init__(self) -> None:
+        self.last_skipped_syntax: int = 0
+
     @abstractmethod
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
-        """Return single-point AST mutations for nodes whose line is in `target_lines`."""
-
-
-def _clone_and_apply(
-    tree: ast.Module,
-    transformer: ast.NodeTransformer,
-) -> str | None:
-    cloned = copy.deepcopy(tree)
-    mutated_tree = transformer.visit(cloned)
-    ast.fix_missing_locations(mutated_tree)
-    try:
-        return ast.unparse(mutated_tree)
-    except Exception:
-        return None
-
-
-class _ReplaceByUidTransformer(ast.NodeTransformer):
-    def __init__(self, target_uid: int, replacement: ast.AST) -> None:
-        self.target_uid = target_uid
-        self.replacement = replacement
-
-    def generic_visit(self, node: ast.AST) -> ast.AST:
-        if _node_uid(node) == self.target_uid:
-            return self.replacement
-        return super().generic_visit(node)
+        """Return validated single-point byte-offset mutants intersecting `target_lines`."""
 
 
 class BoundaryCompareSwap(BaseMutationOperator):
@@ -126,47 +306,50 @@ class BoundaryCompareSwap(BaseMutationOperator):
     name = "BoundaryCompareSwap"
     is_v1_core = True
 
-    _SWAPS: dict[type[ast.cmpop], tuple[type[ast.cmpop], str]] = {
-        ast.Gt: (ast.GtE, "GtToGtE"),
-        ast.GtE: (ast.Gt, "GtEToGt"),
-        ast.Lt: (ast.LtE, "LtToLtE"),
-        ast.LtE: (ast.Lt, "LtEToLt"),
-    }
-
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Compare):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "comparison_operator":
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            orig_code = ast.unparse(node)
-            for idx, op in enumerate(node.ops):
-                swap = self._SWAPS.get(type(op))
+            if not _matches_target_lines(node, target_lines):
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            orig_bytes = source_bytes[node.start_byte : node.end_byte]
+            for op_node in _comparison_operator_nodes(node):
+                op_bytes = source_bytes[op_node.start_byte : op_node.end_byte]
+                swap = _BOUNDARY_OP_BYTES.get(op_bytes)
                 if swap is None:
                     continue
-                new_op_cls, suffix = swap
-                mut_node = copy.deepcopy(node)
-                mut_node.ops[idx] = new_op_cls()
-                mut_code = ast.unparse(mut_node)
-                src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-                if src is not None:
-                    results.append(
-                        ASTMutationResult(
-                            line_no=ln,
-                            operator_name=f"{self.name}_{suffix}",
-                            original_code=orig_code,
-                            mutated_code=mut_code,
-                            mutated_source=src,
-                        )
+                new_op, suffix = swap
+                mutated, skipped = _build_validated_patch(
+                    source_bytes, op_node.start_byte, op_node.end_byte, new_op, filename
+                )
+                if skipped or mutated is None:
+                    self.last_skipped_syntax += 1
+                    continue
+                rel_s = op_node.start_byte - node.start_byte
+                rel_e = op_node.end_byte - node.start_byte
+                mut_code = _decode(orig_bytes[:rel_s] + new_op + orig_bytes[rel_e:])
+                results.append(
+                    ASTMutationResult(
+                        line_no=start_ln,
+                        end_line=end_ln,
+                        operator_name=f"{self.name}_{suffix}",
+                        original_code=_decode(orig_bytes),
+                        mutated_code=mut_code,
+                        mutated_source=_decode(mutated),
                     )
+                )
         return results
 
 
@@ -176,45 +359,50 @@ class EqualitySwap(BaseMutationOperator):
     name = "EqualitySwap"
     is_v1_core = True
 
-    _SWAPS: dict[type[ast.cmpop], tuple[type[ast.cmpop], str]] = {
-        ast.Eq: (ast.NotEq, "EqToNotEq"),
-        ast.NotEq: (ast.Eq, "NotEqToEq"),
-    }
-
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Compare):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "comparison_operator":
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            orig_code = ast.unparse(node)
-            for idx, op in enumerate(node.ops):
-                swap = self._SWAPS.get(type(op))
+            if not _matches_target_lines(node, target_lines):
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            orig_bytes = source_bytes[node.start_byte : node.end_byte]
+            for op_node in _comparison_operator_nodes(node):
+                op_bytes = source_bytes[op_node.start_byte : op_node.end_byte]
+                swap = _EQUALITY_OP_BYTES.get(op_bytes)
                 if swap is None:
                     continue
-                new_op_cls, suffix = swap
-                mut_node = copy.deepcopy(node)
-                mut_node.ops[idx] = new_op_cls()
-                mut_code = ast.unparse(mut_node)
-                src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-                if src is not None:
-                    results.append(
-                        ASTMutationResult(
-                            line_no=ln,
-                            operator_name=f"{self.name}_{suffix}",
-                            original_code=orig_code,
-                            mutated_code=mut_code,
-                            mutated_source=src,
-                        )
+                new_op, suffix = swap
+                mutated, skipped = _build_validated_patch(
+                    source_bytes, op_node.start_byte, op_node.end_byte, new_op, filename
+                )
+                if skipped or mutated is None:
+                    self.last_skipped_syntax += 1
+                    continue
+                rel_s = op_node.start_byte - node.start_byte
+                rel_e = op_node.end_byte - node.start_byte
+                mut_code = _decode(orig_bytes[:rel_s] + new_op + orig_bytes[rel_e:])
+                results.append(
+                    ASTMutationResult(
+                        line_no=start_ln,
+                        end_line=end_ln,
+                        operator_name=f"{self.name}_{suffix}",
+                        original_code=_decode(orig_bytes),
+                        mutated_code=mut_code,
+                        mutated_source=_decode(mutated),
                     )
+                )
         return results
 
 
@@ -226,40 +414,52 @@ class BoolOpInvert(BaseMutationOperator):
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.BoolOp):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "boolean_operator":
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            orig_code = ast.unparse(node)
-            mut_node = copy.deepcopy(node)
-            if isinstance(node.op, ast.And):
-                mut_node.op = ast.Or()
-                suffix = "AndToOr"
-            elif isinstance(node.op, ast.Or):
-                mut_node.op = ast.And()
-                suffix = "OrToAnd"
+            if not _matches_target_lines(node, target_lines):
+                continue
+            op_node = node.child_by_field_name("operator")
+            if op_node is None:
+                continue
+            op_bytes = source_bytes[op_node.start_byte : op_node.end_byte]
+            if op_bytes == b"and":
+                new_op, suffix = b"or", "AndToOr"
+            elif op_bytes == b"or":
+                new_op, suffix = b"and", "OrToAnd"
             else:
                 continue
-            mut_code = ast.unparse(mut_node)
-            src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-            if src is not None:
-                results.append(
-                    ASTMutationResult(
-                        line_no=ln,
-                        operator_name=f"{self.name}_{suffix}",
-                        original_code=orig_code,
-                        mutated_code=mut_code,
-                        mutated_source=src,
-                    )
+            mutated, skipped = _build_validated_patch(
+                source_bytes, op_node.start_byte, op_node.end_byte, new_op, filename
+            )
+            if skipped or mutated is None:
+                self.last_skipped_syntax += 1
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            orig_bytes = source_bytes[node.start_byte : node.end_byte]
+            rel_s = op_node.start_byte - node.start_byte
+            rel_e = op_node.end_byte - node.start_byte
+            mut_code = _decode(orig_bytes[:rel_s] + new_op + orig_bytes[rel_e:])
+            results.append(
+                ASTMutationResult(
+                    line_no=start_ln,
+                    end_line=end_ln,
+                    operator_name=f"{self.name}_{suffix}",
+                    original_code=_decode(orig_bytes),
+                    mutated_code=mut_code,
+                    mutated_source=_decode(mutated),
                 )
+            )
         return results
 
 
@@ -271,131 +471,189 @@ class UnaryNotDrop(BaseMutationOperator):
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.UnaryOp) or not isinstance(node.op, ast.Not):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "not_operator":
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            orig_code = ast.unparse(node)
-            mut_node = copy.deepcopy(node.operand)
-            mut_code = ast.unparse(mut_node)
-            src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-            if src is not None:
-                results.append(
-                    ASTMutationResult(
-                        line_no=ln,
-                        operator_name=self.name,
-                        original_code=orig_code,
-                        mutated_code=mut_code,
-                        mutated_source=src,
-                    )
+            if not _matches_target_lines(node, target_lines):
+                continue
+            arg = node.child_by_field_name("argument")
+            if arg is None:
+                continue
+            orig_bytes = source_bytes[node.start_byte : node.end_byte]
+            arg_bytes = source_bytes[arg.start_byte : arg.end_byte]
+            repl = _format_expr_replacement(orig_bytes, arg_bytes)
+            mutated, skipped = _build_validated_patch(
+                source_bytes, node.start_byte, node.end_byte, repl, filename
+            )
+            if skipped or mutated is None:
+                self.last_skipped_syntax += 1
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            results.append(
+                ASTMutationResult(
+                    line_no=start_ln,
+                    end_line=end_ln,
+                    operator_name=self.name,
+                    original_code=_decode(orig_bytes),
+                    mutated_code=_decode(arg_bytes),
+                    mutated_source=_decode(mutated),
                 )
+            )
         return results
 
 
 class ArithmeticSwap(BaseMutationOperator):
-    """算子 5 (V1 核心): 算术运算符替换 (+ <-> -, * <-> /)。"""
+    """算子 5 (V1 核心): 算术运算符替换 (+ <-> -, * <-> /)，严格数值上下文守卫。"""
 
     name = "ArithmeticSwap"
     is_v1_core = True
 
-    _SWAPS: dict[type[ast.operator], tuple[type[ast.operator], str]] = {
-        ast.Add: (ast.Sub, "AddToSub"),
-        ast.Sub: (ast.Add, "SubToAdd"),
-        ast.Mult: (ast.Div, "MultToDiv"),
-        ast.Div: (ast.Mult, "DivToMult"),
-    }
-
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.BinOp):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "binary_operator":
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            swap = self._SWAPS.get(type(node.op))
+            if not _matches_target_lines(node, target_lines):
+                continue
+            op_node = node.child_by_field_name("operator")
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if op_node is None or left is None or right is None:
+                continue
+            op_bytes = source_bytes[op_node.start_byte : op_node.end_byte]
+            swap = _ARITH_OP_BYTES.get(op_bytes)
             if swap is None:
                 continue
-            # Avoid noisy string concatenation -> subtraction TypeError mutants
-            if isinstance(node.op, ast.Add) and (
-                (isinstance(node.left, ast.Constant) and isinstance(node.left.value, str))
-                or (isinstance(node.right, ast.Constant) and isinstance(node.right.value, str))
-            ):
+            # RFC P0-1: Only mutate `+` -> `-` when at least one operand is numeric
+            # to avoid false TypeError kills on `str + str` / `list + list` / dynamic vars.
+            if op_bytes == b"+" and not (_is_numeric_node(left) or _is_numeric_node(right)):
                 continue
-            new_op_cls, suffix = swap
-            orig_code = ast.unparse(node)
-            mut_node = copy.deepcopy(node)
-            mut_node.op = new_op_cls()
-            mut_code = ast.unparse(mut_node)
-            src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-            if src is not None:
-                results.append(
-                    ASTMutationResult(
-                        line_no=ln,
-                        operator_name=f"{self.name}_{suffix}",
-                        original_code=orig_code,
-                        mutated_code=mut_code,
-                        mutated_source=src,
-                    )
+            if op_bytes == b"*":
+                lu = _unwrap_parens(left)
+                ru = _unwrap_parens(right)
+                if (lu is not None and lu.type in _NON_NUMERIC_MUL_TYPES) or (
+                    ru is not None and ru.type in _NON_NUMERIC_MUL_TYPES
+                ):
+                    continue
+            new_op, suffix = swap
+            mutated, skipped = _build_validated_patch(
+                source_bytes, op_node.start_byte, op_node.end_byte, new_op, filename
+            )
+            if skipped or mutated is None:
+                self.last_skipped_syntax += 1
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            orig_bytes = source_bytes[node.start_byte : node.end_byte]
+            rel_s = op_node.start_byte - node.start_byte
+            rel_e = op_node.end_byte - node.start_byte
+            mut_code = _decode(orig_bytes[:rel_s] + new_op + orig_bytes[rel_e:])
+            results.append(
+                ASTMutationResult(
+                    line_no=start_ln,
+                    end_line=end_ln,
+                    operator_name=f"{self.name}_{suffix}",
+                    original_code=_decode(orig_bytes),
+                    mutated_code=mut_code,
+                    mutated_source=_decode(mutated),
                 )
+            )
         return results
 
 
 class BranchConstantFlip(BaseMutationOperator):
-    """算子 6 (V1 核心): 分支条件强制恒真/恒假 (`if cond:` -> `if True:` / `if False:`)。"""
+    """算子 6 (V1 核心): 分支条件恒真/恒假（覆盖 `if_statement` 与 `elif_clause`）。"""
 
     name = "BranchConstantFlip"
     is_v1_core = True
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.If):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type not in ("if_statement", "elif_clause"):
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            if _is_main_guard(node) or _is_type_checking_guard(node):
+            cond = node.child_by_field_name("condition")
+            if cond is None:
                 continue
-            orig_cond = ast.unparse(node.test)
+            if not _matches_target_lines(cond, target_lines) and (
+                (node.start_point.row + 1) not in target_lines
+            ):
+                continue
+            if node.type == "if_statement":
+                if _is_main_guard_node(node, source_bytes) or _is_type_checking_guard_node(
+                    node, source_bytes
+                ):
+                    continue
+                parent_if = node
+            else:
+                parent_if = node.parent if node.parent is not None else node
+
+            kw = "if" if node.type == "if_statement" else "elif"
+            orig_cond_bytes = source_bytes[cond.start_byte : cond.end_byte]
+            orig_cond_unwrapped = _unwrap_parens(cond)
+            orig_cond_text = _decode(orig_cond_bytes)
+            start_ln, _ = _node_line_range(node)
+            _, end_ln = _node_line_range(cond)
+            unreachable_else = (
+                parent_if.type == "if_statement"
+                and _has_unreachable_else(parent_if, source_bytes)
+            )
+
             for const_val in (True, False):
-                if const_val is True and _is_unreachable_orelse(node.orelse):
+                if const_val is True and unreachable_else:
                     continue
-                if isinstance(node.test, ast.Constant) and node.test.value is const_val:
+                if orig_cond_unwrapped is not None and (
+                    (const_val is True and orig_cond_unwrapped.type == "true")
+                    or (const_val is False and orig_cond_unwrapped.type == "false")
+                ):
                     continue
-                mut_node = copy.deepcopy(node)
-                mut_node.test = ast.Constant(value=const_val)
-                src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-                if src is not None:
-                    results.append(
-                        ASTMutationResult(
-                            line_no=ln,
-                            operator_name=f"{self.name}_To{const_val}",
-                            original_code=f"if {orig_cond}:",
-                            mutated_code=f"if {const_val}:",
-                            mutated_source=src,
-                        )
+                const_bytes = b"True" if const_val else b"False"
+                repl = _format_expr_replacement(orig_cond_bytes, const_bytes)
+                mutated, skipped = _build_validated_patch(
+                    source_bytes, cond.start_byte, cond.end_byte, repl, filename
+                )
+                if skipped or mutated is None:
+                    self.last_skipped_syntax += 1
+                    continue
+                results.append(
+                    ASTMutationResult(
+                        line_no=start_ln,
+                        end_line=end_ln,
+                        operator_name=f"{self.name}_To{const_val}",
+                        original_code=f"{kw} {orig_cond_text}:",
+                        mutated_code=f"{kw} {const_val}:",
+                        mutated_source=_decode(mutated),
                     )
+                )
         return results
 
 
@@ -407,82 +665,157 @@ class ReturnNoneMutator(BaseMutationOperator):
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Return) or node.value is None:
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "return_statement":
                 continue
-            if isinstance(node.value, ast.Constant) and node.value.value is None:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if not _matches_target_lines(node, target_lines):
                 continue
-            orig_code = ast.unparse(node)
-            mut_node = copy.deepcopy(node)
-            mut_node.value = ast.Constant(value=None)
-            mut_code = ast.unparse(mut_node)
-            src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-            if src is not None:
-                results.append(
-                    ASTMutationResult(
-                        line_no=ln,
-                        operator_name=self.name,
-                        original_code=orig_code,
-                        mutated_code=mut_code,
-                        mutated_source=src,
-                    )
+            value_children = [c for c in node.named_children if c.type != "comment"]
+            if not value_children:
+                continue
+            # Single `return None` is a no-op
+            if len(value_children) == 1 and value_children[0].type == "none":
+                continue
+            val_start = value_children[0].start_byte
+            val_end = value_children[-1].end_byte
+            orig_val_bytes = source_bytes[val_start:val_end]
+            repl = _format_expr_replacement(orig_val_bytes, b"None")
+            mutated, skipped = _build_validated_patch(
+                source_bytes, val_start, val_end, repl, filename
+            )
+            if skipped or mutated is None:
+                self.last_skipped_syntax += 1
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            results.append(
+                ASTMutationResult(
+                    line_no=start_ln,
+                    end_line=end_ln,
+                    operator_name=self.name,
+                    original_code=_decode(source_bytes[node.start_byte : node.end_byte]),
+                    mutated_code="return None",
+                    mutated_source=_decode(mutated),
                 )
+            )
         return results
 
 
+def _is_deduped_boundary_literal(node: tree_sitter.Node, raw_bytes: bytes) -> bool:
+    """Skip `0`/`1` directly inside `<`, `<=`, `>`, `>=` (covered by BoundaryCompareSwap)."""
+    if raw_bytes not in (b"0", b"1"):
+        return False
+    parent = node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        parent = parent.parent
+    if parent is None or parent.type != "comparison_operator":
+        return False
+    return any(
+        op.type in ("<", "<=", ">", ">=")
+        for op in _comparison_operator_nodes(parent)
+    )
+
+
+def _is_tuning_constant_context(node: tree_sitter.Node, source_bytes: bytes) -> bool:
+    """Skip literals directly assigned to operational/tuning names or keyword args."""
+    parent = node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        parent = parent.parent
+    if parent is None:
+        return False
+    if parent.type == "assignment":
+        left = parent.child_by_field_name("left")
+        right = parent.child_by_field_name("right")
+        if left is not None and right is not None and right.start_byte <= node.start_byte:
+            name = _decode(source_bytes[left.start_byte : left.end_byte])
+            if _is_tuning_name(name):
+                return True
+    if parent.type == "keyword_argument":
+        kw_name = parent.child_by_field_name("name")
+        if kw_name is not None:
+            name = _decode(source_bytes[kw_name.start_byte : kw_name.end_byte])
+            if _is_tuning_name(name):
+                return True
+    return False
+
+
 class NumberOffset(BaseMutationOperator):
-    """算子 8 (V1.5 扩展): 数字常量微调 (0 -> 1, 1 -> 0, n -> n + 1)，严格排除 bool。"""
+    """算子 8 (V1.5 扩展): 数字常量微调 (0 -> 1, 1 -> 0, n -> n + 1)，含确定性剪枝。"""
 
     name = "NumberOffset"
     is_v1_core = False
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Constant):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type not in ("integer", "float"):
                 continue
-            # CRITICAL: bool is a subclass of int in Python!
-            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if not _matches_target_lines(node, target_lines):
                 continue
-            val = node.value
-            if val == 0:
-                new_val: int | float = 1
-            elif val == 1:
-                new_val = 0
-            else:
-                new_val = val + 1
-            orig_code = ast.unparse(node)
-            mut_node = ast.Constant(value=new_val)
-            mut_code = ast.unparse(mut_node)
-            src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-            if src is not None:
-                results.append(
-                    ASTMutationResult(
-                        line_no=ln,
-                        operator_name=self.name,
-                        original_code=orig_code,
-                        mutated_code=mut_code,
-                        mutated_source=src,
+            raw_bytes = source_bytes[node.start_byte : node.end_byte]
+            # Avoid complex/imaginary literals
+            if raw_bytes.endswith((b"j", b"J")):
+                continue
+            if _is_deduped_boundary_literal(node, raw_bytes):
+                continue
+            if _is_tuning_constant_context(node, source_bytes):
+                continue
+            raw_text = _decode(raw_bytes)
+            try:
+                if node.type == "integer":
+                    int_val = int(raw_text, 0)
+                    if int_val == 0:
+                        new_val_str = "1"
+                    elif int_val == 1:
+                        new_val_str = "0"
+                    else:
+                        new_val_str = str(int_val + 1)
+                else:
+                    flt_val = float(raw_text)
+                    new_val_str = (
+                        "1.0"
+                        if flt_val == 0.0
+                        else ("0.0" if flt_val == 1.0 else repr(flt_val + 1))
                     )
+            except ValueError:
+                continue
+            repl = new_val_str.encode("utf-8")
+            mutated, skipped = _build_validated_patch(
+                source_bytes, node.start_byte, node.end_byte, repl, filename
+            )
+            if skipped or mutated is None:
+                self.last_skipped_syntax += 1
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            results.append(
+                ASTMutationResult(
+                    line_no=start_ln,
+                    end_line=end_ln,
+                    operator_name=self.name,
+                    original_code=raw_text,
+                    mutated_code=new_val_str,
+                    mutated_source=_decode(mutated),
                 )
+            )
         return results
 
 
@@ -494,35 +827,50 @@ class ExceptionSwallow(BaseMutationOperator):
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ExceptHandler):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "except_clause":
                 continue
-            if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            start_ln = node.start_point.row + 1
+            block = next((c for c in node.children if c.type == "block"), None)
+            if block is None:
                 continue
-            orig_code = ast.unparse(node)
-            mut_node = copy.deepcopy(node)
-            mut_node.body = [ast.Pass()]
-            mut_code = ast.unparse(mut_node)
-            src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-            if src is not None:
-                results.append(
-                    ASTMutationResult(
-                        line_no=ln,
-                        operator_name=self.name,
-                        original_code=orig_code.splitlines()[0] + " ...",
-                        mutated_code=mut_code,
-                        mutated_source=src,
-                    )
+            if start_ln not in target_lines and not _matches_target_lines(node, target_lines):
+                continue
+            stmts = [c for c in block.named_children if c.type != "comment"]
+            if len(stmts) == 1 and stmts[0].type == "pass_statement":
+                continue
+            orig_block = source_bytes[block.start_byte : block.end_byte]
+            nl_count = orig_block.count(b"\n")
+            repl = b"pass" + (b"\n" * nl_count)
+            mutated, skipped = _build_validated_patch(
+                source_bytes, block.start_byte, block.end_byte, repl, filename
+            )
+            if skipped or mutated is None:
+                self.last_skipped_syntax += 1
+                continue
+            header_bytes = source_bytes[node.start_byte : block.start_byte].splitlines()[0]
+            header = _decode(header_bytes).strip()
+            _, end_ln = _node_line_range(node)
+            results.append(
+                ASTMutationResult(
+                    line_no=start_ln,
+                    end_line=end_ln,
+                    operator_name=self.name,
+                    original_code=f"{header} ...",
+                    mutated_code=f"{header} pass",
+                    mutated_source=_decode(mutated),
                 )
+            )
         return results
 
 
@@ -534,88 +882,149 @@ class MemberBreakSkip(BaseMutationOperator):
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.Break, ast.Continue)):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type not in ("break_statement", "continue_statement"):
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            if isinstance(node, ast.Break):
-                mut_node: ast.AST = ast.Continue()
-                orig_code, mut_code, suffix = "break", "continue", "BreakToContinue"
+            if not _matches_target_lines(node, target_lines):
+                continue
+            if node.type == "break_statement":
+                repl, orig_code, mut_code = b"continue", "break", "continue"
+                suffix = "BreakToContinue"
             else:
-                mut_node = ast.Break()
-                orig_code, mut_code, suffix = "continue", "break", "ContinueToBreak"
-            src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-            if src is not None:
-                results.append(
-                    ASTMutationResult(
-                        line_no=ln,
-                        operator_name=f"{self.name}_{suffix}",
-                        original_code=orig_code,
-                        mutated_code=mut_code,
-                        mutated_source=src,
-                    )
+                repl, orig_code, mut_code = b"break", "continue", "break"
+                suffix = "ContinueToBreak"
+            mutated, skipped = _build_validated_patch(
+                source_bytes, node.start_byte, node.end_byte, repl, filename
+            )
+            if skipped or mutated is None:
+                self.last_skipped_syntax += 1
+                continue
+            start_ln, end_ln = _node_line_range(node)
+            results.append(
+                ASTMutationResult(
+                    line_no=start_ln,
+                    end_line=end_ln,
+                    operator_name=f"{self.name}_{suffix}",
+                    original_code=orig_code,
+                    mutated_code=mut_code,
+                    mutated_source=_decode(mutated),
                 )
+            )
         return results
 
 
 class CollectionMembershipDrop(BaseMutationOperator):
-    """算子 11 (V1.5 扩展): 逐个删减 `in`/`not in` 集合/元组字面量元素，精准狙击成员变更。"""
+    """算子 11 (V1.5 扩展): 语法安全的容器元素删减 (`in`/`not in` 的 tuple/list/set)。"""
 
     name = "CollectionMembershipDrop"
     is_v1_core = False
 
     def generate(
         self,
-        tree: ast.Module,
+        source_bytes: bytes,
+        tree: tree_sitter.Tree,
         target_lines: set[int],
-        ignored_uids: set[int],
+        ignored_ranges: list[tuple[int, int]],
+        filename: str = "<mutant>",
     ) -> list[ASTMutationResult]:
         results: list[ASTMutationResult] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Compare):
+        self.last_skipped_syntax = 0
+        for node in _walk_cst(tree.root_node):
+            if node.type != "comparison_operator":
                 continue
-            uid = _node_uid(node)
-            ln = getattr(node, "lineno", 0)
-            if uid in ignored_uids or ln not in target_lines:
+            if _is_in_ignored_range(node, ignored_ranges):
                 continue
-            orig_code = ast.unparse(node)
-            for idx, op in enumerate(node.ops):
-                if not isinstance(op, (ast.In, ast.NotIn)):
+            if not _matches_target_lines(node, target_lines):
+                continue
+            comp_orig_bytes = source_bytes[node.start_byte : node.end_byte]
+            start_ln, end_ln = _node_line_range(node)
+            for idx in range(node.child_count):
+                if node.field_name_for_child(idx) != "operators":
                     continue
-                comp = node.comparators[idx]
-                if not isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                child = node.child(idx)
+                if child is None:
                     continue
-                if not (2 <= len(comp.elts) <= 8):
+                op_bytes = source_bytes[child.start_byte : child.end_byte].strip()
+                if op_bytes not in (b"in", b"not in"):
                     continue
-                if any(isinstance(e, ast.Starred) for e in comp.elts):
+                rhs = None
+                for nxt in range(idx + 1, node.child_count):
+                    cand = node.child(nxt)
+                    if cand is not None and cand.type != "comment":
+                        rhs = cand
+                        break
+                container = _unwrap_parens(rhs)
+                if container is None or container.type not in ("tuple", "list", "set"):
                     continue
-                for elt_idx in range(len(comp.elts)):
-                    mut_node = copy.deepcopy(node)
-                    mut_comp = mut_node.comparators[idx]
-                    assert isinstance(mut_comp, (ast.Tuple, ast.List, ast.Set))
-                    mut_comp.elts = [e for i, e in enumerate(mut_comp.elts) if i != elt_idx]
-                    mut_code = ast.unparse(mut_node)
-                    src = _clone_and_apply(tree, _ReplaceByUidTransformer(uid, mut_node))
-                    if src is not None:
-                        results.append(
-                            ASTMutationResult(
-                                line_no=ln,
-                                operator_name=f"{self.name}_DropIdx{elt_idx}",
-                                original_code=orig_code,
-                                mutated_code=mut_code,
-                                mutated_source=src,
-                            )
+                elts = [c for c in container.named_children if c.type != "comment"]
+                if not elts or len(elts) > 8:
+                    continue
+                if any(e.type in ("list_splat", "generator_expression") for e in elts):
+                    continue
+                if container.type in ("tuple", "set") and len(elts) < 2:
+                    continue
+                open_d, close_d = {
+                    "tuple": (b"(", b")"),
+                    "list": (b"[", b"]"),
+                    "set": (b"{", b"}"),
+                }[container.type]
+                orig_container_bytes = source_bytes[container.start_byte : container.end_byte]
+                orig_nl = orig_container_bytes.count(b"\n")
+                for elt_idx in range(len(elts)):
+                    kept_slices = [
+                        source_bytes[e.start_byte : e.end_byte]
+                        for i, e in enumerate(elts)
+                        if i != elt_idx
+                    ]
+                    if not kept_slices:
+                        inner = b""
+                    elif container.type == "tuple" and len(kept_slices) == 1:
+                        # Single-element tuple MUST keep trailing comma to avoid degrading to scalar
+                        inner = kept_slices[0] + b","
+                    else:
+                        inner = b", ".join(kept_slices)
+                    pad_nl = max(0, orig_nl - inner.count(b"\n"))
+                    rebuilt_bytes = open_d + inner + (b"\n" * pad_nl) + close_d
+                    mutated, skipped = _build_validated_patch(
+                        source_bytes,
+                        container.start_byte,
+                        container.end_byte,
+                        rebuilt_bytes,
+                        filename,
+                    )
+                    if skipped or mutated is None:
+                        self.last_skipped_syntax += 1
+                        continue
+                    display_container = open_d + inner + close_d
+                    rel_s = container.start_byte - node.start_byte
+                    rel_e = container.end_byte - node.start_byte
+                    mut_code = _decode(
+                        comp_orig_bytes[:rel_s] + display_container + comp_orig_bytes[rel_e:]
+                    )
+                    results.append(
+                        ASTMutationResult(
+                            line_no=start_ln,
+                            end_line=end_ln,
+                            operator_name=f"{self.name}_DropIdx{elt_idx}",
+                            original_code=_decode(comp_orig_bytes),
+                            mutated_code=mut_code,
+                            mutated_source=_decode(mutated),
                         )
+                    )
         return results
 
+
+CollectionElementDrop = CollectionMembershipDrop
 
 V1_CORE_OPERATORS: tuple[BaseMutationOperator, ...] = (
     BoundaryCompareSwap(),
@@ -635,14 +1044,3 @@ V15_EXTENDED_OPERATORS: tuple[BaseMutationOperator, ...] = (
 )
 
 ALL_OPERATORS: tuple[BaseMutationOperator, ...] = V1_CORE_OPERATORS + V15_EXTENDED_OPERATORS
-
-
-def prepare_ast_with_uids(source: str) -> ast.Module:
-    """Parse Python source into an AST and tag every node with a deterministic UID."""
-    tree = ast.parse(source)
-    _assign_node_uids(tree)
-    return tree
-
-
-def get_node_uid(node: ast.AST) -> int:
-    return _node_uid(node)

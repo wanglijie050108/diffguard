@@ -241,3 +241,134 @@ def test_import_scoped_call_graph_disambiguates_homonyms_and_filters_dict_get_no
     cache_hits = cg.reverse_bfs(["src/cache.py::Cache.get"])
     assert "tests/test_auth.py::test_auth_parse" not in cache_hits
     assert "tests/test_cache_user.py::test_cache_via_conftest" in cache_hits
+
+
+def test_index_store_wal_three_tier_lookup_rename_and_test_change_guard(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from diffguard.config import DiffGuardConfig
+    from diffguard.impact.index_store import IndexStore, sha256_bytes
+    from diffguard.models.diff import ChangeType, FileDiff
+    from diffguard.sandbox import LocalSandboxRunner
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    _git("init")
+    _git("config", "user.email", "t@e.com")
+    _git("config", "user.name", "T")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    orig_src = "def f(x: int) -> int:\n    y = x + 1\n    return y * 2\n"
+    (tmp_path / "src" / "mod.py").write_text(orig_src, encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text(
+        "from src.mod import f\ndef test_f():\n    assert f(2) == 6\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "base")
+    base_sha = sha256_bytes((tmp_path / "src" / "mod.py").read_bytes())
+
+    store = IndexStore(tmp_path)
+    conn = sqlite3.connect(str(store.db_path))
+    try:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+    assert mode.lower() == "wal"
+    assert {
+        "file_coverage",
+        "test_file_state",
+        "dirty_snapshots",
+        "test_metrics",
+        "index_meta",
+    } <= tables
+
+    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    with LocalSandboxRunner(tmp_path, cfg) as sb:
+        base_out = sb.run_pytest(collect_coverage=True, cov_target="src")
+        assert base_out.coverage_data_path is not None
+        store.update_from_coverage_file(
+            base_out.coverage_data_path,
+            updated_test_files=["tests/test_mod.py"],
+            is_clean_baseline=True,
+            head_commit="HEAD_BASE_SHA",
+        )
+    assert store.get_meta("indexed_commit") == "HEAD_BASE_SHA"
+    assert store.detect_changed_test_files(["tests/test_mod.py"]) == []
+
+    # Edit 1 (dirty): record dirty snapshot without overwriting H_base or indexed_commit
+    edit1_src = "def f(x: int) -> int:\n    y = x + 1\n    z = 0\n    return y * 2\n"
+    (tmp_path / "src" / "mod.py").write_text(edit1_src, encoding="utf-8")
+    with LocalSandboxRunner(tmp_path, cfg) as sb:
+        dirty_out = sb.run_pytest(collect_coverage=True, cov_target="src")
+        assert dirty_out.coverage_data_path is not None
+        store.update_from_coverage_file(
+            dirty_out.coverage_data_path,
+            dirty_source_files=["src/mod.py"],
+            is_clean_baseline=False,
+        )
+    assert store.get_meta("indexed_commit") == "HEAD_BASE_SHA"
+    assert store._query_blob_coverage("src/mod.py", base_sha)
+
+    # Also edit test file and update with is_clean_baseline=False -> H_base MUST remain intact!
+    (tmp_path / "tests" / "test_mod.py").write_text(
+        "from src.mod import f\ndef test_f():\n    assert f(3) == 8\n",
+        encoding="utf-8",
+    )
+    assert store.detect_changed_test_files(["tests/test_mod.py"]) == ["tests/test_mod.py"]
+    with LocalSandboxRunner(tmp_path, cfg) as sb:
+        t_out = sb.run_pytest(
+            tests=["tests/test_mod.py"], collect_coverage=True, cov_target="src"
+        )
+        assert t_out.coverage_data_path is not None
+        store.update_from_coverage_file(
+            t_out.coverage_data_path,
+            updated_test_files=["tests/test_mod.py"],
+            dirty_source_files=["src/mod.py"],
+            is_clean_baseline=False,
+        )
+    assert store._query_blob_coverage("src/mod.py", base_sha)
+
+    # Edit 2 (sequential dirty edit): Tier-2 lookup via dirty_snapshots + difflib
+    edit2_src = (
+        "# banner comment inserted\n"
+        "def f(x: int) -> int:\n"
+        "    y = x + 1\n"
+        "    z = 0\n"
+        "    return y * 2\n"
+    )
+    (tmp_path / "src" / "mod.py").write_text(edit2_src, encoding="utf-8")
+    mapped_t2 = store.lookup_file_coverage(
+        FileDiff(file_path="src/mod.py", change_type=ChangeType.MODIFIED, added_lines=[1]),
+        base_ref="HEAD",
+    )
+    assert 1 not in mapped_t2  # Pure inserted line must NOT be guessed
+    assert 3 in mapped_t2 and "tests/test_mod.py::test_f" in mapped_t2[3]
+
+    # Rename (Tier-3 lookup via old_path + H_base): clear dirty_snapshots to force Tier 3
+    conn = sqlite3.connect(str(store.db_path))
+    try:
+        conn.execute("DELETE FROM dirty_snapshots")
+        conn.commit()
+    finally:
+        conn.close()
+    _git("mv", "src/mod.py", "src/renamed_mod.py")
+    (tmp_path / "src" / "renamed_mod.py").write_text(orig_src, encoding="utf-8")
+    mapped_t3 = store.lookup_file_coverage(
+        FileDiff(
+            file_path="src/renamed_mod.py",
+            old_path="src/mod.py",
+            change_type=ChangeType.MODIFIED,
+        ),
+        base_ref="HEAD",
+    )
+    assert 2 in mapped_t3 and "tests/test_mod.py::test_f" in mapped_t3[2]

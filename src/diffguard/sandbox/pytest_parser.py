@@ -52,6 +52,42 @@ def parse_junit_xml(xml_path: Path) -> tuple[int, int, list[dict[str, str]]]:
     return passed, failed, failures
 
 
+def parse_junit_durations_ms(xml_path: Path) -> dict[str, int]:
+    """Parse per-test durations in milliseconds from a pytest `--junitxml` file."""
+    if not xml_path.is_file():
+        return {}
+    try:
+        tree = ET.parse(xml_path)
+    except ET.ParseError:
+        return {}
+
+    durations: dict[str, int] = {}
+    root = tree.getroot()
+    for tc in root.iter("testcase"):
+        classname = tc.attrib.get("classname", "").strip()
+        name = tc.attrib.get("name", "").strip()
+        raw_time = tc.attrib.get("time", "")
+        if not name or not raw_time:
+            continue
+        try:
+            ms = max(0, int(round(float(raw_time) * 1000)))
+        except ValueError:
+            continue
+        if classname:
+            durations[f"{classname}::{name}"] = ms
+            # Also store normalized pytest path-style key when classname maps to a test module
+            parts = classname.split(".")
+            if parts:
+                py_key = "/".join(parts) + f".py::{name}"
+                durations[py_key] = ms
+                if len(parts) >= 2:
+                    class_key = "/".join(parts[:-1]) + f".py::{parts[-1]}::{name}"
+                    durations[class_key] = ms
+        else:
+            durations[name] = ms
+    return durations
+
+
 def parse_pytest_stdout_fallback(
     stdout: str,
     stderr: str,

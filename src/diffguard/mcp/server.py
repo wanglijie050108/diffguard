@@ -116,12 +116,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "max_mutants": {
                         "type": "integer",
-                        "default": 20,
+                        "default": 12,
                         "description": "Max stratified mutants to evaluate (0 = unlimited).",
                     },
                     "skip_unsafe_local": {
                         "type": "boolean",
-                        "default": False,
+                        "default": True,
                         "description": (
                             "Skip mutating functions containing high-risk destructive calls "
                             "(`shutil.rmtree`, `os.system`, destructive SQL) in local mode."
@@ -303,12 +303,12 @@ class DiffGuardMCPServer:
         staged = bool(args.get("staged", False))
         base_ref = str(args.get("base_ref") or ("HEAD" if (working_tree or staged) else "HEAD~1"))
         head_ref = str(args.get("head_ref") or "HEAD")
-        max_mutants = int(args.get("max_mutants", 20))
+        max_mutants = int(args.get("max_mutants", 12))
 
         eff_cfg = self.config.model_copy(
             update={
                 "max_mutants_per_run": max(0, max_mutants),
-                "skip_unsafe_local": bool(args.get("skip_unsafe_local", False)),
+                "skip_unsafe_local": bool(args.get("skip_unsafe_local", True)),
                 "sandbox_mode": (
                     "local" if self.config.sandbox_mode == "auto" else self.config.sandbox_mode
                 ),
@@ -371,8 +371,13 @@ class DiffGuardMCPServer:
                     "sampled": ms.sampled,
                     "killed": ms.killed,
                     "timeout_killed": ms.timeout_killed,
+                    "timeout_count": ms.timeout_count,
                     "survived": ms.survived,
                     "no_coverage": ms.no_coverage,
+                    "no_tests": ms.no_tests,
+                    "invalid": ms.invalid,
+                    "unsafe_local": ms.unsafe_local,
+                    "hook_missed": ms.hook_missed,
                     "unsafe_skipped": ms.unsafe_skipped,
                     "hook_fallback_count": ms.hook_fallback_count,
                     "unsafe_warnings": ms.unsafe_warnings,

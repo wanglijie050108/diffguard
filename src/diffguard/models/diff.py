@@ -29,6 +29,7 @@ class FileDiff(BaseModel):
     """单个文件的变更摘要。"""
 
     file_path: str
+    old_path: str | None = None
     change_type: ChangeType
     added_lines: list[int] = Field(default_factory=list)
     deleted_lines: list[int] = Field(default_factory=list)

@@ -109,3 +109,35 @@ def test_parse_repo_diff_end_to_end(tmp_path: Path) -> None:
     assert len(diffs) == 1
     assert diffs[0].added_lines == [2, 3]
     assert diffs[0].changed_symbols[0].symbol_name == "square"
+
+
+def test_parse_repo_diff_detects_rename_old_path(tmp_path: Path) -> None:
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Tester")
+
+    (tmp_path / "src").mkdir()
+    old_file = tmp_path / "src" / "old_mod.py"
+    old_file.write_text(
+        "def compute(x: int) -> int:\n    y = x + 1\n    z = y * 2\n    return z\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "init")
+
+    _git("mv", "src/old_mod.py", "src/new_mod.py")
+    new_file = tmp_path / "src" / "new_mod.py"
+    new_file.write_text(
+        "def compute(x: int) -> int:\n    y = x + 1\n    z = y * 3\n    return z\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "rename and modify")
+
+    diffs = parse_repo_diff(tmp_path, base="HEAD~1", head="HEAD")
+    assert len(diffs) == 1
+    assert diffs[0].old_path == "src/old_mod.py"
+    assert diffs[0].file_path == "src/new_mod.py"

@@ -53,6 +53,11 @@ class DiffGuardConfig(BaseSettings):
 
     # --- 安全沙箱配置 ---
     sandbox_mode: Literal["auto", "docker", "local"] = "auto"
+    sandbox_policy: Literal["audit-ro", "worktree", "off"] = "audit-ro"
+    fallback_worktree: bool = Field(
+        default=False,
+        description="Retry UNSAFE_LOCAL or HOOK_MISSED mutants in an isolated git worktree.",
+    )
     target_python: str = Field(
         default="",
         description="Optional target repo Python executable (auto-detected from .venv if empty)",
@@ -68,9 +73,9 @@ class DiffGuardConfig(BaseSettings):
     # --- 增量变异与反 Flaky 配置 ---
     mutation_workers: int = Field(default=4, ge=1)
     mutation_include_v15: bool = True
-    max_mutants_per_run: int = Field(default=0, ge=0)
+    max_mutants_per_run: int = Field(default=20, ge=0)
     skip_unsafe_local: bool = Field(
-        default=False,
+        default=True,
         description=(
             "In local sandbox mode, skip mutating functions with high-risk destructive calls"
         ),

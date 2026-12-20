@@ -342,3 +342,123 @@ def test_sandbox_pytest_args_filters_network_marker(tmp_path: Path) -> None:
         out = sandbox.run_pytest(tests=["tests/test_net.py"])
     assert out.result.exit_code == 0
     assert out.result.passed_count == 1
+
+
+def test_audit_ro_blocks_writes_and_side_channel_survives_except_swallow(tmp_path: Path) -> None:
+    import subprocess
+
+    from diffguard.models.mutation import MutantStatus
+    from diffguard.mutation import BoundaryCompareSwap, MutantGenerator, MutantRunner
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    victim = repo / "victim.txt"
+    victim.write_text("safe", encoding="utf-8")
+    (repo / "src" / "mod.py").write_text(
+        "def f(x: int) -> int:\n    return 1 if x > 0 else 0\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_audit.py").write_text(
+        "import os, sqlite3, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "from src.mod import f\n\n"
+        "def test_swallowed_write():\n"
+        "    assert f(1) == 1\n"
+        "    try:\n"
+        f"        Path({str(victim)!r}).write_text('pwned', encoding='utf-8')\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    try:\n"
+        f"        os.remove({str(victim)!r})\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    try:\n"
+        f"        os.rename({str(victim)!r}, {str(repo / 'moved.txt')!r})\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    try:\n"
+        f"        sqlite3.connect({str(repo / 'db.sqlite')!r})\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    # Read-only git and python child are allowed\n"
+        "    assert subprocess.run([sys.executable, '-c', 'pass']).returncode == 0\n"
+        "    assert subprocess.run(['git', 'status', '--short']).returncode == 0\n",
+        encoding="utf-8",
+    )
+
+    muts, _ = MutantGenerator(operators=(BoundaryCompareSwap(),)).generate_for_source(
+        (repo / "src" / "mod.py").read_text(encoding="utf-8"),
+        "src/mod.py",
+        [2],
+    )
+    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_policy="audit-ro", mutation_workers=1)
+    with LocalSandboxRunner(repo, cfg) as sandbox:
+        summary = MutantRunner(cfg).run(
+            muts, sandbox, selected_tests=["tests/test_audit.py::test_swallowed_write"]
+        )
+    assert victim.read_text(encoding="utf-8") == "safe"
+    assert not (repo / "db.sqlite").exists()
+    assert summary.unsafe_local == 1
+    assert summary.killed == 0
+    assert summary.survived == 0
+    assert summary.covered_mutation_score is None
+    assert MutantStatus.UNSAFE_LOCAL.value == "unsafe_local"
+
+
+def test_audit_ro_blocks_non_whitelisted_subprocess(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "mod.py").write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+    (repo / "tests" / "test_sub.py").write_text(
+        "import subprocess\n"
+        "from src.mod import f\n\n"
+        "def test_bad_cmd():\n"
+        "    assert f() == 1\n"
+        "    try:\n"
+        "        subprocess.run(['cmd', '/c', 'echo', 'nope'])\n"
+        "    except PermissionError:\n"
+        "        return\n"
+        "    raise AssertionError('expected audit-ro block')\n",
+        encoding="utf-8",
+    )
+    cfg = DiffGuardConfig(sandbox_mode="local", sandbox_policy="audit-ro")
+    with LocalSandboxRunner(repo, cfg) as sandbox:
+        out = sandbox.run_pytest(
+            tests=["tests/test_sub.py::test_bad_cmd"],
+            file_overrides={"src/mod.py": "def f() -> int:\n    return 1\n"},
+        )
+    assert any(v.get("event") == "subprocess.Popen" for v in out.audit_violations)
+
+
+def test_plugin_safe_pytest_args_with_addopts_cov_and_cache_fixture(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (repo_calc := tmp_path / "src" / "calc.py").write_text(
+        "def inc(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    assert repo_calc.is_file()
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\naddopts = "--cov=src"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_cache.py").write_text(
+        "from src.calc import inc\n\n"
+        "def test_with_cache(cache):\n"
+        "    cache.set('k', inc(1))\n"
+        "    assert cache.get('k', None) == 2\n",
+        encoding="utf-8",
+    )
+    cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src")
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out = sandbox.run_pytest(
+            tests=["tests/test_cache.py::test_with_cache"],
+            file_overrides={"src/calc.py": "def inc(x: int) -> int:\n    return x + 1\n"},
+            collect_coverage=False,
+        )
+    assert out.result.exit_code == 0
+    assert out.result.passed_count == 1

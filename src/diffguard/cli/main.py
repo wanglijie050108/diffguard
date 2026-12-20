@@ -41,9 +41,12 @@ def _format_agent_brief(verdict: object, target_files: dict[str, str]) -> str:
         cov_mut_str = _fmt_pct(ms.covered_mutation_score)
         lines.append(
             f"MUTATION_SCORE: {_fmt_pct(ms.mutation_score)} "
-            f"(covered_only={cov_mut_str}, killed={ms.killed + ms.timeout_killed}, "
+            f"(covered_only={cov_mut_str}, killed={ms.killed}, "
             f"survived={ms.survived}, no_coverage={ms.no_coverage}, "
-            f"unsafe_skipped={ms.unsafe_skipped}, hook_fallbacks={verdict.hook_fallback_count}, "
+            f"no_tests={ms.no_tests}, invalid={ms.invalid}, "
+            f"unsafe_local={ms.unsafe_local}, unsafe_skipped={ms.unsafe_skipped}, "
+            f"hook_missed={ms.hook_missed}, timeout={ms.timeout_count}, "
+            f"hook_fallbacks={verdict.hook_fallback_count}, "
             f"evaluated={ms.total_generated}/{ms.total_candidates})"
         )
     if verdict.untracked_non_py_files:
@@ -165,8 +168,8 @@ def check(
     ),
     max_mutants: int = typer.Option(20, "--max-mutants", help="Max stratified mutants (0 = all)"),
     skip_unsafe_local: bool = typer.Option(
-        False,
-        "--skip-unsafe-local",
+        True,
+        "--skip-unsafe-local/--no-skip-unsafe-local",
         help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
     ),
     target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),
@@ -262,7 +265,7 @@ def check(
         }[verdict.status]
         ms = verdict.mutation_summary
         if ms is not None and ms.mutation_score is not None:
-            killed_total = ms.killed + ms.timeout_killed
+            killed_total = ms.killed
             valid_total = killed_total + ms.survived + ms.no_coverage
             mut_str = (
                 f"{ms.mutation_score:.1%} ({killed_total}/{valid_total}, "
@@ -282,6 +285,13 @@ def check(
             extra_notes.append(f"[yellow]Hook Fallbacks:[/yellow] {verdict.hook_fallback_count}")
         if ms is not None and ms.unsafe_skipped:
             extra_notes.append(f"[yellow]Unsafe Mutants Skipped:[/yellow] {ms.unsafe_skipped}")
+        if ms is not None and (
+            ms.invalid or ms.unsafe_local or ms.hook_missed or ms.no_tests or ms.timeout_count
+        ):
+            extra_notes.append(
+                f"[yellow]Excluded:[/yellow] invalid={ms.invalid}, unsafe_local={ms.unsafe_local}, "
+                f"hook_missed={ms.hook_missed}, no_tests={ms.no_tests}, timeout={ms.timeout_count}"
+            )
         extra_block = ("\n" + "\n".join(extra_notes)) if extra_notes else ""
         console.print(
             Panel.fit(
@@ -358,8 +368,8 @@ def fix(
     budget_usd: float = typer.Option(0.30, "--budget-usd", help="Max LLM spend in USD"),
     export_patch: Path | None = typer.Option(None, "--export-patch", help="Optional .patch file"),
     skip_unsafe_local: bool = typer.Option(
-        False,
-        "--skip-unsafe-local",
+        True,
+        "--skip-unsafe-local/--no-skip-unsafe-local",
         help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
     ),
     target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),
@@ -610,8 +620,8 @@ def run(
     ),
     no_ai: bool = typer.Option(False, "--no-ai", help="Run RTS + mutation gate without LLM calls"),
     skip_unsafe_local: bool = typer.Option(
-        False,
-        "--skip-unsafe-local",
+        True,
+        "--skip-unsafe-local/--no-skip-unsafe-local",
         help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
     ),
     target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),

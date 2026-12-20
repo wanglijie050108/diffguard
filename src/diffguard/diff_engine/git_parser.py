@@ -170,7 +170,7 @@ def run_git_diff(
     - Staged index (`staged=True`): `git diff --cached <base>`
     - Live working tree (`working_tree=True`): `git diff <base>` + untracked `.py` files
     """
-    cmd = ["git", "diff", "--unified=0", "--no-color"]
+    cmd = ["git", "diff", "-M", "--unified=0", "--no-color"]
     if working_tree or staged:
         eff_base = base or "HEAD"
         if (
@@ -237,6 +237,7 @@ def parse_diff_text(
     for patched_file in patch_set:
         raw_path = patched_file.path
         file_path = normalize_repo_path(raw_path)
+        old_path: str | None = None
 
         if patched_file.is_added_file:
             change_type = ChangeType.ADDED
@@ -244,6 +245,13 @@ def parse_diff_text(
             change_type = ChangeType.DELETED
         else:
             change_type = ChangeType.MODIFIED
+            src_raw = (patched_file.source_file or "").strip()
+            tgt_raw = (patched_file.target_file or "").strip()
+            if src_raw and tgt_raw and src_raw != "/dev/null" and tgt_raw != "/dev/null":
+                norm_src = normalize_repo_path(src_raw)
+                norm_tgt = normalize_repo_path(tgt_raw)
+                if norm_src != norm_tgt:
+                    old_path = norm_src
 
         added_lines: list[int] = []
         deleted_lines: list[int] = []
@@ -276,6 +284,7 @@ def parse_diff_text(
         results.append(
             FileDiff(
                 file_path=file_path,
+                old_path=old_path,
                 change_type=change_type,
                 added_lines=sorted(set(added_lines)),
                 deleted_lines=sorted(set(deleted_lines)),

@@ -44,9 +44,12 @@ def render_markdown_report(verdict: GateVerdict) -> str:
         cov_only = _fmt_pct(ms.covered_mutation_score)
         lines.append(
             f"| **Mutation Score** | `{ms.mutation_score:.1%}` "
-            f"(Covered-Only: `{cov_only}`, Killed: {ms.killed}, Timeout: {ms.timeout_killed}, "
+            f"(Covered-Only: `{cov_only}`, Killed: {ms.killed}, "
             f"Survived: {ms.survived}, No-Coverage: {ms.no_coverage}, "
-            f"Unsafe-Skipped: {ms.unsafe_skipped}, Skipped: {ms.skipped}{sample_note}) |"
+            f"No-Tests: {ms.no_tests}, Invalid: {ms.invalid}, "
+            f"Unsafe-Local: {ms.unsafe_local}, Unsafe-Skipped: {ms.unsafe_skipped}, "
+            f"Hook-Missed: {ms.hook_missed}, Timeout: {ms.timeout_count}, "
+            f"Skipped: {ms.skipped}{sample_note}) |"
         )
     else:
         lines.append("| **Mutation Score** | `N/A (no executable mutants on diff)` |")

@@ -44,10 +44,12 @@ def test_all_10_mutation_operators_and_bool_guard() -> None:
     m4, _ = gen4.generate_for_source("def f(a):\n    return not a\n", "a.py", [2])
     assert any(x.mutant.mutated_code == "a" for x in m4)
 
-    # 5. ArithmeticSwap
+    # 5. ArithmeticSwap (numeric context guard: `a + 1` mutates, untyped `a + b` skipped)
     gen5 = MutantGenerator(operators=(ArithmeticSwap(),))
-    m5, _ = gen5.generate_for_source("def f(a, b):\n    return a + b\n", "a.py", [2])
-    assert any(x.mutant.mutated_code == "a - b" for x in m5)
+    m5_num, _ = gen5.generate_for_source("def f(a):\n    return a + 1\n", "a.py", [2])
+    assert any(x.mutant.mutated_code == "a - 1" for x in m5_num)
+    m5_dyn, _ = gen5.generate_for_source("def f(a, b):\n    return a + b\n", "a.py", [2])
+    assert m5_dyn == []
 
     # 6. BranchConstantFlip
     gen6 = MutantGenerator(operators=(BranchConstantFlip(),))
@@ -184,7 +186,16 @@ def test_mutant_runner_ignores_pytest_collection_usage_exit_codes() -> None:
     summary = MutantRunner(DiffGuardConfig()).run(mutants, fake_sandbox)
     assert summary.killed == 0
     assert summary.survived == 0
-    assert summary.no_coverage == 1
+    assert summary.invalid == 1
+
+    fake_sandbox.run_pytest.return_value = SandboxExecutionOutput(
+        result=SandboxResult(exit_code=5, duration_ms=10),
+        raw_failures=[],
+    )
+    summary_no_tests = MutantRunner(DiffGuardConfig()).run(mutants, fake_sandbox)
+    assert summary_no_tests.killed == 0
+    assert summary_no_tests.survived == 0
+    assert summary_no_tests.no_tests == 1
 
 
 def test_unreachable_orelse_skips_branch_flip_to_true_without_comments() -> None:
@@ -233,3 +244,207 @@ def test_collection_membership_drop_operator() -> None:
     assert any("tag not in {'b'}" == c or "tag not in {'a'}" == c for c in mut_codes)
     # 1-element tuple on line 4 must generate 0 mutants
     assert all(m.mutant.line_no != 4 for m in muts)
+
+
+def test_byte_offset_zero_line_drift_and_multiline_preservation() -> None:
+    src = (
+        "# header comment\n"
+        "\n"
+        "def evaluate(a: int, b: bool) -> int:\n"
+        "    # keep this comment intact\n"
+        "    if (\n"
+        "        a >= 10\n"
+        "        and b\n"
+        "    ):\n"
+        "        return (\n"
+        "            a + 1\n"
+        "        )\n"
+        "    elif (\n"
+        "        not b\n"
+        "        and a == 0\n"
+        "    ):\n"
+        "        return 0\n"
+        "    try:\n"
+        "        return a + 2\n"
+        "    except ValueError:\n"
+        "        x = 1\n"
+        "        return x\n"
+    )
+    gen = MutantGenerator(include_v15=True)
+    mutants, _ = gen.generate_for_source(src, "src/eval.py", list(range(1, 22)))
+    assert mutants
+    orig_nl = src.count("\n")
+    for gm in mutants:
+        assert gm.mutated_source.count("\n") == orig_nl, gm.mutant.operator_name
+        assert "# header comment" in gm.mutated_source
+        assert "# keep this comment intact" in gm.mutated_source
+        assert gm.mutant.end_line is not None and gm.mutant.end_line >= gm.mutant.line_no
+        compile(gm.mutated_source, "<test>", "exec")
+    assert any(
+        gm.mutant.operator_name.startswith("BranchConstantFlip")
+        and gm.mutant.original_code.startswith("elif ")
+        for gm in mutants
+    )
+
+
+def test_collection_drop_safety_numeric_guard_and_noise_pruning() -> None:
+    # Syntax safety for CollectionMembershipDrop
+    src_col = (
+        "def check(x, xs):\n"
+        "    a = x in (1, 2)\n"
+        "    b = x in {1}\n"
+        "    c = x in [1, *xs]\n"
+        "    d = x in [1]\n"
+        "    return a or b or c or d\n"
+    )
+    muts_col, _ = MutantGenerator(operators=(CollectionMembershipDrop(),)).generate_for_source(
+        src_col, "src/c.py", [2, 3, 4, 5]
+    )
+    by_line = {}
+    for gm in muts_col:
+        by_line.setdefault(gm.mutant.line_no, []).append(gm.mutant.mutated_code)
+    assert by_line[2] == ["x in (2,)", "x in (1,)"]
+    assert 3 not in by_line  # 1-element set skipped (never `{}` dict)
+    assert 4 not in by_line  # *starred skipped
+    assert by_line[5] == ["x in []"]
+
+    # ArithmeticSwap skips non-numeric `+`
+    src_add = (
+        "def add_cases(a, b):\n"
+        "    s = 'a' + 'b'\n"
+        "    l = [1] + [2]\n"
+        "    d = a + b\n"
+        "    n = a + 1\n"
+        "    return s, l, d, n\n"
+    )
+    muts_add, _ = MutantGenerator(operators=(ArithmeticSwap(),)).generate_for_source(
+        src_add, "src/a.py", [2, 3, 4, 5]
+    )
+    assert [m.mutant.line_no for m in muts_add] == [5]
+
+    # Pure-syntax noise pruning & NumberOffset dedup/tuning constants
+    src_noise = (
+        "from typing import TYPE_CHECKING\n"
+        "import warnings\n"
+        "TIMEOUT_SEC = 5\n"
+        "def __format__(self, spec: str) -> str:\n"
+        "    return str(self)\n"
+        "def f(x: int) -> int:\n"
+        "    assert x > 0\n"
+        "    warnings.warn('hi')\n"
+        "    if TYPE_CHECKING:\n"
+        "        return 1\n"
+        "    if x > 0:\n"
+        "        return x + 2\n"
+        "    return 9\n"
+    )
+    muts_noise, _ = MutantGenerator(include_v15=True).generate_for_source(
+        src_noise, "src/n.py", list(range(1, 14))
+    )
+    noise_lines = {m.mutant.line_no for m in muts_noise}
+    assert 3 not in noise_lines  # TIMEOUT_SEC
+    assert 5 not in noise_lines  # __format__
+    assert 7 not in noise_lines  # assert
+    assert 8 not in noise_lines  # warnings.warn
+    assert 9 not in noise_lines and 10 not in noise_lines  # TYPE_CHECKING
+    # Line 11 `x > 0` must NOT emit NumberOffset for `0` (deduped with BoundaryCompareSwap)
+    line11_ops = [m.mutant.operator_name for m in muts_noise if m.mutant.line_no == 11]
+    assert "NumberOffset" not in line11_ops
+    assert any(op.startswith("BoundaryCompareSwap") for op in line11_ops)
+
+
+def test_stratified_sampling_max_per_line_and_priority_tiers() -> None:
+    from diffguard.mutation import select_stratified_mutants
+
+    src = "def f(a, b):\n    if a >= 1 and a + 2 > 0:\n        return a + 3\n    return 0\n"
+    muts, _ = MutantGenerator(include_v15=True).generate_for_source(src, "src/s.py", [2, 3])
+    picked = select_stratified_mutants(muts, max_mutants=6, max_per_line=2)
+    counts: dict[int, int] = {}
+    for gm in picked:
+        counts[gm.mutant.line_no] = counts.get(gm.mutant.line_no, 0) + 1
+    assert all(c <= 2 for c in counts.values())
+    line2_ops = [gm.mutant.operator_name for gm in picked if gm.mutant.line_no == 2]
+    assert all(not op.startswith(("ArithmeticSwap", "NumberOffset")) for op in line2_ops)
+
+
+def test_seven_level_verdict_precedence_honest_score_and_top15_routing() -> None:
+    from unittest.mock import MagicMock
+
+    from diffguard.models.execution import SandboxResult
+    from diffguard.mutation import classify_mutant_outcome
+    from diffguard.sandbox.runner import SandboxExecutionOutput
+
+    # Precedence: UNSAFE_LOCAL > TIMEOUT > INVALID > NO_TESTS > HOOK_MISSED > KILLED > SURVIVED
+    assert (
+        classify_mutant_outcome(
+            1, timed_out=True, audit_violations=[{"event": "open"}], hook_hit=False
+        )
+        == MutantStatus.UNSAFE_LOCAL
+    )
+    assert classify_mutant_outcome(1, timed_out=True, hook_hit=False) == MutantStatus.TIMEOUT
+    for bad_rc in (2, 3, 4, 99):
+        assert classify_mutant_outcome(bad_rc, hook_hit=False) == MutantStatus.INVALID
+    assert classify_mutant_outcome(5, hook_hit=False) == MutantStatus.NO_TESTS
+    assert (
+        classify_mutant_outcome(0, hook_hit=False, has_file_override=True)
+        == MutantStatus.HOOK_MISSED
+    )
+    assert classify_mutant_outcome(1, hook_hit=True) == MutantStatus.KILLED
+    assert classify_mutant_outcome(0, hook_hit=True) == MutantStatus.SURVIVED
+
+    # Honest score excludes TIMEOUT/INVALID/NO_TESTS/UNSAFE_LOCAL/HOOK_MISSED from denominator
+    src = "\n".join(
+        [
+            "def f(a, b, c, d, e, g, h):",
+            "    return (a > 1) and (b > 2) and (c > 3) and (d > 4)"
+            " and (e > 5) and (g > 6) and (h > 7)",
+        ]
+    )
+    muts, _ = MutantGenerator(operators=(BoundaryCompareSwap(),)).generate_for_source(
+        src, "src/m.py", [2]
+    )
+    assert len(muts) == 7
+    outcomes = [
+        SandboxExecutionOutput(
+            result=SandboxResult(exit_code=0, duration_ms=1),
+            audit_violations=[{"event": "open"}],
+        ),
+        SandboxExecutionOutput(result=SandboxResult(exit_code=124, timed_out=True, duration_ms=1)),
+        SandboxExecutionOutput(result=SandboxResult(exit_code=2, duration_ms=1)),
+        SandboxExecutionOutput(result=SandboxResult(exit_code=5, duration_ms=1)),
+        SandboxExecutionOutput(
+            result=SandboxResult(exit_code=0, duration_ms=1),
+            hook_hit=False,
+        ),
+        SandboxExecutionOutput(result=SandboxResult(exit_code=1, failed_count=1, duration_ms=1)),
+        SandboxExecutionOutput(result=SandboxResult(exit_code=0, passed_count=1, duration_ms=1)),
+    ]
+    fake_sb = MagicMock()
+    fake_sb.is_local = False
+    fake_sb.run_pytest.side_effect = outcomes
+    # Provide 20 tests including 2 slow (>3000ms) tests to verify top-15 + slow filter
+    routed_tests = [f"tests/test_other.py::test_{i}" for i in range(18)] + [
+        "tests/test_m.py::test_slow",
+        "tests/test_m.py::test_fast",
+    ]
+    durations = {"tests/test_m.py::test_slow": 5000, "tests/test_m.py::test_fast": 5}
+    summary = MutantRunner(DiffGuardConfig(mutation_workers=1)).run(
+        muts,
+        fake_sb,
+        line_to_tests_by_file={"src/m.py": {2: routed_tests}},
+        test_durations_ms=durations,
+    )
+    assert summary.unsafe_local == 1
+    assert summary.timeout_count == 1
+    assert summary.timeout_killed == 0
+    assert summary.invalid == 1
+    assert summary.no_tests == 1
+    assert summary.hook_missed == 1
+    assert summary.killed == 1
+    assert summary.survived == 1
+    assert summary.covered_mutation_score == 0.5
+    assert summary.mutation_score == 0.5
+    called_targets = fake_sb.run_pytest.call_args_list[0].kwargs["tests"]
+    assert len(called_targets) == 15
+    assert called_targets[0] == "tests/test_m.py::test_fast"
+    assert "tests/test_m.py::test_slow" not in called_targets

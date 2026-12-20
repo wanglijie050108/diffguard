@@ -1,0 +1,422 @@
+"""Single-writer SQLite content-addressed index store (`.diffguard/index.db`).
+
+Schema (Frozen v2.0 RFC P0-3):
+- `file_coverage(rel_path, blob_sha256, lineno, test_nodeid, test_file, updated_at)`
+- `test_file_state(test_file PRIMARY KEY, test_blob_sha256, updated_at)`
+- `dirty_snapshots(rel_path PRIMARY KEY, blob_sha256, source_bytes, updated_at)`
+- `test_metrics(test_nodeid PRIMARY KEY, duration_ms, updated_at)`
+- `index_meta(key PRIMARY KEY, value)`
+
+Concurrency invariant: ONLY the main orchestrator process opens/writes `index.db`.
+Mutant worker subprocesses NEVER touch this database.
+"""
+
+import difflib
+import hashlib
+import sqlite3
+import subprocess
+import time
+from collections.abc import Iterable
+from pathlib import Path
+
+from coverage import CoverageData
+
+from diffguard.models.diff import FileDiff
+from diffguard.utils import clean_coverage_context_test_id, normalize_repo_path
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS file_coverage (
+    rel_path TEXT NOT NULL,
+    blob_sha256 TEXT NOT NULL,
+    lineno INTEGER NOT NULL,
+    test_nodeid TEXT NOT NULL,
+    test_file TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (rel_path, blob_sha256, lineno, test_nodeid)
+);
+CREATE INDEX IF NOT EXISTS idx_file_coverage_blob
+    ON file_coverage (rel_path, blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_file_coverage_test_file
+    ON file_coverage (test_file);
+
+CREATE TABLE IF NOT EXISTS test_file_state (
+    test_file TEXT PRIMARY KEY,
+    test_blob_sha256 TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dirty_snapshots (
+    rel_path TEXT PRIMARY KEY,
+    blob_sha256 TEXT NOT NULL,
+    source_bytes BLOB NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS test_metrics (
+    test_nodeid TEXT PRIMARY KEY,
+    duration_ms INTEGER NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return hex SHA-256 digest normalized for CRLF/LF consistency across Git & disk."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def file_sha256(path: Path) -> tuple[str, bytes] | None:
+    """Read file bytes and return `(sha256_hex, raw_bytes)`, or `None` if missing."""
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    return sha256_bytes(data), data
+
+
+def is_working_tree_clean(repo_path: Path) -> bool:
+    """Return True iff `repo_path` is a Git repo with no dirty files outside `.diffguard/`."""
+    if not (repo_path / ".git").exists():
+        return False
+    proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        return False
+    for raw_line in proc.stdout.splitlines():
+        if len(raw_line) < 4:
+            continue
+        rel = raw_line[3:].strip().replace("\\", "/").strip('"')
+        if rel == ".diffguard" or rel.startswith(".diffguard/"):
+            continue
+        return False
+    return True
+
+
+def _map_line_coverage_via_difflib(
+    prev_bytes: bytes,
+    curr_bytes: bytes,
+    prev_line_map: dict[int, list[str]],
+) -> dict[int, list[str]]:
+    """Map coverage lines from `prev_bytes` onto `curr_bytes` without guessing pure inserts."""
+    if not prev_line_map:
+        return {}
+    prev_lines = prev_bytes.decode("utf-8", errors="replace").splitlines()
+    curr_lines = curr_bytes.decode("utf-8", errors="replace").splitlines()
+    matcher = difflib.SequenceMatcher(None, prev_lines, curr_lines, autojunk=False)
+    mapped: dict[int, list[str]] = {}
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                old_ln = i1 + offset + 1
+                new_ln = j1 + offset + 1
+                hits = prev_line_map.get(old_ln)
+                if hits:
+                    mapped[new_ln] = list(hits)
+        elif tag == "replace":
+            # Only map overlapping line positions inside a modified block (no insert guessing)
+            shared = min(i2 - i1, j2 - j1)
+            for offset in range(shared):
+                old_ln = i1 + offset + 1
+                new_ln = j1 + offset + 1
+                hits = prev_line_map.get(old_ln)
+                if hits:
+                    mapped[new_ln] = list(hits)
+    return mapped
+
+
+class IndexStore:
+    """Content-addressed per-file coverage & metrics store backed by WAL SQLite."""
+
+    def __init__(self, repo_path: Path, db_path: Path | None = None) -> None:
+        self.repo_path = repo_path.resolve()
+        self.db_path = db_path or (self.repo_path / ".diffguard" / "index.db")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=3.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=3000;")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(_SCHEMA_SQL)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_meta(self, key: str) -> str | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT value FROM index_meta WHERE key = ?", (key,)).fetchone()
+            return str(row[0]) if row else None
+        finally:
+            conn.close()
+
+    def detect_changed_test_files(self, candidate_test_files: Iterable[str]) -> list[str]:
+        """Return normalized test file paths whose current SHA-256 differs from cached state."""
+        normalized = sorted({normalize_repo_path(p) for p in candidate_test_files if p})
+        if not normalized:
+            return []
+        conn = self._connect()
+        try:
+            changed: list[str] = []
+            for tf in normalized:
+                info = file_sha256(self.repo_path / tf)
+                if info is None:
+                    continue
+                curr_sha, _ = info
+                row = conn.execute(
+                    "SELECT test_blob_sha256 FROM test_file_state WHERE test_file = ?",
+                    (tf,),
+                ).fetchone()
+                if row is None or str(row[0]) != curr_sha:
+                    changed.append(tf)
+            return changed
+        finally:
+            conn.close()
+
+    def update_from_coverage_file(
+        self,
+        cov_file: Path,
+        *,
+        updated_test_files: Iterable[str] | None = None,
+        dirty_source_files: Iterable[str] | None = None,
+        is_clean_baseline: bool = False,
+        head_commit: str | None = None,
+    ) -> dict[str, dict[int, list[str]]]:
+        """Persist per-file content-addressed coverage rows without polluting baseline SHAs."""
+        if not cov_file.is_file():
+            return {}
+
+        cov_data = CoverageData(basename=str(cov_file))
+        cov_data.read()
+
+        now = time.time()
+        norm_updated_tests = {normalize_repo_path(tf) for tf in (updated_test_files or ())}
+        norm_dirty_sources = {normalize_repo_path(sf) for sf in (dirty_source_files or ())}
+
+        extracted: dict[str, dict[int, list[str]]] = {}
+        rows_to_insert: list[tuple[str, str, int, str, str, float]] = []
+        dirty_snaps: list[tuple[str, str, bytes, float]] = []
+        seen_dirty: set[str] = set()
+
+        for measured_file in cov_data.measured_files():
+            rel_path = normalize_repo_path(measured_file, self.repo_path)
+            info = file_sha256(self.repo_path / rel_path)
+            if info is None:
+                continue
+            blob_sha, raw_bytes = info
+            contexts_by_line = cov_data.contexts_by_lineno(measured_file)
+            if not contexts_by_line:
+                continue
+
+            per_file: dict[int, list[str]] = {}
+            for line_no, raw_contexts in contexts_by_line.items():
+                cleaned = sorted(
+                    {
+                        tid
+                        for raw_ctx in raw_contexts
+                        if (tid := clean_coverage_context_test_id(raw_ctx)) is not None
+                    }
+                )
+                if not cleaned:
+                    continue
+                ln_int = int(line_no)
+                per_file[ln_int] = cleaned
+                for tid in cleaned:
+                    test_file = normalize_repo_path(tid.split("::", 1)[0])
+                    rows_to_insert.append((rel_path, blob_sha, ln_int, tid, test_file, now))
+
+            if per_file:
+                extracted[rel_path] = per_file
+                if rel_path in norm_dirty_sources and rel_path not in seen_dirty:
+                    seen_dirty.add(rel_path)
+                    dirty_snaps.append((rel_path, blob_sha, raw_bytes, now))
+
+        test_state_rows: list[tuple[str, str, float]] = []
+        for tf in sorted(norm_updated_tests):
+            info = file_sha256(self.repo_path / tf)
+            if info is not None:
+                test_state_rows.append((tf, info[0], now))
+
+        conn = self._connect()
+        try:
+            # Replace stale rows for updated test files without erasing `H_base` rows of dirty
+            # source files during non-baseline runs.
+            if is_clean_baseline:
+                for tf in sorted(norm_updated_tests):
+                    conn.execute("DELETE FROM file_coverage WHERE test_file = ?", (tf,))
+            else:
+                curr_sha_cache: dict[str, str | None] = {}
+                for tf in sorted(norm_updated_tests):
+                    existing_pairs = conn.execute(
+                        "SELECT DISTINCT rel_path, blob_sha256 FROM file_coverage "
+                        "WHERE test_file = ?",
+                        (tf,),
+                    ).fetchall()
+                    for raw_rel, raw_sha in existing_pairs:
+                        rel_key = str(raw_rel)
+                        if rel_key not in curr_sha_cache:
+                            disk_info = file_sha256(self.repo_path / rel_key)
+                            curr_sha_cache[rel_key] = disk_info[0] if disk_info else None
+                        if curr_sha_cache[rel_key] == str(raw_sha):
+                            conn.execute(
+                                "DELETE FROM file_coverage "
+                                "WHERE test_file = ? AND rel_path = ? AND blob_sha256 = ?",
+                                (tf, rel_key, str(raw_sha)),
+                            )
+            if rows_to_insert:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO file_coverage "
+                    "(rel_path, blob_sha256, lineno, test_nodeid, test_file, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    rows_to_insert,
+                )
+            if test_state_rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO test_file_state "
+                    "(test_file, test_blob_sha256, updated_at) VALUES (?, ?, ?)",
+                    test_state_rows,
+                )
+            if dirty_snaps:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO dirty_snapshots "
+                    "(rel_path, blob_sha256, source_bytes, updated_at) VALUES (?, ?, ?, ?)",
+                    dirty_snaps,
+                )
+            if is_clean_baseline and head_commit:
+                conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                    ("indexed_commit", head_commit),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        return extracted
+
+    def _query_blob_coverage(self, rel_path: str, blob_sha256: str) -> dict[int, list[str]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT lineno, test_nodeid FROM file_coverage "
+                "WHERE rel_path = ? AND blob_sha256 = ?",
+                (rel_path, blob_sha256),
+            ).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return {}
+        out: dict[int, set[str]] = {}
+        for ln, tid in rows:
+            out.setdefault(int(ln), set()).add(str(tid))
+        return {ln: sorted(tids) for ln, tids in out.items()}
+
+    def _load_base_bytes(self, rel_path: str, base_ref: str) -> bytes | None:
+        if not (self.repo_path / ".git").exists():
+            return None
+        proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{rel_path}"],
+            cwd=self.repo_path,
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout
+
+    def lookup_file_coverage(
+        self,
+        file_diff: FileDiff,
+        base_ref: str = "HEAD",
+    ) -> dict[int, list[str]]:
+        """3-tier content-addressed lookup:
+
+        1. Exact `(rel_path, H_curr)` match.
+        2. Latest `dirty_snapshots` `(rel_path, H_prev)` + `difflib` reverse mapping.
+        3. `git diff -M` `(old_path or rel_path, H_base)` + `difflib` reverse mapping.
+        """
+        rel_path = normalize_repo_path(file_diff.file_path)
+        curr_info = file_sha256(self.repo_path / rel_path)
+        if curr_info is None:
+            return {}
+        curr_sha, curr_bytes = curr_info
+
+        # Tier 1: exact current content hash
+        exact = self._query_blob_coverage(rel_path, curr_sha)
+        if exact:
+            return exact
+
+        # Tier 2: latest dirty snapshot for sequential edits (Edit 1 -> Edit 2)
+        conn = self._connect()
+        try:
+            snap_row = conn.execute(
+                "SELECT blob_sha256, source_bytes FROM dirty_snapshots WHERE rel_path = ?",
+                (rel_path,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if snap_row is not None:
+            prev_sha = str(snap_row[0])
+            prev_bytes = bytes(snap_row[1])
+            prev_cov = self._query_blob_coverage(rel_path, prev_sha)
+            if prev_cov:
+                return _map_line_coverage_via_difflib(prev_bytes, curr_bytes, prev_cov)
+
+        # Tier 3: git base revision (respecting rename `old_path`)
+        base_rel = normalize_repo_path(file_diff.old_path or rel_path)
+        base_bytes = self._load_base_bytes(base_rel, base_ref)
+        if base_bytes is not None:
+            base_sha = sha256_bytes(base_bytes)
+            base_cov = self._query_blob_coverage(base_rel, base_sha)
+            if base_cov:
+                return _map_line_coverage_via_difflib(base_bytes, curr_bytes, base_cov)
+
+        return {}
+
+    def upsert_test_durations_ms(self, durations: dict[str, int]) -> None:
+        if not durations:
+            return
+        now = time.time()
+        rows = [(str(k), max(0, int(v)), now) for k, v in durations.items()]
+        conn = self._connect()
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO test_metrics (test_nodeid, duration_ms, updated_at) "
+                "VALUES (?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_test_durations_ms(self) -> dict[str, int]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT test_nodeid, duration_ms FROM test_metrics").fetchall()
+            return {str(nid): int(ms) for nid, ms in rows}
+        finally:
+            conn.close()
+
+    def prune_stale_blobs(self, max_age_days: int = 7) -> int:
+        """Delete coverage blob rows older than `max_age_days` days."""
+        cutoff = time.time() - (max_age_days * 86400.0)
+        conn = self._connect()
+        try:
+            cur = conn.execute("DELETE FROM file_coverage WHERE updated_at < ?", (cutoff,))
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()

@@ -244,16 +244,27 @@ async def test_zero_config_flat_package_autodetect_self_warming_cache_and_fast_m
     assert fast_verdict.impact.selected_tests == ["tests/test_client.py::test_status"]
     assert not CoverageMapIndex.default_cache_path(tmp_path).is_file()
 
-    # 2. Normal Run #1 (cold) runs full suite ONCE and self-warms `coverage_map.json`!
+    # 2. Normal Run #1 (cold dirty working tree) updates `.diffguard/index.db` WITHOUT
+    # polluting `coverage_map.json` stamped with HEAD!
     v1 = await orch.run(
         RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True)
     )
     assert v1.impact.fallback_full_run is True
+    assert not CoverageMapIndex.default_cache_path(tmp_path).is_file()
+    assert (tmp_path / ".diffguard" / "index.db").is_file()
+
+    # 3. Clean committed Run warms `coverage_map.json` + `index_meta['indexed_commit']`,
+    # enabling instant RTS reduction on the next change!
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "commit client change")
+    v_clean = await orch.run(
+        RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD", no_ai=True)
+    )
+    assert v_clean.impact.fallback_full_run is True
     assert CoverageMapIndex.default_cache_path(tmp_path).is_file()
 
-    # 3. Normal Run #2 automatically uses the self-warmed cache (no `diffguard index` needed!)
     v2 = await orch.run(
-        RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True, no_ai=True)
+        RunConfig(repo_path=tmp_path, base_ref="HEAD~1", head_ref="HEAD", no_ai=True)
     )
     assert v2.impact.fallback_full_run is False
     assert v2.impact.selected_tests == ["tests/test_client.py::test_status"]
@@ -769,14 +780,26 @@ def test_zero_copy_hook_sentinel_chainload_and_auto_copy_fallback(
         assert chain_marker.read_text(encoding="utf-8") == "ok"
         assert sandbox.hook_fallback_count == 0
 
-        # Test never imports `src/mathx.py` -> sentinel unhit -> automatic WorkspacePool fallback
+        # Test never imports `src/mathx.py` -> sentinel unhit -> reported as hook_hit=False
+        # (never silently treated as SURVIVED) unless fallback_worktree=True is enabled.
         miss_out = sandbox.run_pytest(
             tests=["tests/test_noop.py::test_noop"],
             file_overrides={"src/mathx.py": mutated},
         )
         assert miss_out.result.exit_code == 0
-        assert miss_out.hook_fallback_used is True
-        assert sandbox.hook_fallback_count == 1
+        assert miss_out.hook_hit is False
+        assert miss_out.hook_fallback_used is False
+        assert sandbox.hook_fallback_count == 0
+
+    fb_cfg = DiffGuardConfig(sandbox_mode="local", src_dir="src", fallback_worktree=True)
+    with LocalSandboxRunner(repo, fb_cfg) as fb_sandbox:
+        fb_out = fb_sandbox.run_pytest(
+            tests=["tests/test_noop.py::test_noop"],
+            file_overrides={"src/mathx.py": mutated},
+        )
+        assert fb_out.result.exit_code == 0
+        assert fb_out.hook_fallback_used is True
+        assert fb_sandbox.hook_fallback_count == 1
 
 
 def test_local_sandbox_timeout_kills_descendant_process_tree(tmp_path: Path) -> None:

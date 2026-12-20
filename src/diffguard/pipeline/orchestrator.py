@@ -18,6 +18,7 @@ from diffguard.diff_engine.git_parser import (
 from diffguard.diff_engine.symbol_locator import enrich_file_diffs
 from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.impact.coverage_map import CoverageMapIndex
+from diffguard.impact.index_store import IndexStore, is_working_tree_clean
 from diffguard.impact.selector import ImpactSelector
 from diffguard.models.diff import ChangeType, FileDiff
 from diffguard.models.execution import FailureCategory, FailureDiagnosis
@@ -160,6 +161,19 @@ class PipelineOrchestrator:
         call_graph = CallGraphEngine()
         call_graph.build(repo_path)
 
+        index_store = IndexStore(repo_path)
+        clean_tree = (
+            not run_config.working_tree
+            and not run_config.staged
+            and is_working_tree_clean(repo_path)
+        )
+        changed_test_files = [
+            fd.file_path
+            for fd in file_diffs
+            if fd.is_test_file and fd.change_type != ChangeType.DELETED
+        ]
+        stale_test_files = index_store.detect_changed_test_files(changed_test_files)
+
         cov_cache = CoverageMapIndex.default_cache_path(repo_path)
         coverage_index = CoverageMapIndex.load(cov_cache) if cov_cache.is_file() else None
 
@@ -198,6 +212,26 @@ class PipelineOrchestrator:
         hook_fallback_count = 0
 
         with create_sandbox_runner(repo_path, effective_config) as sandbox:
+            # 2.5 On-Demand incremental coverage refresh for changed test files (RFC P0-3)
+            if stale_test_files and not impact.fallback_full_run:
+                try:
+                    test_cov_out = sandbox.run_pytest(
+                        tests=stale_test_files,
+                        collect_coverage=True,
+                        cov_target=effective_config.src_dir,
+                    )
+                    if test_cov_out.test_durations_ms:
+                        index_store.upsert_test_durations_ms(test_cov_out.test_durations_ms)
+                    if test_cov_out.coverage_data_path is not None:
+                        index_store.update_from_coverage_file(
+                            cov_file=test_cov_out.coverage_data_path,
+                            updated_test_files=stale_test_files,
+                            dirty_source_files=([] if clean_tree else changed_source_files),
+                            is_clean_baseline=False,
+                        )
+                except Exception as exc:
+                    logger.debug("Skipped on-demand test-file coverage refresh: %s", exc)
+
             # 3. Baseline RTS execution + Incremental Coverage
             baseline_targets = (
                 impact.selected_tests
@@ -210,6 +244,8 @@ class PipelineOrchestrator:
                     collect_coverage=True,
                     cov_target=effective_config.src_dir,
                 )
+                if baseline_out.test_durations_ms:
+                    index_store.upsert_test_durations_ms(baseline_out.test_durations_ms)
                 executed_tests_count = max(
                     baseline_out.result.passed_count + baseline_out.result.failed_count,
                     len(baseline_targets) if baseline_targets else 0,
@@ -234,14 +270,10 @@ class PipelineOrchestrator:
                         repo_root=repo_path,
                         file_diffs=file_diffs,
                     )
-                    # Self-warm dynamic coverage cache after a passing full-suite fallback run
-                    # so subsequent `diffguard check` runs get instant RTS with zero manual setup.
-                    if (
-                        baseline_targets is None
-                        and baseline_passed
-                        and (coverage_index is None or impact.fallback_full_run)
-                    ):
-                        try:
+                    # Content-addressed cache update: NEVER stamp dirty runs with HEAD SHA!
+                    try:
+                        head_sha: str | None = None
+                        if clean_tree and baseline_targets is None and baseline_passed:
                             head_proc = subprocess.run(
                                 ["git", "rev-parse", "HEAD"],
                                 cwd=repo_path,
@@ -253,6 +285,21 @@ class PipelineOrchestrator:
                             head_sha = (
                                 head_proc.stdout.strip() if head_proc.returncode == 0 else None
                             )
+                        index_store.update_from_coverage_file(
+                            cov_file=baseline_out.coverage_data_path,
+                            updated_test_files=(stale_test_files if baseline_passed else None),
+                            dirty_source_files=([] if clean_tree else changed_source_files),
+                            is_clean_baseline=bool(
+                                clean_tree and baseline_targets is None and baseline_passed
+                            ),
+                            head_commit=head_sha,
+                        )
+                        if (
+                            clean_tree
+                            and baseline_targets is None
+                            and baseline_passed
+                            and (coverage_index is None or impact.fallback_full_run)
+                        ):
                             warmed_idx = CoverageMapIndex.build_from_coverage_file(
                                 cov_file=baseline_out.coverage_data_path,
                                 repo_root=repo_path,
@@ -261,8 +308,8 @@ class PipelineOrchestrator:
                             )
                             if warmed_idx.line_to_tests:
                                 warmed_idx.save(cov_cache)
-                        except Exception as exc:
-                            logger.debug("Skipped self-warming coverage index: %s", exc)
+                    except Exception as exc:
+                        logger.debug("Skipped content-addressed coverage update: %s", exc)
                 else:
                     inc_cov = IncrementalCoverageResult(line_coverage=None, branch_coverage=None)
             else:
@@ -373,6 +420,27 @@ class PipelineOrchestrator:
             mutant_runner = MutantRunner(config=effective_config)
 
             if mutants:
+                eff_line_routes: dict[str, dict[int, list[str]]] = {
+                    fp: {int(ln): list(tids) for ln, tids in lm.items()}
+                    for fp, lm in inc_cov.line_to_tests_by_file.items()
+                }
+                base_lookup_ref = (
+                    "HEAD"
+                    if (run_config.working_tree or run_config.staged)
+                    and run_config.base_ref in ("", "HEAD~1")
+                    else (run_config.base_ref or "HEAD")
+                )
+                for fd in file_diffs:
+                    if fd.is_test_file or fd.change_type == ChangeType.DELETED:
+                        continue
+                    if fd.file_path not in eff_line_routes:
+                        cached_routes = index_store.lookup_file_coverage(
+                            fd, base_ref=base_lookup_ref
+                        )
+                        if cached_routes:
+                            eff_line_routes[fd.file_path] = cached_routes
+                stored_durations = index_store.get_test_durations_ms()
+
                 mutation_summary = mutant_runner.run(
                     mutants=mutants,
                     sandbox=sandbox,
@@ -382,7 +450,8 @@ class PipelineOrchestrator:
                     total_candidates=total_candidates,
                     sampled=was_sampled,
                     uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
-                    line_to_tests_by_file=inc_cov.line_to_tests_by_file,
+                    line_to_tests_by_file=eff_line_routes,
+                    test_durations_ms=stored_durations,
                 )
 
                 # 6. Mutation-Guided Reinforcement Loop
@@ -500,7 +569,8 @@ class PipelineOrchestrator:
                             total_candidates=total_candidates,
                             sampled=was_sampled,
                             uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
-                            line_to_tests_by_file=inc_cov.line_to_tests_by_file,
+                            line_to_tests_by_file=eff_line_routes,
+                            test_durations_ms=stored_durations,
                         )
 
                     if equivalent_claims:

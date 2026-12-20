@@ -126,7 +126,6 @@ class GateEvaluator:
         if mutation_summary is not None and mutation_summary.mutation_score is not None:
             valid = (
                 mutation_summary.killed
-                + mutation_summary.timeout_killed
                 + mutation_summary.survived
                 + mutation_summary.no_coverage
             )
@@ -147,7 +146,11 @@ class GateEvaluator:
                     )
 
         if untracked_non_py_files:
-            if executed_tests_count == 0 and status == GateStatus.PASS:
+            py_changed = [p for p in (changed_files or []) if p.endswith(".py")]
+            no_py_src_verified = executed_tests_count == 0 or (
+                not py_changed and incremental_line_coverage is None
+            )
+            if no_py_src_verified and status == GateStatus.PASS:
                 status = GateStatus.WARN
             reasons.append(
                 "UNTRACKED_NON_PY_CHANGES: non-Python file(s) changed outside coverage/mutation "

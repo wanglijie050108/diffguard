@@ -1,9 +1,12 @@
-"""Diff-scoped mutant generator with equivalent/noise context filtering."""
+"""Diff-scoped mutant generator with pure-syntax CST noise filtering and 4-tier sampling."""
 
 import ast
 import re
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import tree_sitter
 
 from diffguard.models.diff import ChangeType, FileDiff
 from diffguard.models.mutation import Mutant, MutantStatus
@@ -11,25 +14,33 @@ from diffguard.mutation.operators import (
     ALL_OPERATORS,
     V1_CORE_OPERATORS,
     BaseMutationOperator,
-    get_node_uid,
-    prepare_ast_with_uids,
+    _is_main_guard_node,
+    _is_type_checking_guard_node,
+    _walk_cst,
+    parse_python_cst,
 )
 
-_LOGGER_NAMES = frozenset({"logger", "logging", "log", "print"})
+_LOGGER_NAMES = frozenset({"logger", "logging", "log"})
+_DISPLAY_DUNDERS = frozenset({"__repr__", "__str__", "__format__"})
 
-# Lower rank number = higher defect-detection priority during stratified sampling.
+# Frozen v2.0 RFC 4-tier priority buckets (lower rank = higher defect-detection priority).
 _OPERATOR_PRIORITY_TIERS: tuple[tuple[str, int], ...] = (
+    # Tier 1
     ("BoundaryCompareSwap", 1),
-    ("BoolOpInvert", 1),
     ("EqualitySwap", 1),
+    ("BoolOpInvert", 1),
     ("CollectionMembershipDrop", 1),
-    ("ExceptionSwallow", 1),
-    ("BranchConstantFlip", 2),
+    ("CollectionElementDrop", 1),
+    # Tier 2
     ("UnaryNotDrop", 2),
-    ("ReturnNoneMutator", 2),
-    ("ArithmeticSwap", 3),
-    ("NumberOffset", 3),
+    ("BranchConstantFlip", 2),
+    ("ExceptionSwallow", 2),
+    # Tier 3
+    ("ReturnNoneMutator", 3),
     ("MemberBreakSkip", 3),
+    # Tier 4
+    ("ArithmeticSwap", 4),
+    ("NumberOffset", 4),
 )
 
 
@@ -57,7 +68,7 @@ def build_kill_hint(operator_name: str, original_code: str, mutated_code: str) -
             f"Assert both matching and non-matching inputs around `{original_code}` and verify "
             "the exact return value or side effect."
         )
-    if operator_name.startswith("CollectionMembershipDrop"):
+    if operator_name.startswith(("CollectionMembershipDrop", "CollectionElementDrop")):
         return (
             f"Include a test case exercising the specific dropped member between "
             f"`{original_code}` and `{mutated_code}`."
@@ -99,30 +110,49 @@ def build_kill_hint(operator_name: str, original_code: str, mutated_code: str) -
 def select_stratified_mutants(
     mutants: list["GeneratedMutant"],
     max_mutants: int,
+    max_per_line: int = 2,
 ) -> list["GeneratedMutant"]:
-    """Select up to `max_mutants` evenly across changed files and code regions by operator tier.
-
-    Replaces naive `mutants[:N]` head-slicing so multi-file or large diffs still receive
-    balanced high-signal mutation coverage across every modified file and function block.
-    """
+    """Select up to `max_mutants` across 4 priority tiers, capping at `max_per_line` per line."""
     if max_mutants <= 0 or len(mutants) <= max_mutants:
         return list(mutants)
 
-    from collections import defaultdict, deque
+    # First cap per (file_path, line_no) keeping the highest-priority operators on each line.
+    if max_per_line > 0:
+        by_line: dict[tuple[str, int], list[GeneratedMutant]] = defaultdict(list)
+        line_order: list[tuple[str, int]] = []
+        for item in mutants:
+            key = (item.mutant.file_path, item.mutant.line_no)
+            if key not in by_line:
+                line_order.append(key)
+            by_line[key].append(item)
+        capped: list[GeneratedMutant] = []
+        for key in line_order:
+            ranked_line = sorted(
+                by_line[key],
+                key=lambda gm: (
+                    _operator_priority(gm.mutant.operator_name),
+                    gm.mutant.operator_name,
+                ),
+            )
+            capped.extend(ranked_line[:max_per_line])
+    else:
+        capped = list(mutants)
+
+    if len(capped) <= max_mutants:
+        return capped
 
     # Group by file -> 15-line region bucket so every file and function region gets turns.
     by_file_buckets: dict[str, dict[int, list[GeneratedMutant]]] = defaultdict(
         lambda: defaultdict(list)
     )
     file_order: list[str] = []
-    for item in mutants:
+    for item in capped:
         fp = item.mutant.file_path
         if fp not in by_file_buckets:
             file_order.append(fp)
         bucket = item.mutant.line_no // 15
         by_file_buckets[fp][bucket].append(item)
 
-    # Build per-file round-robin queues of region queues, sorted internally by operator priority.
     per_file_queues: dict[str, deque[deque[GeneratedMutant]]] = {}
     for fp in file_order:
         region_queues: deque[deque[GeneratedMutant]] = deque()
@@ -207,11 +237,7 @@ def collect_import_time_lines(tree: ast.Module) -> set[int]:
 
 
 def detect_unsafe_side_effects(node: ast.AST) -> list[str]:
-    """Detect narrow, high-risk destructive side effects (`shutil.rmtree`, `os.system`, SQL).
-
-    Intentionally excludes common mocked operations like `subprocess.*`, `os.remove`, and `unlink`
-    to avoid high false-positive rates in CLI and utility repositories.
-    """
+    """Detect narrow, high-risk destructive side effects (`shutil.rmtree`, `os.system`, SQL)."""
     reasons: set[str] = set()
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call):
@@ -241,85 +267,108 @@ class GeneratedMutant:
     unsafe_side_effects: list[str] = field(default_factory=list)
 
 
-def _mark_subtree(node: ast.AST, ignored: set[int]) -> None:
-    for sub in ast.walk(node):
-        ignored.add(get_node_uid(sub))
-
-
-def _is_logging_or_print_call(node: ast.Call) -> bool:
-    func = node.func
-    if isinstance(func, ast.Name) and func.id == "print":
+def _is_noise_call(node: tree_sitter.Node, source_bytes: bytes) -> bool:
+    fn = node.child_by_field_name("function")
+    if fn is None:
+        return False
+    if fn.type == "identifier" and source_bytes[fn.start_byte : fn.end_byte] == b"print":
         return True
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-        if func.value.id in _LOGGER_NAMES:
-            return True
+    if fn.type == "attribute":
+        obj = fn.child_by_field_name("object")
+        attr = fn.child_by_field_name("attribute")
+        if obj is not None and obj.type == "identifier":
+            obj_name = source_bytes[obj.start_byte : obj.end_byte].decode("utf-8", errors="replace")
+            if obj_name in _LOGGER_NAMES:
+                return True
+            if (
+                obj_name == "warnings"
+                and attr is not None
+                and source_bytes[attr.start_byte : attr.end_byte] == b"warn"
+            ):
+                return True
     return False
 
 
-def collect_ignored_node_uids(tree: ast.Module) -> set[int]:
-    """Filter out non-functional / equivalent-mutant contexts:
+def _first_stmt_is_docstring(block_or_module: tree_sitter.Node) -> tree_sitter.Node | None:
+    for child in block_or_module.named_children:
+        if child.type == "comment":
+            continue
+        if child.type == "expression_statement":
+            exprs = [c for c in child.named_children if c.type != "comment"]
+            if len(exprs) == 1 and exprs[0].type in ("string", "concatenated_string"):
+                return child
+        return None
+    return None
 
-    - Docstrings on modules, classes, and functions
-    - `logger.*` / `logging.*` / `print(...)` calls
-    - Type annotations (`arg.annotation`, `returns`, `AnnAssign.annotation`)
-    - `__repr__` and `__str__` methods
+
+def collect_ignored_byte_ranges(
+    tree: tree_sitter.Tree,
+    source_bytes: bytes,
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Collect pure-syntax deterministic noise byte ranges and representative line numbers.
+
+    Excludes:
+    - Module/class/function docstrings
+    - `logger.*`, `logging.*`, `log.*`, `print(...)`, `warnings.warn(...)` calls
+    - `assert` statements
+    - Type annotations (`type` nodes, `return_type`, `type_alias_statement`)
+    - Display dunder methods (`__repr__`, `__str__`, `__format__`)
     - `if __name__ == "__main__":` and `if TYPE_CHECKING:` blocks
     """
-    ignored: set[int] = set()
+    ranges: list[tuple[int, int]] = []
+    marker_lines: list[int] = []
 
-    for node in ast.walk(tree):
-        # 1. Docstrings
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                _mark_subtree(node.body[0], ignored)
+    def _ignore(node: tree_sitter.Node, *, count_marker: bool = False) -> None:
+        ranges.append((node.start_byte, node.end_byte))
+        if count_marker:
+            marker_lines.append(node.start_point.row + 1)
 
-        # 2. __repr__ / __str__ methods + function annotations
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in ("__repr__", "__str__"):
-                _mark_subtree(node, ignored)
-                continue
-            if node.returns is not None:
-                _mark_subtree(node.returns, ignored)
-            for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
-                if arg.annotation is not None:
-                    _mark_subtree(arg.annotation, ignored)
-            if node.args.vararg and node.args.vararg.annotation:
-                _mark_subtree(node.args.vararg.annotation, ignored)
-            if node.args.kwarg and node.args.kwarg.annotation:
-                _mark_subtree(node.args.kwarg.annotation, ignored)
+    for node in _walk_cst(tree.root_node):
+        ntype = node.type
+        if ntype == "module":
+            doc = _first_stmt_is_docstring(node)
+            if doc is not None:
+                _ignore(doc, count_marker=True)
+        elif ntype == "class_definition":
+            body = node.child_by_field_name("body")
+            if body is not None:
+                doc = _first_stmt_is_docstring(body)
+                if doc is not None:
+                    _ignore(doc, count_marker=True)
+        elif ntype == "function_definition":
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                fn_name = source_bytes[name_node.start_byte : name_node.end_byte].decode(
+                    "utf-8", errors="replace"
+                )
+                if fn_name in _DISPLAY_DUNDERS:
+                    _ignore(node, count_marker=True)
+                    continue
+            ret_type = node.child_by_field_name("return_type")
+            if ret_type is not None:
+                _ignore(ret_type)
+            body = node.child_by_field_name("body")
+            if body is not None:
+                doc = _first_stmt_is_docstring(body)
+                if doc is not None:
+                    _ignore(doc, count_marker=True)
+        elif ntype in ("type", "type_alias_statement"):
+            _ignore(node, count_marker=(ntype == "type_alias_statement"))
+        elif ntype == "assert_statement":
+            _ignore(node, count_marker=True)
+        elif ntype == "call" and _is_noise_call(node, source_bytes):
+            _ignore(node, count_marker=True)
+        elif ntype == "if_statement" and (
+            _is_main_guard_node(node, source_bytes)
+            or _is_type_checking_guard_node(node, source_bytes)
+        ):
+            _ignore(node, count_marker=True)
 
-        # 3. AnnAssign annotations
-        if isinstance(node, ast.AnnAssign) and node.annotation is not None:
-            _mark_subtree(node.annotation, ignored)
-
-        # 4. logger.* / logging.* / print(...)
-        if isinstance(node, ast.Call) and _is_logging_or_print_call(node):
-            _mark_subtree(node, ignored)
-
-        # 5. __main__ and TYPE_CHECKING guards
-        if isinstance(node, ast.If):
-            test = node.test
-            is_type_check = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
-                isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-            )
-            is_main = (
-                isinstance(test, ast.Compare)
-                and isinstance(test.left, ast.Name)
-                and test.left.id == "__name__"
-            )
-            if is_type_check or is_main:
-                _mark_subtree(node, ignored)
-
-    return ignored
+    return ranges, marker_lines
 
 
 class MutantGenerator:
-    """Diff 级增量单点变异体生成器（仅对 PR 变更行生成变异体并过滤等价噪音）。"""
+    """Diff 级增量字节偏移变异体生成器（仅对变更行生成变异体并过滤确定性噪音）。"""
 
     def __init__(
         self,
@@ -330,6 +379,7 @@ class MutantGenerator:
             self.operators = operators
         else:
             self.operators = ALL_OPERATORS if include_v15 else V1_CORE_OPERATORS
+        self.last_skipped_syntax: int = 0
 
     def generate_for_source(
         self,
@@ -338,51 +388,60 @@ class MutantGenerator:
         changed_lines: list[int],
     ) -> tuple[list[GeneratedMutant], int]:
         """Generate single-point mutants on `changed_lines`. Returns `(mutants, skipped_count)`."""
+        self.last_skipped_syntax = 0
         if not changed_lines:
             return [], 0
+
+        source_bytes = source.encode("utf-8")
         try:
-            tree = prepare_ast_with_uids(source)
+            ast_tree = ast.parse(source)
         except SyntaxError:
             return [], 0
 
+        cst_tree = parse_python_cst(source_bytes)
         target_lines = set(changed_lines)
-        ignored_uids = collect_ignored_node_uids(tree)
-        import_time_lines = collect_import_time_lines(tree)
+        ignored_ranges, marker_lines = collect_ignored_byte_ranges(cst_tree, source_bytes)
+        import_time_lines = collect_import_time_lines(ast_tree)
+
         func_unsafe_ranges: list[tuple[int, int, list[str]]] = []
-        for fn_node in ast.walk(tree):
+        for fn_node in ast.walk(ast_tree):
             if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 effects = detect_unsafe_side_effects(fn_node)
                 if effects:
                     end_ln = int(getattr(fn_node, "end_lineno", fn_node.lineno) or fn_node.lineno)
                     func_unsafe_ranges.append((fn_node.lineno, end_ln, effects))
 
-        # Count ignored AST nodes on changed lines for observability
-        skipped_count = sum(
-            1
-            for n in ast.walk(tree)
-            if get_node_uid(n) in ignored_uids
-            and getattr(n, "lineno", 0) in target_lines
-            and isinstance(n, (ast.Call, ast.Expr, ast.FunctionDef, ast.AsyncFunctionDef))
-        )
-
+        skipped_count = sum(1 for ln in marker_lines if ln in target_lines)
+        skipped_syntax = 0
         generated: list[GeneratedMutant] = []
         counter = 0
 
         for op in self.operators:
-            op_results = op.generate(tree, target_lines=target_lines, ignored_uids=ignored_uids)
+            op_results = op.generate(
+                source_bytes,
+                cst_tree,
+                target_lines=target_lines,
+                ignored_ranges=ignored_ranges,
+                filename=file_path,
+            )
+            skipped_syntax += op.last_skipped_syntax
             for res in op_results:
                 counter += 1
+                end_ln_val = res.end_line or res.line_no
                 line_effects: set[str] = set()
                 for start_ln, end_ln, effs in func_unsafe_ranges:
                     if start_ln <= res.line_no <= end_ln:
                         line_effects.update(effs)
                 sorted_effects = sorted(line_effects)
-                is_imp_time = res.line_no in import_time_lines
+                is_imp_time = any(
+                    ln in import_time_lines for ln in range(res.line_no, end_ln_val + 1)
+                )
                 mutant_id = f"{file_path}:{res.line_no}:{op.name}:{counter}"
                 mutant = Mutant(
                     mutant_id=mutant_id,
                     file_path=file_path,
                     line_no=res.line_no,
+                    end_line=end_ln_val,
                     operator_name=res.operator_name,
                     original_code=res.original_code,
                     mutated_code=res.mutated_code,
@@ -403,6 +462,7 @@ class MutantGenerator:
                     )
                 )
 
+        self.last_skipped_syntax = skipped_syntax
         return generated, skipped_count
 
     def generate_for_diffs(
