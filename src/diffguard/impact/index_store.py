@@ -176,6 +176,17 @@ class IndexStore:
         finally:
             conn.close()
 
+    def set_meta(self, key: str, value: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def detect_changed_test_files(self, candidate_test_files: Iterable[str]) -> list[str]:
         """Return normalized test file paths whose current SHA-256 differs from cached state."""
         normalized = sorted({normalize_repo_path(p) for p in candidate_test_files if p})

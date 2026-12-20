@@ -449,3 +449,38 @@ def test_selector_static_only_reports_low_confidence(tmp_path: Path) -> None:
     assert res.fallback_full_run is False
     assert res.recall_confidence == "LOW_STATIC_ONLY"
     assert res.selected_tests == ["tests/test_calc.py::test_add"]
+
+
+def test_call_graph_load_or_build_reuses_memory_cache_for_same_source_hash(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    import pytest
+
+    from diffguard.impact.call_graph import clear_call_graph_mem_cache
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    clear_call_graph_mem_cache()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "m.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
+
+    build_calls = 0
+    orig_build = CallGraphEngine.build
+
+    def _spy_build(self, repo_path, cache_path=None):
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(self, repo_path, cache_path=cache_path)
+
+    monkeypatch.setattr(CallGraphEngine, "build", _spy_build)
+
+    e1 = CallGraphEngine.load_or_build(tmp_path, source_diff_hash="hash_v1")
+    assert build_calls == 1
+
+    e2 = CallGraphEngine.load_or_build(tmp_path, source_diff_hash="hash_v1")
+    assert build_calls == 1
+    assert e2 is e1
+
+    e3 = CallGraphEngine.load_or_build(tmp_path, source_diff_hash="hash_v2")
+    assert build_calls == 2
+    assert e3 is not e1

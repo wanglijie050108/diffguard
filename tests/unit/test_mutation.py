@@ -448,3 +448,69 @@ def test_seven_level_verdict_precedence_honest_score_and_top15_routing() -> None
     assert len(called_targets) == 15
     assert called_targets[0] == "tests/test_m.py::test_fast"
     assert "tests/test_m.py::test_slow" not in called_targets
+
+
+def test_collection_error_with_exit_code_1_is_invalid_not_killed() -> None:
+    from unittest.mock import MagicMock
+
+    from diffguard.models.execution import SandboxResult
+    from diffguard.mutation.runner import classify_mutant_outcome
+    from diffguard.sandbox.runner import SandboxExecutionOutput
+
+    assert classify_mutant_outcome(1, collection_error=True) == MutantStatus.INVALID
+    assert classify_mutant_outcome(1, collection_error=False) == MutantStatus.KILLED
+
+    gen = MutantGenerator(operators=(BoundaryCompareSwap(),))
+    muts, _ = gen.generate_for_source("def f(x: int) -> bool:\n    return x > 1\n", "src/m.py", [2])
+    assert len(muts) >= 1
+
+    # Simulated pytest -x stopping on ModuleNotFoundError with exit_code=1
+    coll_err_out = SandboxExecutionOutput(
+        result=SandboxResult(
+            exit_code=1,
+            passed_count=0,
+            failed_count=1,
+            duration_ms=10,
+            stdout_tail=(
+                "ERROR tests/property/test_markers_prepared_environment.py\n"
+                "stopping after 1 failures"
+            ),
+        ),
+        raw_failures=[
+            {
+                "test_name": "tests.property.test_markers_prepared_environment",
+                "message": "collection failure",
+                "traceback": "ModuleNotFoundError: No module named 'hypothesis'",
+            }
+        ],
+    )
+    fake_sb = MagicMock()
+    fake_sb.is_local = False
+    fake_sb.run_pytest.return_value = coll_err_out
+    summary_inv = MutantRunner(DiffGuardConfig(mutation_workers=1)).run(muts[:1], fake_sb)
+    assert summary_inv.invalid == 1
+    assert summary_inv.killed == 0
+    assert summary_inv.mutation_score is None
+
+    # Real single-test assertion failure with exit_code=1 and passed_count=0 remains KILLED
+    real_kill_out = SandboxExecutionOutput(
+        result=SandboxResult(
+            exit_code=1,
+            passed_count=0,
+            failed_count=1,
+            duration_ms=10,
+            stdout_tail="FAILED tests/test_m.py::test_boundary",
+        ),
+        raw_failures=[
+            {
+                "test_name": "tests.test_m::test_boundary",
+                "message": "AssertionError: assert True is False",
+                "traceback": "assert f(1) is False",
+            }
+        ],
+    )
+    fake_sb.run_pytest.return_value = real_kill_out
+    summary_kill = MutantRunner(DiffGuardConfig(mutation_workers=1)).run(muts[:1], fake_sb)
+    assert summary_kill.killed == 1
+    assert summary_kill.invalid == 0
+    assert summary_kill.mutation_score == 1.0

@@ -31,6 +31,7 @@ class RunConfig(BaseModel):
         default=False,
         validation_alias=AliasChoices("static_only", "fast_static_only"),
     )
+    on_demand_coverage: bool = False
     time_budget_sec: float | None = Field(default=None, ge=1.0)
     report_out_path: Path | None = None
 

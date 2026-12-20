@@ -44,5 +44,7 @@ class ImpactResult(BaseModel):
     total_tests_in_repo: int
     fallback_full_run: bool = False
     fallback_reason: str | None = None
-    recall_confidence: Literal["HIGH_DYNAMIC", "FALLBACK_FULL", "LOW_STATIC_ONLY"] = "HIGH_DYNAMIC"
+    recall_confidence: Literal[
+        "HIGH_DYNAMIC", "FALLBACK_FULL", "LOW_STATIC_ONLY", "ON_DEMAND_LOCAL", "NO_COVERAGE"
+    ] = "HIGH_DYNAMIC"
     reduction_ratio: float = Field(ge=0.0, le=1.0, description="测试集缩减比例")

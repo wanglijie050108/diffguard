@@ -121,6 +121,7 @@ class BaseSandboxRunner(ABC):
         file_overrides: dict[str, str] | None = None,
         collect_coverage: bool = False,
         cov_target: str = "src",
+        cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
@@ -134,6 +135,7 @@ class BaseSandboxRunner(ABC):
         file_overrides: dict[str, str] | None = None,
         collect_coverage: bool = False,
         cov_target: str = "src",
+        cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
@@ -146,6 +148,7 @@ class BaseSandboxRunner(ABC):
             file_overrides=file_overrides,
             collect_coverage=collect_coverage,
             cov_target=cov_target,
+            cov_context=cov_context,
             fail_fast=fail_fast,
             extra_pytest_args=extra_pytest_args,
             timeout_sec=timeout_sec,
@@ -298,6 +301,7 @@ def _build_pytest_args(
     cache_dir_arg: str | None = None,
     basetemp_arg: str | None = None,
     probed_plugins: dict[str, bool] | None = None,
+    cov_context: bool = True,
 ) -> tuple[list[str], bool]:
     args: list[str] = [
         f"--junitxml={junit_path}",
@@ -319,17 +323,18 @@ def _build_pytest_args(
         args.append("--no-cov")
     if fail_fast:
         args.append("-x")
+        if not any(a == "--tb" or a.startswith("--tb=") for a in extra_args_list):
+            args.append("--tb=no")
     if collect_coverage:
         target = cov_target if (workspace / cov_target).exists() else "."
-        args.extend(
-            [
-                f"--cov={target}",
-                "--cov-branch",
-                "--cov-context=test",
-                "-W",
-                "ignore::coverage.exceptions.CoverageWarning",
-            ]
-        )
+        args.extend([f"--cov={target}", "--cov-branch"])
+        if cov_context:
+            args.append("--cov-context=test")
+        if not any(
+            a == "--cov-fail-under" or a.startswith("--cov-fail-under=") for a in extra_args_list
+        ):
+            args.append("--cov-fail-under=0")
+        args.extend(["-W", "ignore::coverage.exceptions.CoverageWarning"])
     if extra_args_list:
         args.extend(extra_args_list)
     used_targets_file = False
@@ -809,6 +814,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         file_overrides: dict[str, str] | None,
         collect_coverage: bool,
         cov_target: str,
+        cov_context: bool,
         fail_fast: bool,
         extra_pytest_args: list[str] | None,
         timeout_sec: int | None,
@@ -821,6 +827,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 file_overrides=file_overrides,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=extra_pytest_args,
                 timeout_sec=timeout_sec,
@@ -854,6 +861,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                     file_overrides=file_overrides,
                     collect_coverage=collect_coverage,
                     cov_target=cov_target,
+                    cov_context=cov_context,
                     fail_fast=fail_fast,
                     extra_pytest_args=extra_pytest_args,
                     timeout_sec=timeout_sec,
@@ -886,6 +894,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 tests=tests,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=combined_extra or None,
                 targets_file=targets_file,
@@ -960,6 +969,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         file_overrides: dict[str, str] | None = None,
         collect_coverage: bool = False,
         cov_target: str = "src",
+        cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
@@ -977,6 +987,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 file_overrides=file_overrides,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=extra_pytest_args,
                 timeout_sec=timeout_sec,
@@ -1036,6 +1047,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 tests=tests,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=combined_extra or None,
                 targets_file=targets_file,
@@ -1172,6 +1184,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
             file_overrides=file_overrides,
             collect_coverage=collect_coverage,
             cov_target=cov_target,
+            cov_context=cov_context,
             fail_fast=fail_fast,
             extra_pytest_args=extra_pytest_args,
             timeout_sec=timeout_sec,
@@ -1185,6 +1198,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         file_overrides: dict[str, str] | None,
         collect_coverage: bool,
         cov_target: str,
+        cov_context: bool,
         fail_fast: bool,
         extra_pytest_args: list[str] | None,
         timeout_sec: int | None,
@@ -1197,6 +1211,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 file_overrides=file_overrides,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=extra_pytest_args,
                 timeout_sec=timeout_sec,
@@ -1231,6 +1246,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                     file_overrides=file_overrides,
                     collect_coverage=collect_coverage,
                     cov_target=cov_target,
+                    cov_context=cov_context,
                     fail_fast=fail_fast,
                     extra_pytest_args=extra_pytest_args,
                     timeout_sec=timeout_sec,
@@ -1263,6 +1279,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 tests=tests,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=combined_extra or None,
                 targets_file=targets_file,
@@ -1338,6 +1355,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         file_overrides: dict[str, str] | None = None,
         collect_coverage: bool = False,
         cov_target: str = "src",
+        cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
         timeout_sec: int | None = None,
@@ -1356,6 +1374,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 file_overrides=file_overrides,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=extra_pytest_args,
                 timeout_sec=timeout_sec,
@@ -1417,6 +1436,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 tests=tests,
                 collect_coverage=collect_coverage,
                 cov_target=cov_target,
+                cov_context=cov_context,
                 fail_fast=fail_fast,
                 extra_pytest_args=combined_extra or None,
                 targets_file=targets_file,
@@ -1550,6 +1570,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
             file_overrides=file_overrides,
             collect_coverage=collect_coverage,
             cov_target=cov_target,
+            cov_context=cov_context,
             fail_fast=fail_fast,
             extra_pytest_args=extra_pytest_args,
             timeout_sec=timeout_sec,

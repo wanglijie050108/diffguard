@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -22,11 +23,46 @@ _SLOW_TEST_MS_THRESHOLD = 3000
 _DEFAULT_TEST_DURATION_MS = 500
 
 
+_COLLECTION_ERROR_MODULE_RE = re.compile(r"(?m)^ERROR\s+[^\s:]+\.py\b")
+_FAILED_TEST_LINE_RE = re.compile(r"(?m)^FAILED\s+")
+
+
+def _is_collection_error(exec_out: SandboxExecutionOutput) -> bool:
+    """Return True when pytest aborted during collection with 0 passed tests."""
+    if exec_out.result.passed_count > 0:
+        return False
+    for fail in exec_out.raw_failures:
+        msg = str(fail.get("message", ""))
+        tb = str(fail.get("traceback", ""))
+        tname = str(fail.get("test_name", ""))
+        if (
+            "collection failure" in msg.lower()
+            or tname == "<collection>"
+            or "ImportError while importing test module" in msg
+            or "ImportError while importing test module" in tb
+            or "ModuleNotFoundError:" in msg
+            or "ModuleNotFoundError:" in tb
+        ):
+            return True
+    combined = f"{exec_out.result.stdout_tail}\n{exec_out.result.stderr_tail}"
+    if (
+        "during collection" in combined
+        or "ERROR collecting " in combined
+        or "ImportError while importing test module" in combined
+        or "ModuleNotFoundError:" in combined
+    ):
+        return True
+    if _COLLECTION_ERROR_MODULE_RE.search(combined) and not _FAILED_TEST_LINE_RE.search(combined):
+        return True
+    return False
+
+
 def classify_mutant_outcome(
     exit_code: int,
     *,
     timed_out: bool = False,
     audit_violations: list[dict[str, Any]] | None = None,
+    collection_error: bool = False,
     hook_hit: bool = True,
     has_file_override: bool = True,
 ) -> MutantStatus:
@@ -34,7 +70,7 @@ def classify_mutant_outcome(
 
     1. `audit_violation.jsonl` non-empty -> `UNSAFE_LOCAL`
     2. Timed out -> `TIMEOUT`
-    3. `exit_code in (2, 3, 4)` -> `INVALID` (never `KILLED`)
+    3. `collection_error` or `exit_code in (2, 3, 4)` -> `INVALID` (never `KILLED`)
     4. `exit_code == 5` -> `NO_TESTS`
     5. `hook_hit` missing (with file override) -> `HOOK_MISSED` (never `SURVIVED`)
     6. `exit_code == 1` -> `KILLED`
@@ -45,7 +81,7 @@ def classify_mutant_outcome(
         return MutantStatus.UNSAFE_LOCAL
     if timed_out:
         return MutantStatus.TIMEOUT
-    if exit_code not in (0, 1, 5):
+    if collection_error or exit_code not in (0, 1, 5):
         return MutantStatus.INVALID
     if exit_code == 5:
         return MutantStatus.NO_TESTS
@@ -217,6 +253,26 @@ class MutantRunner:
                     warn_msg,
                 )
 
+        if test_targets is not None and not test_targets and not extra_test_files:
+            base_hint = m.kill_hint
+            hint = (
+                f"No related test ran line {m.line_no}. "
+                f"Add a test reaching this path first, then: {base_hint}"
+                if base_hint
+                else f"No related test ran line {m.line_no}. Add a test reaching this path."
+            )
+            return (
+                m.model_copy(
+                    update={
+                        "status": MutantStatus.NO_COVERAGE,
+                        "duration_ms": 0,
+                        "kill_hint": hint,
+                    }
+                ),
+                None,
+                warn_msg,
+            )
+
         fp_uncov = uncovered_sets.get(norm_fp, set())
         if (
             allow_uncovered_shortcut
@@ -296,6 +352,7 @@ class MutantRunner:
             res.exit_code,
             timed_out=bool(res.timed_out),
             audit_violations=violations,
+            collection_error=_is_collection_error(exec_out),
             hook_hit=hook_hit,
             has_file_override=True,
         )
@@ -377,8 +434,6 @@ class MutantRunner:
                 for extra_path in extra_test_files:
                     if extra_path not in test_targets:
                         test_targets.append(extra_path)
-            if not test_targets:
-                test_targets = None
 
         uncovered_sets: dict[str, set[int]] = {
             normalize_repo_path(fp): set(lines)

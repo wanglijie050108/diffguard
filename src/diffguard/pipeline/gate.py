@@ -154,6 +154,15 @@ class GateEvaluator:
                 "(recall_confidence=LOW_STATIC_ONLY); run `diffguard index` for full verification."
             )
 
+        if recall_confidence == "NO_COVERAGE":
+            if status == GateStatus.PASS:
+                status = GateStatus.PARTIAL
+            reasons.append(
+                "NO_COVERAGE: no related test files matched (changed_test_files, "
+                "test_<stem>.py, IndexStore, and CallGraph were all empty); skipped full-repo "
+                "fallback. Add/edit a related test file or run `diffguard index`."
+            )
+
         if not reasons:
             line_str = (
                 f"{incremental_line_coverage:.1%}"

@@ -823,3 +823,250 @@ def test_local_unsafe_side_effect_guard_narrow_scope(caplog: pytest.LogCaptureFi
     assert skip_sum.unsafe_skipped == 2
     assert skip_sum.killed == 1
     assert len(skip_sum.unsafe_warnings) == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_check_diff_on_demand_local_coverage_and_turn2_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MCP default runs on-demand local coverage, avoids unrelated tests, and reuses CallGraph."""
+    from diffguard.impact.call_graph import clear_call_graph_mem_cache
+
+    clear_call_graph_mem_cache()
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod_a.py").write_text(
+        "def check_limit(x: int) -> bool:\n    return x > 10\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "mod_b.py").write_text(
+        "def unrelated() -> int:\n    return 42\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_mod_a.py").write_text(
+        "from src.mod_a import check_limit\n\n"
+        "def test_check_limit_high():\n    assert check_limit(20) is True\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_mod_b.py").write_text(
+        "from src.mod_b import unrelated\n\ndef test_unrelated():\n    assert unrelated() == 42\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    (tmp_path / "src" / "mod_a.py").write_text(
+        "def check_limit(x: int) -> bool:\n    return x >= 10\n",
+        encoding="utf-8",
+    )
+
+    build_calls = 0
+    orig_build = CallGraphEngine.build
+
+    def _spy_build(self, repo_path, cache_path=None):
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(self, repo_path, cache_path=cache_path)
+
+    executed_target_lists: list[list[str] | None] = []
+    orig_run_async = LocalSandboxRunner.run_pytest_async
+
+    async def _spy_run_async(self, **kwargs):
+        executed_target_lists.append(kwargs.get("tests"))
+        return await orig_run_async(self, **kwargs)
+
+    monkeypatch.setattr(CallGraphEngine, "build", _spy_build)
+    monkeypatch.setattr(LocalSandboxRunner, "run_pytest_async", _spy_run_async)
+
+    server = DiffGuardMCPServer(default_repo_path=tmp_path, config=DiffGuardConfig())
+    turn1 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "max_mutants": 6,
+            "time_budget_sec": 30,
+            "mutation_workers": 2,
+        },
+    )
+    assert build_calls == 1
+    assert turn1["recall_confidence"] == "ON_DEMAND_LOCAL"
+    assert turn1["rts"]["fallback_full_run"] is False
+    assert turn1["truncated"] is False
+    assert turn1["mutation"] is not None
+    assert turn1["mutation"]["mutation_score"] is not None
+    assert (tmp_path / ".diffguard" / "index.db").is_file()
+    for targets in executed_target_lists:
+        assert targets is not None
+        assert all("test_mod_b" not in t for t in targets)
+
+    # Turn 2: edit ONLY test_mod_a.py -> CallGraph must reuse cached instance (0 rebuilds).
+    (tmp_path / "tests" / "test_mod_a.py").write_text(
+        "from src.mod_a import check_limit\n\n"
+        "def test_check_limit_high():\n    assert check_limit(20) is True\n\n"
+        "def test_check_limit_boundary():\n"
+        "    assert check_limit(10) is True\n"
+        "    assert check_limit(9) is False\n",
+        encoding="utf-8",
+    )
+    turn2 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "max_mutants": 6,
+            "time_budget_sec": 30,
+        },
+    )
+    assert build_calls == 1
+    assert turn2["recall_confidence"] == "ON_DEMAND_LOCAL"
+    assert turn2["truncated"] is False
+    assert turn2["mutation"]["mutation_score"] is not None
+    assert turn2["mutation"]["mutation_score"] >= turn1["mutation"]["mutation_score"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_check_diff_no_coverage_boundary_never_runs_full_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When no related test matches, MCP returns NO_COVERAGE with 0 pytest subprocess calls."""
+    from diffguard.impact.call_graph import clear_call_graph_mem_cache
+
+    clear_call_graph_mem_cache()
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "orphan.py").write_text(
+        "def gate(n: int) -> bool:\n    return n > 5\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_unrelated.py").write_text(
+        "def test_unrelated():\n    assert True\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    (tmp_path / "src" / "orphan.py").write_text(
+        "def gate(n: int) -> bool:\n    return n >= 5\n",
+        encoding="utf-8",
+    )
+
+    pytest_calls = 0
+
+    async def _fail_if_called(self, **kwargs):
+        nonlocal pytest_calls
+        pytest_calls += 1
+        raise AssertionError("run_pytest_async must NOT be called on NO_COVERAGE boundary")
+
+    monkeypatch.setattr(LocalSandboxRunner, "run_pytest_async", _fail_if_called)
+
+    server = DiffGuardMCPServer(default_repo_path=tmp_path, config=DiffGuardConfig())
+    payload = await server.call_tool_async(
+        "diffguard_check_diff",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "max_mutants": 6,
+            "time_budget_sec": 30,
+        },
+    )
+    assert pytest_calls == 0
+    assert payload["recall_confidence"] == "NO_COVERAGE"
+    assert payload["gate_status"] != "PASS"
+    assert payload["truncated"] is False
+    assert payload["rts"]["fallback_full_run"] is False
+    assert payload["mutation"] is not None
+    assert payload["mutation"]["mutation_score"] == 0.0
+    assert payload["mutation"]["no_coverage"] >= 1
+    assert all(m["kill_hint"] for m in payload["mutation"]["no_coverage_mutants"])
+    assert any("NO_COVERAGE" in r for r in payload["summary_reasons"])
+
+
+@pytest.mark.asyncio
+async def test_on_demand_prioritizes_changed_test_and_falls_back_from_cov_context_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ON_DEMAND_LOCAL picks only changed test file and retries without cov_context on timeout."""
+    from diffguard.impact.call_graph import clear_call_graph_mem_cache
+
+    clear_call_graph_mem_cache()
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "alpha.py").write_text(
+        "def f(x: int) -> bool:\n    return x > 0\n", encoding="utf-8"
+    )
+    (tmp_path / "src" / "beta.py").write_text(
+        "def g(x: int) -> bool:\n    return x < 10\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_alpha.py").write_text(
+        "from src.alpha import f\n\ndef test_f():\n    assert f(1) is True\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_beta.py").write_text(
+        "from src.beta import g\n\ndef test_g():\n    assert g(1) is True\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    # Modify both alpha.py & beta.py, but edit ONLY tests/test_alpha.py.
+    (tmp_path / "src" / "alpha.py").write_text(
+        "def f(x: int) -> bool:\n    return x >= 0\n", encoding="utf-8"
+    )
+    (tmp_path / "src" / "beta.py").write_text(
+        "def g(x: int) -> bool:\n    return x <= 10\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_alpha.py").write_text(
+        "from src.alpha import f\n\ndef test_f():\n    assert f(0) is True\n",
+        encoding="utf-8",
+    )
+
+    cov_calls: list[tuple[list[str] | None, bool]] = []
+    orig_run_async = LocalSandboxRunner.run_pytest_async
+
+    async def _timeout_first_cov(self, **kwargs):
+        if kwargs.get("collect_coverage"):
+            ctx_flag = bool(kwargs.get("cov_context", True))
+            cov_calls.append((kwargs.get("tests"), ctx_flag))
+            if ctx_flag:
+                return SandboxExecutionOutput(
+                    result=SandboxResult(exit_code=124, timed_out=True, duration_ms=10000),
+                )
+        return await orig_run_async(self, **kwargs)
+
+    monkeypatch.setattr(LocalSandboxRunner, "run_pytest_async", _timeout_first_cov)
+
+    server = DiffGuardMCPServer(default_repo_path=tmp_path, config=DiffGuardConfig())
+    payload = await server.call_tool_async(
+        "diffguard_check_diff",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "max_mutants": 4,
+            "time_budget_sec": 30,
+        },
+    )
+    assert payload["recall_confidence"] == "ON_DEMAND_LOCAL"
+    # First call tried ONLY changed test file (not test_beta.py) with cov_context=True,
+    # timed out, then retried with cov_context=False and succeeded.
+    assert cov_calls == [
+        (["tests/test_alpha.py"], True),
+        (["tests/test_alpha.py"], False),
+    ]
+    assert payload["incremental_line_coverage"] is not None
+    assert payload["baseline_failures"] == []

@@ -371,3 +371,102 @@ async def test_run_pytest_async_timeout_kills_process_tree(tmp_path: Path) -> No
     while time.monotonic() < deadline and _pid_is_alive(grandchild_pid):
         time.sleep(0.1)
     assert not _pid_is_alive(grandchild_pid)
+
+
+def test_build_pytest_args_fail_fast_uses_tb_no_and_preserves_junit_killing_test(
+    tmp_path: Path,
+) -> None:
+    from diffguard.sandbox.runner import _build_pytest_args
+
+    args, _ = _build_pytest_args(
+        workspace=tmp_path,
+        junit_path=str(tmp_path / "junit.xml"),
+        tests=["tests/test_x.py"],
+        collect_coverage=False,
+        cov_target="src",
+        fail_fast=True,
+        extra_pytest_args=None,
+    )
+    assert "-x" in args
+    assert "--tb=no" in args
+    assert "-q" in args
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_fail.py").write_text(
+        "def test_first_fail():\n    assert 1 == 2\n\ndef test_second_skip():\n    assert 3 == 4\n",
+        encoding="utf-8",
+    )
+    with LocalSandboxRunner(tmp_path, DiffGuardConfig()) as sandbox:
+        out = sandbox.run_pytest(tests=["tests/test_fail.py"], fail_fast=True)
+    assert out.result.exit_code == 1
+    assert out.raw_failures
+    assert out.raw_failures[0]["test_name"].endswith("test_first_fail")
+
+
+def test_build_pytest_args_cov_fail_under_zero_and_cov_context_toggle(tmp_path: Path) -> None:
+    from diffguard.sandbox.runner import _build_pytest_args
+
+    args_ctx, _ = _build_pytest_args(
+        workspace=tmp_path,
+        junit_path=str(tmp_path / "junit.xml"),
+        tests=["tests/test_a.py"],
+        collect_coverage=True,
+        cov_target="src",
+        cov_context=True,
+        fail_fast=False,
+        extra_pytest_args=None,
+    )
+    assert "--cov-context=test" in args_ctx
+    assert "--cov-fail-under=0" in args_ctx
+
+    args_no_ctx, _ = _build_pytest_args(
+        workspace=tmp_path,
+        junit_path=str(tmp_path / "junit.xml"),
+        tests=["tests/test_a.py"],
+        collect_coverage=True,
+        cov_target="src",
+        cov_context=False,
+        fail_fast=False,
+        extra_pytest_args=None,
+    )
+    assert "--cov-context=test" not in args_no_ctx
+    assert "--cov-fail-under=0" in args_no_ctx
+
+    args_explicit, _ = _build_pytest_args(
+        workspace=tmp_path,
+        junit_path=str(tmp_path / "junit.xml"),
+        tests=["tests/test_a.py"],
+        collect_coverage=True,
+        cov_target="src",
+        cov_context=True,
+        fail_fast=False,
+        extra_pytest_args=["--cov-fail-under=85"],
+    )
+    assert "--cov-fail-under=0" not in args_explicit
+    assert "--cov-fail-under=85" in args_explicit
+
+    # Partial run against repo with pyproject.toml fail_under = 100 must still exit 0
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.coverage.report]\nfail_under = 100\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "pkg.py").write_text(
+        "def covered() -> int:\n    return 1\n\ndef uncovered() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_pkg.py").write_text(
+        "from src.pkg import covered\ndef test_covered():\n    assert covered() == 1\n",
+        encoding="utf-8",
+    )
+    with LocalSandboxRunner(tmp_path, DiffGuardConfig(src_dir="src")) as sandbox:
+        out = sandbox.run_pytest(
+            tests=["tests/test_pkg.py"],
+            collect_coverage=True,
+            cov_target="src",
+            cov_context=False,
+        )
+    assert out.result.exit_code == 0
+    assert out.result.passed_count == 1
+    assert out.coverage_data_path is not None

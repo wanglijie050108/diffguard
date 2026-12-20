@@ -153,6 +153,20 @@ def _tool_definitions() -> list[dict[str, Any]]:
                             "in local sandbox mode."
                         ),
                     },
+                    "allow_full_fallback": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Allow full-repo pytest --cov fallback when coverage cache is missing "
+                            "(default false uses on-demand local coverage)."
+                        ),
+                    },
+                    "mutation_workers": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4,
+                        "description": "Controlled parallel workers for mutant execution (1-4).",
+                    },
                 },
             },
         },
@@ -459,17 +473,21 @@ class DiffGuardMCPServer:
         ctx = await asyncio.to_thread(self._build_diff_context, args)
         repo = ctx.repo_path
         static_only = bool(args.get("static_only", False) or args.get("fast", False))
+        allow_full_fallback = bool(args.get("allow_full_fallback", False))
+        on_demand_coverage = (not static_only) and (not allow_full_fallback)
         max_mutants = int(args.get("max_mutants", 12))
         raw_budget = args.get("time_budget_sec", self.config.mcp_time_budget_sec)
         time_budget_sec = float(raw_budget) if raw_budget is not None else None
 
-        eff_cfg = self.config.model_copy(
-            update={
-                "src_dir": ctx.src_dir,
-                "max_mutants_per_run": max(0, max_mutants),
-                "skip_unsafe_local": bool(args.get("skip_unsafe_local", True)),
-            }
-        )
+        updates: dict[str, Any] = {
+            "src_dir": ctx.src_dir,
+            "max_mutants_per_run": max(0, max_mutants),
+            "skip_unsafe_local": bool(args.get("skip_unsafe_local", True)),
+        }
+        if "mutation_workers" in args and args["mutation_workers"] is not None:
+            updates["mutation_workers"] = max(1, min(4, int(args["mutation_workers"])))
+
+        eff_cfg = self.config.model_copy(update=updates)
         run_cfg = RunConfig(
             repo_path=repo,
             base_ref=ctx.base_ref,
@@ -477,6 +495,7 @@ class DiffGuardMCPServer:
             working_tree=ctx.working_tree,
             staged=ctx.staged,
             static_only=static_only,
+            on_demand_coverage=on_demand_coverage,
             time_budget_sec=time_budget_sec,
         )
         verdict = await PipelineOrchestrator(config=eff_cfg).run(

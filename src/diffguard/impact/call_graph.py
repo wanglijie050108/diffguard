@@ -2,9 +2,10 @@
 
 import json
 import subprocess
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 from pathlib import Path
+from threading import Lock
 
 import networkx as nx
 
@@ -140,6 +141,17 @@ def _iter_python_files(repo_path: Path) -> list[Path]:
     return files
 
 
+_CALL_GRAPH_MEM_CACHE_MAX = 8
+_CALL_GRAPH_MEM_CACHE: OrderedDict[tuple[str, str], tuple[str, "CallGraphEngine"]] = OrderedDict()
+_CALL_GRAPH_MEM_CACHE_LOCK = Lock()
+
+
+def clear_call_graph_mem_cache() -> None:
+    """Clear the process-local CallGraphEngine memory cache."""
+    with _CALL_GRAPH_MEM_CACHE_LOCK:
+        _CALL_GRAPH_MEM_CACHE.clear()
+
+
 class CallGraphEngine:
     """基于 NetworkX DiGraph 的仓库静态调用图引擎（SQLite 增量缓存与有界反向 BFS）。"""
 
@@ -157,6 +169,47 @@ class CallGraphEngine:
     @staticmethod
     def default_cache_path(repo_path: Path) -> Path:
         return repo_path / ".diffguard" / "index.db"
+
+    @classmethod
+    def load_or_build(
+        cls,
+        repo_path: Path,
+        *,
+        source_diff_hash: str | None = None,
+        cache_path: Path | None = None,
+        parser: AbstractCodeParser | None = None,
+    ) -> "CallGraphEngine":
+        """Reuse an in-memory CallGraphEngine when `source_diff_hash` matches, else build."""
+        resolved_root = repo_path.resolve()
+        target_cache = cache_path or cls.default_cache_path(resolved_root)
+        key = (str(resolved_root), str(target_cache))
+
+        if source_diff_hash and target_cache.is_file():
+            with _CALL_GRAPH_MEM_CACHE_LOCK:
+                entry = _CALL_GRAPH_MEM_CACHE.get(key)
+                if entry is not None and entry[0] == source_diff_hash:
+                    _CALL_GRAPH_MEM_CACHE.move_to_end(key)
+                    return entry[1]
+
+        engine = cls(parser=parser)
+        engine.build(resolved_root, cache_path=target_cache)
+
+        use_sqlite = target_cache.suffix.lower() != ".json"
+        if source_diff_hash and target_cache.is_file():
+            if use_sqlite:
+                try:
+                    IndexStore(resolved_root, db_path=target_cache).set_meta(
+                        "call_graph_source_hash", source_diff_hash
+                    )
+                except Exception:
+                    pass
+            with _CALL_GRAPH_MEM_CACHE_LOCK:
+                _CALL_GRAPH_MEM_CACHE[key] = (source_diff_hash, engine)
+                _CALL_GRAPH_MEM_CACHE.move_to_end(key)
+                while len(_CALL_GRAPH_MEM_CACHE) > _CALL_GRAPH_MEM_CACHE_MAX:
+                    _CALL_GRAPH_MEM_CACHE.popitem(last=False)
+
+        return engine
 
     def build(self, repo_path: Path, cache_path: Path | None = None) -> None:
         """Scan `repo_path` incrementally using `(mtime_ns, st_size)` then SHA256."""
@@ -540,10 +593,16 @@ class CallGraphEngine:
                 self._file_hashes[rel_path] = file_hash
                 self._file_stats[rel_path] = (mtime_ns, st_size)
                 self._file_symbols[rel_path] = [
-                    SymbolDef.model_validate(item) for item in json.loads(syms_j)
+                    SymbolDef.model_construct(**item)
+                    if isinstance(item, dict)
+                    else SymbolDef.model_validate(item)
+                    for item in json.loads(syms_j)
                 ]
                 self._file_calls[rel_path] = [
-                    CallEdge.model_validate(item) for item in json.loads(calls_j)
+                    CallEdge.model_construct(**item)
+                    if isinstance(item, dict)
+                    else CallEdge.model_validate(item)
+                    for item in json.loads(calls_j)
                 ]
                 self._file_imports[rel_path] = {
                     str(k): str(v) for k, v in json.loads(imports_j).items()
