@@ -820,6 +820,7 @@ async def _run_single(
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "cost_usd": round(cost_usd, 6),
+        "retried": False,
         "turn_logs": turn_logs,
         "diagnostics_preview": diagnostics_preview[:1000],
         "error": error,
@@ -916,6 +917,32 @@ async def _main_async(args: argparse.Namespace) -> int:
                 max_budget_usd=args.max_budget_usd,
                 http_client=http_client,
             )
+            if (
+                not args.dry_run
+                and "ReadTimeout" in (rec.get("error") or "")
+                and budget_state["spent_usd"] < args.max_budget_usd
+            ):
+                print(
+                    f"[{idx}/{len(schedule)}] {task['task_id']} arm={arm} "
+                    "transient ReadTimeout -> retrying once"
+                )
+                rec = await _run_single(
+                    task,
+                    arm,
+                    rep,
+                    dry_run=args.dry_run,
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
+                    temperature=args.temperature,
+                    max_turns=args.max_turns,
+                    timeout_sec=args.timeout_sec,
+                    tmp_root=tmp_root,
+                    budget_state=budget_state,
+                    max_budget_usd=args.max_budget_usd,
+                    http_client=http_client,
+                )
+                rec["retried"] = True
             _atomic_write_json(out_path, rec)
             completed_records.append(rec)
             print(

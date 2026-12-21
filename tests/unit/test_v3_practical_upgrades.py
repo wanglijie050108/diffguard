@@ -1382,3 +1382,118 @@ def test_v23_deleted_logic_alerts_hits_and_non_false_positives(tmp_path: Path) -
     assert not any(
         "dict.fromkeys" in a["removed_snippet"] or "set(" in a["removed_snippet"] for a in alerts
     )
+
+
+async def test_v231_mutation_hints_cold_repo_returns_test_exemplars_and_note(
+    tmp_path: Path,
+) -> None:
+    """`diffguard_mutation_hints` returns exemplars + note on cold repo without pytest."""
+    from diffguard.mcp.server import TEST_EXEMPLARS_NOTE
+
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    calc = tmp_path / "src" / "calc.py"
+    calc.write_text("def clamp(x):\n    return 0 if x < 0 else x\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from src.calc import clamp\n\n"
+        "def test_clamp_basic(monkeypatch):\n"
+        "    assert clamp(5) == 5\n"
+        "    assert clamp(-1) == 0\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    calc.write_text("def clamp(x):\n    return 0 if x <= 0 else x\n", encoding="utf-8")
+
+    server = DiffGuardMCPServer(default_repo_path=tmp_path, config=DiffGuardConfig())
+    # Default `include_exemplars=False`: must omit exemplars and note.
+    hints_default = await server.call_tool_async(
+        "diffguard_mutation_hints",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "target_test_files": ["tests/test_calc.py"],
+        },
+    )
+    assert "test_exemplars" not in hints_default
+    assert "test_exemplars_note" not in hints_default
+    assert not (tmp_path / ".diffguard" / "index.db").exists()
+
+    # Opt-in `include_exemplars=True`: returns real exemplars + note on cold repo.
+    hints = await server.call_tool_async(
+        "diffguard_mutation_hints",
+        {
+            "repo_path": str(tmp_path),
+            "working_tree": True,
+            "target_test_files": ["tests/test_calc.py"],
+            "include_exemplars": True,
+        },
+    )
+    exemplars = hints["test_exemplars"]
+    assert exemplars
+    assert exemplars[0]["file_path"] == "tests/test_calc.py"
+    total_chars = sum(len(e["code"]) for e in exemplars)
+    assert 0 < total_chars <= 1200
+    assert hints["test_exemplars_note"] == TEST_EXEMPLARS_NOTE
+    assert not (tmp_path / ".diffguard" / "index.db").exists()
+
+
+async def test_v231_mutation_hints_static_symbol_discovery_without_target_test_files(
+    tmp_path: Path,
+) -> None:
+    """Without target_test_files, opt-in static symbol scan locates non-co-named test file."""
+    from diffguard.mcp.server import TEST_EXEMPLARS_NOTE
+
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "tests").mkdir()
+    eng = tmp_path / "src" / "pkg" / "_internal_engine.py"
+    eng.write_text(
+        "def normalize_token(raw):\n    return raw.strip() if raw else ''\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_other.py").write_text(
+        "def test_unrelated():\n    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_pipeline_tokens.py").write_text(
+        "from src.pkg._internal_engine import normalize_token\n\n"
+        "def test_tokens_trimmed():\n"
+        "    assert normalize_token('  abc ') == 'abc'\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    eng.write_text(
+        "def normalize_token(raw):\n    return raw.strip().lower() if raw else ''\n",
+        encoding="utf-8",
+    )
+
+    server = DiffGuardMCPServer(default_repo_path=tmp_path, config=DiffGuardConfig())
+    # Default omits exemplars.
+    hints_default = await server.call_tool_async(
+        "diffguard_mutation_hints",
+        {"repo_path": str(tmp_path), "working_tree": True},
+    )
+    assert "test_exemplars" not in hints_default
+    assert "test_exemplars_note" not in hints_default
+
+    hints = await server.call_tool_async(
+        "diffguard_mutation_hints",
+        {"repo_path": str(tmp_path), "working_tree": True, "include_exemplars": True},
+    )
+    exemplars = hints["test_exemplars"]
+    assert exemplars
+    assert exemplars[0]["file_path"] == "tests/test_pipeline_tokens.py"
+    assert sum(len(e["code"]) for e in exemplars) <= 1200
+    assert hints["test_exemplars_note"] == TEST_EXEMPLARS_NOTE
+    assert not (tmp_path / ".diffguard" / "index.db").exists()

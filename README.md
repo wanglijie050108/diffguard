@@ -53,7 +53,7 @@ diffguard check --static-only --format agent
 | `diffguard run` | CI 门禁流水线入口（输出 Markdown 报告与标准补丁） |
 
 ### MCP 工具（本地 Coding Agent）
-- `diffguard_mutation_hints`（静态 `tree-sitter` 扫描，不跑 `pytest`）：返回变更符号、推荐编辑的既有测试文件与边界 `kill_hint`。
+- `diffguard_mutation_hints`（静态 `tree-sitter` 扫描，不跑 `pytest`）：返回变更符号、推荐编辑的既有测试文件、边界 `kill_hint` 与删除逻辑告警 `deleted_logic_alerts`（`include_exemplars=False` 默认关闭以控制上下文体积，按需传 `True` 返回 `<=1,200` 字符测试骨架）。
 - `diffguard_select_tests`：混合动态覆盖率 + 静态调用图反向 BFS 选测，返回 `recall_confidence` 与归一化 `exemplars`。
 - `diffguard_check_diff`：默认 `ON_DEMAND_LOCAL` 局部覆盖率 + 变异校验（可选 `allow_full_fallback`、`mutation_workers: 1..4`、`time_budget_sec`）。
 - `diffguard_index_repo`：预热 `.diffguard/index.db` 与动态覆盖率索引。
@@ -83,24 +83,24 @@ jobs:
 
 ## 实测基准结论（克制、诚实口径）
 
-完整数据、排错记录与排除日志见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 8–9 节与 [`benchmarks/exclusion_log.csv`](benchmarks/exclusion_log.csv)（241 条公开排除记录）。
+完整数据、排错记录、负结果消融与排除日志见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 8–11 节与 [`benchmarks/exclusion_log.csv`](benchmarks/exclusion_log.csv)（241 条公开排除记录）。
 
 在统一等预算约束下（`deepseek-chat`、`temperature=0.0`、`max_turns=3`、单次 `180s` 上限、`append_only_ast_validated` 补丁策略）：
 
-| 基准集合 | Arm A（原生 `pytest`） | Arm B（`pytest --cov`） | Arm C（v2.0 MCP） | Arm C（v2.1 MCP） | 双侧精确 McNemar 检验 |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **OSS 2026 真实修复**（20 题，`rep=1`） | `50.0%` (`10/20`) / `$0.1379` / P50 `15.69s` | `40.0%` (`8/20`) / `$0.1075` / P50 `20.92s` | `55.0%` (`11/20`) / `$0.0955` / P50 `47.87s` / trunc `17` | **`60.0%` (`12/20`) / `$0.0934` / P50 `22.52s` / trunc `7`** | `C_v21 vs A`: `p=0.6250`; `C_v21 vs B`: `p=0.2891`（**未达统计显著**） |
-| **私有匿名业务模块**（6 题，`rep=1`） | `83.3%` (`5/6`) / P50 `8.1s` | `83.3%` (`5/6`) / P50 `7.3s` | `83.3%` (`5/6`) / P50 `24.2s` | —（未重跑私有集） | `C vs A`: `p=1.0000`（零分歧）; `C vs B`: `p=1.0000` |
+| 基准集合 | Arm A（原生 `pytest`） | Arm B（修复版 `pytest --cov --cov-fail-under=0`） | Arm C（v2.3 MCP） | 双侧精确 McNemar 检验 |
+| :--- | :---: | :---: | :---: | :--- |
+| **OSS 2026 真实修复**（20 题，`rep=1`） | `55.0%` (`11/20`) / `$0.1175` / 工具 P50 `2.52s` | `40.0%` (`8/20`) / `$0.1116` / 工具 P50 `5.16s` | `55.0%` (`11/20`\* ) / **`$0.0850`** / 工具 P50 `8.24s` | `C vs A`: `p=1.0000`; `C vs B`: `p=0.4531`（**未达统计显著**） |
+| **私有匿名业务模块**（6 题，`rep=1`，v2.0 历史） | `83.3%` (`5/6`) / P50 `8.1s` | `83.3%` (`5/6`) / P50 `7.3s` | `83.3%` (`5/6`) / P50 `24.2s` | `C vs A`: `p=1.0000`（零分歧）; `C vs B`: `p=1.0000` |
 
-- **v2.1 性能优化成果**：消除静默 `FALLBACK_FULL` 后，OSS 20 题 Arm C 的 **P50 墙钟耗时下降 53%**（`47.87s → 22.52s`），均值工具耗时下降 **47%**（`46.09s → 24.25s`），费用为四组最低（`$0.0934`）；Click / Typer / Rich 14 题截断从 `8 题 / 17 次` 清零至 `0`。
-- **Token 成本效率与低覆盖率表现（OSS 20 题，`rep=1`）**：DiffGuard (`v2.1`) 将高单价输出 Token（`completion_tokens`）削减了 **58.7%**（`27,757` vs Arm A `67,232`），总 API 费用为四组最低（`$0.0934`，较 Arm A `$0.1379` 降低 **32.3%**；JSON 未记录 `cached_tokens`，按无缓存折扣全价估算）。按 0-LLM 基线 diff 覆盖率分层，在低覆盖 diff（`<80%`，7 题）上捕获率为 **`71.4%`**（`5/7`，Arm A `42.9%` / Arm B `57.1%`），在高覆盖 diff（`>=80%`，10 题）上为 `60.0%`（Arm A `60.0%` / Arm B `40.0%`）。
-- **不夸大胜率**：在当前 20 道 OSS 题与 6 道私有题规模下，所有配对检验 **`p >= 0.2891`**，**未达到统计显著性**，不应宣称 DiffGuard 已显著超越原生 `pytest` 或 `pytest --cov`。
+- **v2.3 本地工具性能演进（v2.1 → v2.3 Arm C）**：通过自适应 `cov_context` 与跨轮 `KILLED` 变异体缓存，累计工具耗时 **P50 `13.14s → 8.24s (-37.3%)`**、**P95 `109.03s → 31.72s (-70.9%)`**、**均值 `24.25s → 10.82s (-55.4%)`**；`cov_context=False` 触发 `40.0%`（`8/20` 评估轮），`click_07c909f2` Turn 2 命中 `12` 个缓存变异体（`6.40s → 2.41s`）。
+- **Token 成本与离群值诚实披露（OSS 20 题，`rep=1`）**：v2.3 全量 `completion_tokens` 较 Arm A 降低 **54.2%**（`24,556` vs `53,627`）、总费用降低 **27.7%**（`$0.0850` vs `$0.1175`）。其中 `packaging_cd91074b` 为离群题（Arm A/B 各消耗 `$0.0370` 未闭合代码块，Arm C `$0.0108`）；剔除该单题后 19 题对照为 `ctok -28.0%`、费用 `$0.0742` vs Arm A `$0.0805`（`-7.9%`）。\*Arm C 在 `packaging_0efe21aa` 遇 1 次 API `ReadTimeout`（有效完成 `11/19`）。
+- **受控负结果消融（v2.3.1）**：尝试在 Turn 1 `diffguard_mutation_hints` 无条件前置注入 `test_exemplars` 后，5 道原 `3/3` 回滚题转化率为 `0/5`，反而导致 `prompt_tokens +15.4%` 并出现 2 题退化（`10/20`）。因此已将 hints 范例收敛为 `include_exemplars=False` 按需开关，详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11.3 节。
+- **不夸大胜率**：在当前 20 道 OSS 题与 6 道私有题规模下，所有配对检验 **`p >= 0.3750`**，**未达到统计显著性**，不应宣称 DiffGuard 已显著超越原生 `pytest` 或 `pytest --cov`。
 
 ### 适用边界与已知局限
 - **样本范围**：外部真值基准限定于 2026 年 CLI/打包/终端渲染类 Python 修复（`click`、`packaging`、`typer`、`rich`）与 6 个私有匿名业务模块；`httpx` 无符合条件的 2026 源码修复，`pydantic` 因 `pydantic-core` 版本强锁未纳入。
-- **超大参数化测试文件**：如 `packaging/tests/test_requirements.py`（5,415 条用例），在 `30s` 预算内首次尝试 `--cov-context=test` 超时后自动降级为无 context 重试（实测 `8.6s–9.1s`），仍存在擦边超时风险（已通过 `--cov-fail-under=0` 避免仓库全量覆盖率阈值误报）。
+- **超大参数化测试文件**：如 `packaging/tests/test_requirements.py`（5,415 条用例），v2.3 通过冷/暖轮通用规模阈值跳过 `--cov-context=test` 并注入 diff 新增测试 `nodeid`；同时已为 Arm B 基准脚本补齐 `--cov-fail-under=0`，彻底消除 `packaging` 误回滚（历史 v2.1 `v2_runs/` 的 Arm B 公平性勘误见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11.1 节）。
 - **诚实降级**：在冷启动无索引且无匹配关联测试时，返回 `NO_COVERAGE` / `PARTIAL` 而非静默绿灯 `PASS`；含纯删除 hunk 的改动会触发 `DeletionAudit` 告警并降级 `WARN`；0 候选变异体的 Python diff 会显式标注 `NO_APPLICABLE_MUTANTS` 而非静默空白。
-- **评测审计边界披露（归入 v2.3 Roadmap，v2.2 暂未改动基准脚本）**：历史 `v2_runs/` 中 Arm B 在 4 道高覆盖 `packaging` 题上未附加 `--cov-fail-under=0`，触发仓库 `pyproject.toml` 的 `fail_under = 100` 导致测试通过仍被误回滚；Arm B 公平性对齐重验与 MCP `test_exemplars` 增强均已写入 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 10.4 节 v2.3 备忘。
 
 ---
 

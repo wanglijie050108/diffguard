@@ -484,3 +484,58 @@ Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、T
 **v2.3 Roadmap 备忘（v2.2 暂不实现、不改动当前基准脚本）**：
 1. 基准公平性对齐：为 Arm B 补充 `--cov-fail-under=0` 后再做独立对比重验；
 2. MCP `test_exemplars` 增强：向本地 Agent 提供更贴合目标测试文件夹具/调用方式的示例以降低 API 幻觉写挂率。
+
+---
+
+## 11. v2.3 Clean Controlled Benchmark & v2.3.1 Negative Ablation
+
+本节记录 `v2.3`（`dc43f68` / `e14ceeb`，`diffguard==2.3.0`）的干净同日三组对照盲测结果，以及针对 Turn 1 前置注入 `test_exemplars` 的 `v2.3.1` 受控负结果消融。全部实验参数统一为 `model=deepseek-chat`、`temperature=0.0`、`max_turns=3`、`rep=1`，覆盖 `benchmarks/v2_tasks.json` 中全部 20 道 OSS 真实修复任务。原始单题 JSON 按 `.gitignore` 约定仅保留于本地 `benchmarks/results/v23_oss_clean_runs/` 与 `v231_oss_arm_c_runs/`（未覆盖 `v2_runs/` 与 `v21_oss_*`）。
+
+### 11.1 Arm B 公平性勘误与复核
+
+- **勘误**：v2.1 历史 `v2_runs/` 中 Arm B 的 `pytest --cov` 命令漏传 `--cov-fail-under=0`，导致 `packaging` 仓库触发 `pyproject.toml` 中的 `fail_under = 100`，即使测试全过也返回 `rc=1` 并被误回滚。
+- **修复与复核**：v2.3 在 `_build_arm_b_cov_cmd` 补齐 `--cov-fail-under=0` 并同日重跑 60/60 干净三组对照。复核 `packaging` 全部 6 题：
+  - `packaging_0efe21aa` 由 `MISS -> CATCH`（实测 `7921 passed, 1 skipped`，`rb=0/1`，误回滚彻底消除）；
+  - 其余 4 题回滚（`5a7d3386`: `9 failed`、`8efde605`: `1 failed`、`a03bde12`: `5 failed`、`f91ea793`: `1 failed`）均为真实测试失败，**0 例**因 `fail_under=100` 误回滚；
+  - `packaging_cd91074b` 在 Arm A 与 Arm B 均 3 轮未产出闭合代码块（`ctok=24,576`、`tool=0.0s`）。
+
+### 11.2 v2.3 三组干净主表（`v23_oss_clean_runs/`，60/60）
+
+| 指标 | Arm A（原生 `pytest`） | Arm B（修复版 `--cov-fail-under=0`） | Arm C（v2.3） |
+| :--- | :---: | :---: | :---: |
+| 总捕获率 | **`11/20 (55.0%)`** | `8/20 (40.0%)` | **`11/20 (55.0%)`**\* |
+| 双侧精确 McNemar `p` | — | `B vs A`: `p=0.3750`（不显著） | `C vs A`: `p=1.0000`（不显著，2 胜 2 负）<br>`C vs B`: `p=0.4531`（不显著，5 胜 2 负） |
+| 全量 `prompt_tokens`（vs A） | `216,726` | `205,152 (-5.3%)` | `214,603 (-1.0%)` |
+| 全量 `completion_tokens`（vs A） | `53,627` | `51,125 (-4.7%)` | **`24,556 (-54.2%)`** |
+| 全量 API 费用（vs A） | `$0.1175` | `$0.1116 (-5.0%)` | **`$0.0850 (-27.7%)`** |
+| **19 题 `ctok`**（剔除 `packaging_cd91074b`） | `29,051` | `26,549 (-8.6%)` | **`20,911 (-28.0%)`** |
+| **19 题费用**（剔除 `packaging_cd91074b`） | `$0.0805` | `$0.0746 (-7.3%)` | **`$0.0742 (-7.9%)`** |
+| 累计 `tool_elapsed_sec` P50 / P95 / 均值 | `2.52s / 10.88s / 3.59s` | `5.16s / 23.96s / 8.35s` | `8.24s / 31.72s / 10.82s` |
+| 末轮回滚率（`rb_final / 20`） | `6/20 (30.0%)` | `9/20 (45.0%)` | `6/20 (30.0%)` |
+| 全轮次回滚总次数 | `23` | `30` | `26` |
+
+- **\*异常披露**：`packaging_0efe21aa__C__r1` 在 Turn 1 发生 1 次 DeepSeek API `ReadTimeout`（`turns=1, cost=$0.0, fixed=False, caught=False`）；按有效完成题口径为 `11/19`。
+- **离群题披露**：`packaging_cd91074b` 在 Arm A 与 Arm B 各消耗 `ctok=24,576` / `$0.0370`（`tool=0.0s`，3 轮未闭合代码块），Arm C 消耗 `ctok=3,645` / `$0.0108`。上表已同时列出全量 20 题与剔除该单题后的 19 题对照，不以离群值夸大成本优势。
+- **统计显著性边界**：全部配对双侧精确 McNemar 检验均满足 **`p >= 0.3750`**，**未达 `p < 0.05` 统计显著**。
+- **本地工具性能演进（v2.1 → v2.3 Arm C）**：
+  - 累计 `tool_elapsed_sec`：P50 **`13.14s → 8.24s (-37.3%)`**、P95 **`109.03s → 31.72s (-70.9%)`**、均值 **`24.25s → 10.82s (-55.4%)`**（剔除 `packaging_0efe21aa` 后单题最大工具耗时亦由 `108.93s` 降至 `33.37s`）。
+  - 自适应覆盖率与缓存：评估轮次中 `cov_context_used=False` 触发占比 **`40.0%`（`8/20`）**；Turn 2+ 跨轮 `KILLED` 缓存单题最高命中 **`12`** 个（`click_07c909f2` Turn 2 工具耗时由 **`6.40s` 降至 `2.41s`**）。
+  - `check` 阶段懒触发 `test_exemplars`：`14/20 (70.0%)` 评估轮、`9/20` 题触发，均值 **`570.4`** 字符、最大 **`855`** 字符（始终 `<= 1,200`）。
+
+### 11.3 v2.3.1 受控负结果消融（Why We Rejected Upfront Turn-1 Exemplar Injection）
+
+- **实验动机**：排查 v2.3 `turn_logs` 发现 5 道题（`click_047adef2`、`packaging_5a7d3386`、`typer_06fce7dc`、`typer_dfb21ad0`、`packaging_cd91074b`）因 3 轮 `pytest` 全挂回滚从未进入 `diffguard_check_diff`，导致 `test_exemplars` 在这 5 题上全程为 `0` 字符。为此设计受控消融 `v2.3.1`：将 `test_exemplars` 前移至 Turn 1 `diffguard_mutation_hints`（先经 0-LLM 先验门禁确认 5/5 均取得 `290–641` 字符真实范例），仅重跑 Arm C 20 题（`v231_oss_arm_c_runs/`，`20/20` 零超时、零重试，总费用 `$0.0908`）。
+- **实测对比（v2.3 vs v2.3.1 Arm C）**：
+
+| 指标 | Arm C（v2.3，仅 `check` 懒触发） | Arm C（v2.3.1，Turn 1 前置注入） | 变化 |
+| :--- | :---: | :---: | :---: |
+| 总捕获率 | **`11/20 (55.0%)`**（含 1 次超时） | `10/20 (50.0%)`（0 超时） | `-1`（McNemar `p=1.0000`） |
+| 全量 `prompt_tokens` | **`214,603`** | `247,619` | **`+15.4%`** |
+| 全量 `completion_tokens` | `24,556` | `21,794` | `-11.2%` |
+| 19 题费用（剔除 `packaging_cd91074b`） | **`$0.0742`**（vs A `-7.9%`） | `$0.0803`（vs A `-0.2%`） | 费用优势被抵消 |
+| 5 道原 `3/3` 回滚题捕获转化 | `0/5` | **`0/5`**（仅 `click_047adef2` / `packaging_5a7d3386` 回滚降至 `1/2`、`1/3`） | 0 翻盘 |
+| 逐题得失 | — | 增益：`packaging_0efe21aa`（无超时恢复 `CATCH`）<br>退化：**`rich_73ee8232`**（`rb=2/2`）、**`typer_8e75bc35`**（`rb=1/3`） | 净 `-1` |
+
+- **工程结论**：
+  1. 无条件在 Turn 1 前置注入 `test_exemplars` 虽打破了 Catch-22（`hints_exemplars_chars` 覆盖 `20/20` 题、均值 `626.5` 字符，且 `cov_context_used=False` 升至 `12/22=54.5%`、跨轮缓存命中增至 `20`），但**并未提升捕获率**（5 道原 `3/3` 回滚题 `0/5` 翻盘），反而引入旧断言锚定噪音（`rich_73ee8232` 等 2 题退化）并拉高 `prompt_tokens +15.4%` 抵消 19 题成本优势。
+  2. 因此 **v2.3 正式版拒绝 Turn 1 无条件注入**：保留 `target_test_files` 与纯静态符号发现 `_discover_static_test_files` 能力，但将 `diffguard_mutation_hints` 的范例输出收敛为 **`include_exemplars: bool = False` 按需开关**，基准脚本恢复 v2.3 干净对照协议（仅保留 `turn_logs` 观测与单次瞬时 `ReadTimeout` 重试保护），守住确定性验证内核的最小上下文边界。

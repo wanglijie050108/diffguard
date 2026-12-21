@@ -83,6 +83,23 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "default": 25,
                         "description": "Max stratified mutation hints to return (0 = all).",
                     },
+                    "target_test_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional existing test file paths to prioritize when extracting "
+                            "concise test_exemplars skeletons."
+                        ),
+                    },
+                    "include_exemplars": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Opt-in to extract <=1,200-char test_exemplars skeletons in hints "
+                            "(default false to minimize prompt tokens and avoid pre-diff "
+                            "assertion anchoring)."
+                        ),
+                    },
                 },
             },
         },
@@ -351,11 +368,79 @@ def _truncate_at_line_boundary(code: str, max_chars: int) -> str:
     return "\n".join(kept_lines) + suffix
 
 
+def _discover_static_test_files(
+    repo_path: Path,
+    source_file_paths: Iterable[str],
+    changed_symbols: Iterable[str],
+    *,
+    max_scan_files: int = 80,
+    max_results: int = 3,
+) -> list[str]:
+    """Generically discover relevant existing test files by module stem & symbol frequency."""
+    resolved = repo_path.resolve()
+    root_dir = resolved / "tests"
+    if not root_dir.is_dir():
+        root_dir = resolved / "test"
+    if not root_dir.is_dir():
+        return []
+
+    skip_parts = {".git", ".venv", ".diffguard", "__pycache__"}
+    test_files: list[tuple[str, Path]] = []
+    for path in root_dir.rglob("test_*.py"):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(resolved).parts
+        if any(part in skip_parts for part in rel_parts):
+            continue
+        test_files.append((normalize_repo_path("/".join(rel_parts)), path))
+    test_files.sort(key=lambda item: item[0])
+
+    source_stems: set[str] = set()
+    for fp in source_file_paths:
+        stem = Path(fp).stem
+        for cand in (stem, stem.lstrip("_")):
+            if len(cand) >= 3 and cand != "__init__":
+                source_stems.add(cand)
+    symbol_leaves = sorted(
+        {
+            leaf
+            for raw in changed_symbols
+            for leaf in (raw.split(".")[-1].strip(),)
+            if len(leaf) >= 3 and leaf != "__init__"
+        }
+    )
+    if not source_stems and not symbol_leaves:
+        return []
+
+    scored: list[tuple[int, str]] = []
+    for rel_path, abs_path in test_files[:max_scan_files]:
+        fname_stem = abs_path.stem
+        score = 5 if any(st in fname_stem for st in source_stems) else 0
+        try:
+            text = abs_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for sym in symbol_leaves:
+            cnt = text.count(sym)
+            if cnt > 0:
+                score += 4 + min(3, cnt)
+        for st in source_stems:
+            if st in text:
+                score += 2
+        if score > 0:
+            scored.append((score, rel_path))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [rel_path for _, rel_path in scored[:max_results]]
+
+
 def _rank_exemplar_candidate_files(
     repo_path: Path,
     selected_tests: Iterable[str],
     index_covering_files: Iterable[str],
     recommended_files: Iterable[str],
+    *,
+    explicit_target_test_files: Iterable[str] = (),
 ) -> list[str]:
     resolved = repo_path.resolve()
     sel_counts: Counter[str] = Counter()
@@ -367,7 +452,7 @@ def _rank_exemplar_candidate_files(
         tf for tf, _ in sorted(sel_counts.items(), key=lambda item: (-item[1], item[0]))
     ]
     seen = set(ordered)
-    for pool in (index_covering_files, recommended_files):
+    for pool in (index_covering_files, explicit_target_test_files, recommended_files):
         for raw in pool:
             tf = normalize_repo_path(raw)
             if tf and tf not in seen and (resolved / tf).is_file():
@@ -637,7 +722,54 @@ class DiffGuardMCPServer:
 
         deleted_logic_alerts = detect_deleted_logic_alerts(repo, ctx)
 
-        return {
+        include_exemplars = bool(args.get("include_exemplars", False))
+        raw_targets = args.get("target_test_files")
+        explicit_targets: list[str] = (
+            [str(t).strip() for t in raw_targets if isinstance(t, str) and str(t).strip()]
+            if isinstance(raw_targets, (list, tuple))
+            else []
+        )
+        changed_syms = [sym.symbol_name for fd in source_diffs for sym in fd.changed_symbols]
+        has_pending_changes = bool(
+            all_mutants
+            or deleted_logic_alerts
+            or any(fd.added_lines or fd.deleted_lines for fd in source_diffs)
+        )
+        test_exemplars: list[dict[str, Any]] = []
+        if include_exemplars and has_pending_changes:
+            index_covering_files: list[str] = []
+            if (repo / ".diffguard" / "index.db").is_file():
+                base_lookup_ref = (
+                    "HEAD"
+                    if (ctx.working_tree or ctx.staged) and ctx.base_ref in ("", "HEAD~1")
+                    else (ctx.base_ref or "HEAD")
+                )
+                index_covering_files = IndexStore(repo).list_covering_test_files(
+                    ctx.file_diffs,
+                    base_lookup_ref,
+                )
+            candidate_files = _rank_exemplar_candidate_files(
+                repo,
+                (),
+                index_covering_files,
+                target_test_files.values(),
+                explicit_target_test_files=explicit_targets,
+            )
+            if not candidate_files:
+                candidate_files = _discover_static_test_files(
+                    repo,
+                    [fd.file_path for fd in source_diffs],
+                    changed_syms,
+                )
+            test_exemplars = build_code_test_exemplars(
+                repo,
+                candidate_files,
+                changed_syms,
+                max_exemplars=2,
+                max_total_chars=1200,
+            )
+
+        payload: dict[str, Any] = {
             "diffguard_version": get_diffguard_version(),
             "package_path": _get_package_path(),
             "repo_path": str(repo),
@@ -676,6 +808,11 @@ class DiffGuardMCPServer:
                 for gm in sampled
             ],
         }
+        if include_exemplars:
+            payload["test_exemplars"] = test_exemplars
+            if test_exemplars:
+                payload["test_exemplars_note"] = TEST_EXEMPLARS_NOTE
+        return payload
 
     def _tool_select_tests(self, args: dict[str, Any]) -> dict[str, Any]:
         ctx = self._build_diff_context(args)
@@ -826,6 +963,13 @@ class DiffGuardMCPServer:
                 if not fd.is_test_file
                 for sym in fd.changed_symbols
             ]
+            if not candidate_files:
+                candidate_files = await asyncio.to_thread(
+                    _discover_static_test_files,
+                    repo,
+                    [fd.file_path for fd in ctx.file_diffs if not fd.is_test_file],
+                    changed_syms,
+                )
             test_exemplars = await asyncio.to_thread(
                 build_code_test_exemplars,
                 repo,
