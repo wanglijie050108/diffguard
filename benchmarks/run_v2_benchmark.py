@@ -232,20 +232,14 @@ def _run_pytest_plain(
         return 124, f"pytest timed out after {timeout}s"
 
 
-def _run_arm_b_cov(
+def _build_arm_b_cov_cmd(
     task: dict[str, Any],
-    work_dir: Path,
     tmp_sub: Path,
-    added_lines: dict[str, set[int]],
-    timeout: int = 90,
-) -> tuple[int, str]:
-    env = _build_py_env(work_dir, tmp_sub)
+    cov_json: Path,
+) -> list[str]:
     bt = tmp_sub / "bt_arm_b"
     pc = tmp_sub / "pc_arm_b"
-    cov_json = tmp_sub / "cov_arm_b.json"
-    cov_file = tmp_sub / ".coverage_arm_b"
-    env["COVERAGE_FILE"] = str(cov_file)
-    cmd = [
+    return [
         sys.executable,
         "-m",
         "pytest",
@@ -257,11 +251,26 @@ def _run_arm_b_cov(
         *list(task.get("pytest_extra_args", [])),
         f"--cov={task['src_dir']}",
         "--cov-branch",
+        "--cov-fail-under=0",
         f"--cov-report=json:{cov_json}",
         "-q",
         "--tb=short",
         *list(task["target_test_files"]),
     ]
+
+
+def _run_arm_b_cov(
+    task: dict[str, Any],
+    work_dir: Path,
+    tmp_sub: Path,
+    added_lines: dict[str, set[int]],
+    timeout: int = 90,
+) -> tuple[int, str]:
+    env = _build_py_env(work_dir, tmp_sub)
+    cov_json = tmp_sub / "cov_arm_b.json"
+    cov_file = tmp_sub / ".coverage_arm_b"
+    env["COVERAGE_FILE"] = str(cov_file)
+    cmd = _build_arm_b_cov_cmd(task, tmp_sub, cov_json)
     try:
         res = _run(cmd, cwd=work_dir, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -333,6 +342,14 @@ def _format_arm_c_hints(payload: dict[str, Any]) -> str:
             f"`{h.get('original_code')}` -> `{h.get('mutated_code')}` | "
             f"KILL_HINT: {h.get('kill_hint', '')}"
         )
+    alerts = payload.get("deleted_logic_alerts") or []
+    if alerts:
+        lines.append("DELETED_LOGIC_ALERTS:")
+        for a in alerts:
+            lines.append(
+                f"- {a.get('file')}:{a.get('line')} [{a.get('kind')}] "
+                f"`{a.get('removed_snippet', '')}` | HINT: {a.get('hint', '')}"
+            )
     return "\n".join(lines)
 
 
@@ -351,6 +368,14 @@ def _format_arm_c_check(payload: dict[str, Any]) -> str:
     unc = payload.get("uncovered_lines_by_file") or {}
     if unc:
         lines.append(f"UNCOVERED_LINES: {unc}")
+    alerts = payload.get("deleted_logic_alerts") or []
+    if alerts:
+        lines.append("DELETED_LOGIC_ALERTS:")
+        for a in alerts:
+            lines.append(
+                f"- {a.get('file')}:{a.get('line')} [{a.get('kind')}] "
+                f"`{a.get('removed_snippet', '')}` | HINT: {a.get('hint', '')}"
+            )
     for m in (ms.get("survived_mutants") or [])[:10]:
         lines.append(
             f"- SURVIVED {m.get('file_path')}:{m.get('line_no')} [{m.get('operator')}]: "
@@ -362,10 +387,19 @@ def _format_arm_c_check(payload: dict[str, Any]) -> str:
             f"- NO_COVERAGE {m.get('file_path')}:{m.get('line_no')} [{m.get('operator')}]: "
             f"KILL_HINT: {m.get('kill_hint', '')}"
         )
-    exemplars = payload.get("exemplars") or []
-    if exemplars:
-        ex_ids = [e.get("test_node_id") for e in exemplars[:5] if e.get("test_node_id")]
-        lines.append(f"EXEMPLARS: {ex_ids}")
+    test_exemplars = payload.get("test_exemplars") or []
+    if test_exemplars:
+        note = payload.get("test_exemplars_note", "")
+        if note:
+            lines.append(f"TEST_EXEMPLARS_NOTE: {note}")
+        lines.append("TEST_EXEMPLARS:")
+        for ex in test_exemplars:
+            lines.append(f"# {ex.get('test_node_id')}\n{ex.get('code', '')}")
+    else:
+        exemplars = payload.get("exemplars") or []
+        if exemplars:
+            ex_ids = [e.get("test_node_id") for e in exemplars[:5] if e.get("test_node_id")]
+            lines.append(f"EXEMPLARS: {ex_ids}")
     return "\n".join(lines)
 
 
@@ -381,7 +415,7 @@ async def _run_arm_c_hints(work_dir: Path) -> str:
     return _format_arm_c_hints(payload)
 
 
-async def _run_arm_c_check(work_dir: Path) -> tuple[str, bool]:
+async def _run_arm_c_check(work_dir: Path) -> tuple[str, bool, dict[str, Any]]:
     server = DiffGuardMCPServer(
         default_repo_path=work_dir,
         config=DiffGuardConfig(target_python=sys.executable),
@@ -398,7 +432,14 @@ async def _run_arm_c_check(work_dir: Path) -> tuple[str, bool]:
     was_truncated = bool(payload.get("truncated")) or bool(
         (payload.get("mutation") or {}).get("truncated")
     )
-    return _format_arm_c_check(payload), was_truncated
+    ex_list = payload.get("test_exemplars") or []
+    meta = {
+        "cov_context_used": payload.get("cov_context_used"),
+        "cached_killed_total": int(payload.get("cached_killed_total", 0) or 0),
+        "exemplars_chars": sum(len(str(e.get("code", ""))) for e in ex_list),
+        "deleted_logic_alerts_count": len(payload.get("deleted_logic_alerts") or []),
+    }
+    return _format_arm_c_check(payload), was_truncated, meta
 
 
 def _apply_test_snippet(test_path: Path, response_text: str) -> tuple[bool, str, str]:
@@ -510,6 +551,7 @@ async def _run_single(
     llm_elapsed_sec = 0.0
     initial_prompt_chars = 0
     prompt_chars_total = 0
+    turn_logs: list[dict[str, Any]] = []
     arm_prompt_summary = {
         "A": "native_pytest_generic_self_review",
         "B": "pytest_cov_diff_gaps_boundary_checklist",
@@ -545,13 +587,40 @@ async def _run_single(
                     timed_out = True
             elif arm == "C":
                 h = await _run_arm_c_hints(work_dir)
-                c, was_trunc = await _run_arm_c_check(work_dir)
+                c, was_trunc, meta = await _run_arm_c_check(work_dir)
                 if was_trunc:
                     truncated_count += 1
                 diagnostics_preview = h + "\n---\n" + c
+                turn_logs.append(
+                    {
+                        "turn": 0,
+                        "pytest_rc": 0,
+                        "rolled_back": False,
+                        "rollback_reason_preview": "",
+                        "tool_elapsed_sec": round(time.perf_counter() - t_tool, 3),
+                        "cov_context_used": meta["cov_context_used"],
+                        "cached_killed_total": meta["cached_killed_total"],
+                        "exemplars_chars": meta["exemplars_chars"],
+                        "deleted_logic_alerts_count": meta["deleted_logic_alerts_count"],
+                    }
+                )
             else:
                 raise ValueError(f"Unknown arm: {arm}")
             tool_elapsed_sec += time.perf_counter() - t_tool
+            if arm in ("A", "B"):
+                turn_logs.append(
+                    {
+                        "turn": 0,
+                        "pytest_rc": rc_dry,
+                        "rolled_back": False,
+                        "rollback_reason_preview": "",
+                        "tool_elapsed_sec": round(tool_elapsed_sec, 3),
+                        "cov_context_used": False if arm == "B" else None,
+                        "cached_killed_total": 0,
+                        "exemplars_chars": 0,
+                        "deleted_logic_alerts_count": 0,
+                    }
+                )
             bug_caught, fixed_passed, rc_fixed, rc_buggy = _evaluate_ground_truth(
                 task, work_dir, tmp_sub
             )
@@ -634,13 +703,25 @@ async def _run_single(
                     continue
 
                 t_tool = time.perf_counter()
+                turn_rc = -1
+                rolled_back = False
+                rollback_reason_preview = ""
+                turn_meta: dict[str, Any] = {
+                    "cov_context_used": False if arm == "B" else None,
+                    "cached_killed_total": 0,
+                    "exemplars_chars": 0,
+                    "deleted_logic_alerts_count": 0,
+                }
                 if arm == "A":
                     rc, out = _run_pytest_plain(task, work_dir, tmp_sub, f"turn{turn}_a")
+                    turn_rc = rc
                     if rc == 124:
                         timed_out = True
                     diagnostics_preview = out[:600]
                     if rc != 0:
                         target_path.write_text(backup, encoding="utf-8")
+                        rolled_back = True
+                        rollback_reason_preview = out[:200]
                     feedback = (
                         f"pytest exit_code={rc}:\n{out}\n\n"
                         "Self-review: if any test failed, fix your appended test; otherwise add "
@@ -648,32 +729,52 @@ async def _run_single(
                     )
                 elif arm == "B":
                     rc, out = _run_arm_b_cov(task, work_dir, tmp_sub, added_lines)
+                    turn_rc = rc
                     if rc == 124:
                         timed_out = True
                     diagnostics_preview = out[:600]
                     if rc != 0:
                         target_path.write_text(backup, encoding="utf-8")
+                        rolled_back = True
+                        rollback_reason_preview = out[:200]
                     feedback = f"{out}\n\nAddress remaining gaps or reply DONE."
                 else:
                     rc_plain, out_plain = _run_pytest_plain(
                         task, work_dir, tmp_sub, f"turn{turn}_c"
                     )
+                    turn_rc = rc_plain
                     if rc_plain == 124:
                         timed_out = True
                     if rc_plain != 0:
                         target_path.write_text(backup, encoding="utf-8")
+                        rolled_back = True
+                        rollback_reason_preview = out_plain[:200]
                         diagnostics_preview = out_plain[:600]
                         feedback = (
                             f"Appended test failed (exit_code={rc_plain}):\n{out_plain}\n"
                             "Fix the test assertions and resubmit, or reply DONE."
                         )
                     else:
-                        chk, was_trunc = await _run_arm_c_check(work_dir)
+                        chk, was_trunc, turn_meta = await _run_arm_c_check(work_dir)
                         if was_trunc:
                             truncated_count += 1
                         diagnostics_preview = chk[:600]
                         feedback = f"{chk}\n\nKill remaining mutants/gaps or reply DONE."
-                tool_elapsed_sec += time.perf_counter() - t_tool
+                turn_tool_elapsed = time.perf_counter() - t_tool
+                tool_elapsed_sec += turn_tool_elapsed
+                turn_logs.append(
+                    {
+                        "turn": turn,
+                        "pytest_rc": turn_rc,
+                        "rolled_back": rolled_back,
+                        "rollback_reason_preview": rollback_reason_preview,
+                        "tool_elapsed_sec": round(turn_tool_elapsed, 3),
+                        "cov_context_used": turn_meta["cov_context_used"],
+                        "cached_killed_total": turn_meta["cached_killed_total"],
+                        "exemplars_chars": turn_meta["exemplars_chars"],
+                        "deleted_logic_alerts_count": turn_meta["deleted_logic_alerts_count"],
+                    }
+                )
 
                 prompt_chars_total += len(feedback)
                 messages.append({"role": "user", "content": feedback})
@@ -719,6 +820,7 @@ async def _run_single(
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "cost_usd": round(cost_usd, 6),
+        "turn_logs": turn_logs,
         "diagnostics_preview": diagnostics_preview[:1000],
         "error": error,
     }

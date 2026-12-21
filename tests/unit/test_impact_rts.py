@@ -545,3 +545,87 @@ def test_index_store_update_filters_to_target_lines_only(tmp_path: Path) -> None
         conn2.close()
     assert cov_cnt == 0
     assert tf_cnt == 1
+
+
+def test_index_store_cov_context_false_preserves_existing_rows_and_junit_resolution(
+    tmp_path: Path,
+) -> None:
+    """Updating from a contextless `.coverage` must never wipe valid `file_coverage` rows."""
+    import sqlite3
+
+    from coverage import CoverageData
+
+    from diffguard.impact.index_store import (
+        IndexStore,
+        compute_test_cache_fingerprints,
+        resolve_killing_test_location,
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    src_file = tmp_path / "src" / "a.py"
+    test_file = tmp_path / "tests" / "test_a.py"
+    src_file.write_text("def a(x):\n    return x + 1\n", encoding="utf-8")
+    test_file.write_text(
+        "class TestA:\n    def test_one(self):\n        assert True\n",
+        encoding="utf-8",
+    )
+
+    # First write valid dynamic context rows.
+    cov_ctx = tmp_path / ".coverage_with_ctx"
+    cd1 = CoverageData(basename=str(cov_ctx))
+    cd1.set_context("tests/test_a.py::TestA::test_one|run")
+    cd1.add_lines({str(src_file): [2]})
+    cd1.write()
+
+    store = IndexStore(tmp_path)
+    store.update_from_coverage_file(
+        cov_ctx,
+        updated_test_files=["tests/test_a.py"],
+        target_lines_by_file={"src/a.py": {2}},
+    )
+
+    # Second write from a cov_context=False coverage file (empty context only).
+    cov_no_ctx = tmp_path / ".coverage_no_ctx"
+    cd2 = CoverageData(basename=str(cov_no_ctx))
+    cd2.add_lines({str(src_file): [2]})
+    cd2.write()
+    store.update_from_coverage_file(
+        cov_no_ctx,
+        updated_test_files=["tests/test_a.py"],
+        target_lines_by_file={"src/a.py": {2}},
+    )
+
+    conn = sqlite3.connect(str(store.db_path))
+    try:
+        rows = conn.execute("SELECT rel_path, lineno, test_nodeid FROM file_coverage").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("src/a.py", 2, "tests/test_a.py::TestA::test_one")]
+
+    # JUnit XML dotted classname resolution + AST fingerprint computation
+    assert resolve_killing_test_location(tmp_path, "tests.test_a.TestA::test_one[case0]") == (
+        "tests/test_a.py",
+        "TestA",
+        "test_one",
+    )
+    fp = compute_test_cache_fingerprints(tmp_path, "tests.test_a.TestA::test_one[case0]")
+    assert fp is not None
+    assert fp[0] == "tests/test_a.py::TestA::test_one"
+    assert fp[1] != fp[2]
+
+    # File-level fallback uses whole-file hash conservatively.
+    fp_file = compute_test_cache_fingerprints(tmp_path, "tests/test_a.py")
+    assert fp_file is not None
+    assert fp_file[0] == "tests/test_a.py"
+    assert fp_file[1] == fp_file[2]
+
+    # test_metrics prefix counting helper
+    store.upsert_test_durations_ms(
+        {
+            "tests/test_a.py::TestA::test_one": 10,
+            "tests/test_a.py::TestA::test_two": 15,
+            "tests/test_other.py::test_x": 5,
+        }
+    )
+    assert store.count_test_metrics_for_files(["tests/test_a.py"]) == 2

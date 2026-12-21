@@ -2,6 +2,7 @@
 
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from pydantic import AliasChoices, BaseModel, Field
 
@@ -49,6 +50,9 @@ class GateVerdict(BaseModel):
     uncovered_lines_by_file: dict[str, list[int]] = Field(default_factory=dict)
     untracked_non_py_files: list[str] = Field(default_factory=list)
     deletion_audit_warnings: list[str] = Field(default_factory=list)
+    deleted_logic_alerts: list[dict[str, Any]] = Field(default_factory=list)
+    cov_context_used: bool | None = None
+    cached_killed_total: int = 0
     hook_fallback_count: int = 0
     mutation_summary: MutationSummary | None = None
     suspected_bugs: list[FailureDiagnosis] = Field(default_factory=list)

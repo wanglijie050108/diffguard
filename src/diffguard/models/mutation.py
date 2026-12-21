@@ -60,6 +60,7 @@ class MutationSummary(BaseModel):
         description="Deprecated in v2.0; always 0 because TIMEOUT is excluded from KILLED.",
     )
     skipped: int
+    cached_killed_total: int = 0
     hook_fallback_count: int = 0
     truncated: bool = False
     mutation_score: float | None = Field(

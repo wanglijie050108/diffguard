@@ -1173,3 +1173,212 @@ async def test_mcp_exposes_version_package_path_and_no_applicable_mutants_signal
         )
     )
     assert "NO_APPLICABLE_MUTANTS" in md
+
+
+@pytest.mark.asyncio
+async def test_v23_warm_turn_skips_cov_context_injects_new_nodeid_and_caches_killed(
+    tmp_path: Path,
+) -> None:
+    """Warm turn uses cov_context=False, prioritizes new test nodeid, and caches KILLED only."""
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    src_file = tmp_path / "src" / "calc.py"
+    test_file = tmp_path / "tests" / "test_calc.py"
+    src_file.write_text("def check(x: int) -> int:\n    return 0\n", encoding="utf-8")
+    test_file.write_text(
+        "from src.calc import check\n\n"
+        "def helper_base() -> int:\n"
+        "    return 10\n\n"
+        "def test_basic() -> None:\n"
+        "    assert check(20) == 1\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    # Introduce boundary diff: `x > 10` (test_basic kills ReturnNone/Eq maybe, survives Gt->GtE)
+    src_file.write_text(
+        "def check(x: int) -> int:\n    if x > 10:\n        return 1\n    return 0\n",
+        encoding="utf-8",
+    )
+    server = DiffGuardMCPServer(
+        default_repo_path=tmp_path,
+        config=DiffGuardConfig(src_dir="src", mutation_workers=1),
+    )
+
+    # Turn 1 (cold small file): cov_context=True warms IndexStore + kills some mutants.
+    t1 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
+    )
+    assert t1["cov_context_used"] is True
+    assert t1["cached_killed_total"] == 0
+    assert t1["mutation"]["killed"] >= 1
+    assert t1["mutation"]["survived"] >= 1
+    t1_killed = t1["mutation"]["killed"]
+
+    # Turn 2 (warm): add a boundary test killing `x > 10 -> x >= 10` and `x > 10 -> x > 11`.
+    test_file.write_text(
+        test_file.read_text(encoding="utf-8")
+        + "\ndef test_new_fix() -> None:\n"
+        + "    assert check(helper_base()) == 0\n"
+        + "    assert check(11) == 1\n",
+        encoding="utf-8",
+    )
+    t2 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
+    )
+    assert t2["cov_context_used"] is False
+    assert t2["cached_killed_total"] >= t1_killed
+    assert t2["mutation"]["killed"] > t1_killed
+    assert t2["mutation"]["survived"] == 0
+
+    # Turn 3 (append unrelated test): ALL killed mutants from Turn 2 must hit cache!
+    t2_killed = t2["mutation"]["killed"]
+    test_file.write_text(
+        test_file.read_text(encoding="utf-8")
+        + "\ndef test_unrelated_ok() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    t3 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
+    )
+    assert t3["cov_context_used"] is False
+    assert t3["cached_killed_total"] == t2_killed
+    assert t3["test_exemplars"] == []
+    assert "test_exemplars_note" not in t3
+
+    # Turn 4 (modify killing test body): cache for that test invalidates.
+    orig_test_text = test_file.read_text(encoding="utf-8")
+    test_file.write_text(
+        orig_test_text.replace("assert check(helper_base()) == 0", "assert check(10) == 0"),
+        encoding="utf-8",
+    )
+    t4 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
+    )
+    assert t4["cached_killed_total"] < t2_killed
+    assert t4["mutation"]["killed"] == t2_killed
+
+    # Turn 5 (modify non-test helper in same test file): ALL cached kills invalidate!
+    test_file.write_text(
+        test_file.read_text(encoding="utf-8").replace("return 10", "return 10 + 0"),
+        encoding="utf-8",
+    )
+    t5 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
+    )
+    assert t5["cached_killed_total"] == 0
+
+    # Turn 6 (modify source file): source SHA changes so ALL cached kills invalidate!
+    src_file.write_text(
+        "def check(x: int) -> int:\n    if x > 10:\n        return 1\n    return -0\n",
+        encoding="utf-8",
+    )
+    t6 = await server.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
+    )
+    assert t6["cached_killed_total"] == 0
+
+
+def test_v23_test_exemplars_priority_parametrize_fold_and_cap(tmp_path: Path) -> None:
+    """`build_code_test_exemplars` folds long parametrize lists and stays <= 1,200 chars."""
+    from diffguard.mcp.server import (
+        _rank_exemplar_candidate_files,
+        build_code_test_exemplars,
+    )
+
+    (tmp_path / "tests").mkdir()
+    real_test = tmp_path / "tests" / "test_real.py"
+    other_test = tmp_path / "tests" / "test_other.py"
+    big_items = ", ".join(f"({i}, {i * 2})" for i in range(15))
+    real_test.write_text(
+        "import pytest\n\n"
+        f"@pytest.mark.parametrize('x,expected', [{big_items}])\n"
+        "def test_target_func(x, expected, monkeypatch):\n"
+        "    monkeypatch.setenv('FLAG', '1')\n"
+        "    assert target_func(x) == expected\n\n"
+        "def test_long_second(tmp_path):\n"
+        + "".join(f"    v_{i} = {i}\n" for i in range(80))
+        + "    assert v_0 == 0\n",
+        encoding="utf-8",
+    )
+    other_test.write_text("def test_other():\n    assert True\n", encoding="utf-8")
+
+    ranked = _rank_exemplar_candidate_files(
+        tmp_path,
+        selected_tests=["tests/test_real.py::test_target_func", "tests/test_real.py::test_other"],
+        index_covering_files=["tests/test_other.py"],
+        recommended_files=["tests/test_missing_fallback.py"],
+    )
+    assert ranked[0] == "tests/test_real.py"
+    assert "tests/test_missing_fallback.py" not in ranked
+
+    exemplars = build_code_test_exemplars(
+        tmp_path, ranked, ["MyCls.target_func"], max_exemplars=2, max_total_chars=1200
+    )
+    assert len(exemplars) >= 1
+    assert exemplars[0]["test_node_id"] == "tests/test_real.py::test_target_func"
+    assert "truncated (15 total)" in exemplars[0]["code"]
+    assert sum(len(e["code"]) for e in exemplars) <= 1200
+
+
+def test_v23_deleted_logic_alerts_hits_and_non_false_positives(tmp_path: Path) -> None:
+    """Detect removed bool clause & removed guard; do not flag refactors or pure additions."""
+    from diffguard.diff_engine.context import DiffContext
+    from diffguard.diff_engine.deleted_logic import detect_deleted_logic_alerts
+
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+
+    (tmp_path / "src").mkdir()
+    mod = tmp_path / "src" / "logic.py"
+    mod.write_text(
+        "def parse(tok, flag):\n"
+        "    if tok is None or not tok or '===' in tok:\n"
+        "        return None\n"
+        "    try:\n"
+        "        return int(tok)\n"
+        "    except ValueError:\n"
+        "        return -1\n\n"
+        "def order(items, seen):\n"
+        "    s = set(items)\n"
+        "    s.difference_update(seen)\n"
+        "    return list(s)\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    mod.write_text(
+        "def parse(tok, flag):\n"
+        "    if tok is None or not tok:\n"
+        "        return None\n"
+        "    return int(tok)\n\n"
+        "def order(items, seen):\n"
+        "    s = dict.fromkeys(items)\n"
+        "    for x in seen:\n"
+        "        s.pop(x, None)\n"
+        "    return list(s)\n",
+        encoding="utf-8",
+    )
+    ctx = DiffContext.build(tmp_path, base_ref="HEAD", working_tree=True)
+    alerts = detect_deleted_logic_alerts(tmp_path, ctx, max_alerts=3)
+    kinds = [a["kind"] for a in alerts]
+    assert "removed_bool_clause" in kinds
+    assert "removed_guard" in kinds
+    assert any("'===' in tok" in a["removed_snippet"] for a in alerts)
+    assert any("except ValueError" in a["removed_snippet"] for a in alerts)
+    assert not any(
+        "dict.fromkeys" in a["removed_snippet"] or "set(" in a["removed_snippet"] for a in alerts
+    )

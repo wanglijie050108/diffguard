@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from diffguard.config import DiffGuardConfig
+from diffguard.impact.index_store import build_mutant_cache_key
 from diffguard.models.mutation import Mutant, MutantStatus, MutationSummary
 from diffguard.mutation.generator import GeneratedMutant
 from diffguard.sandbox.runner import BaseSandboxRunner, SandboxExecutionOutput
@@ -140,6 +141,7 @@ def _empty_summary(eff_candidates: int, sampled: bool, skipped_eq: int) -> Mutat
         timeout_count=0,
         timeout_killed=0,
         skipped=skipped_eq,
+        cached_killed_total=0,
         hook_fallback_count=0,
         truncated=False,
         mutation_score=None,
@@ -159,6 +161,7 @@ def _aggregate_summary(
     hook_fallbacks: int,
     unsafe_warnings: list[str],
     truncated: bool = False,
+    cached_killed_total: int = 0,
 ) -> MutationSummary:
     killed = sum(1 for m in evaluated if m.status == MutantStatus.KILLED)
     survived_list = [m for m in evaluated if m.status == MutantStatus.SURVIVED]
@@ -197,6 +200,7 @@ def _aggregate_summary(
         timeout_count=timeout_count,
         timeout_killed=0,
         skipped=skipped_equivalent_count + skipped_syntax,
+        cached_killed_total=cached_killed_total,
         hook_fallback_count=hook_fallbacks,
         truncated=truncated,
         mutation_score=score,
@@ -207,11 +211,53 @@ def _aggregate_summary(
     )
 
 
+def _prepend_priority_tests(
+    effective_targets: list[str] | None,
+    priority_test_nodeids: list[str] | None,
+    max_tests: int = _MAX_ROUTED_TESTS,
+) -> list[str] | None:
+    """Prepend deduplicated diff-modified test nodeids ahead of routed targets."""
+    if not priority_test_nodeids or effective_targets is None:
+        return effective_targets
+    priority = list(dict.fromkeys(priority_test_nodeids))
+    priority_set = set(priority)
+    merged = [*priority, *(t for t in effective_targets if t not in priority_set)]
+    return merged[:max_tests] if max_tests > 0 else merged
+
+
+def _lookup_cached_kill(
+    item: GeneratedMutant,
+    cached_killed_by_key: dict[str, str] | None,
+) -> Mutant | None:
+    if not cached_killed_by_key:
+        return None
+    m = item.mutant
+    key = build_mutant_cache_key(
+        m.file_path,
+        m.line_no,
+        m.end_line,
+        m.operator_name,
+        m.original_code,
+        m.mutated_code,
+    )
+    killer = cached_killed_by_key.get(key)
+    if killer is None:
+        return None
+    return m.model_copy(
+        update={
+            "status": MutantStatus.KILLED,
+            "killing_test": killer,
+            "duration_ms": 0,
+        }
+    )
+
+
 class MutantRunner:
     """并发变异测试执行器：多行并集行级路由 + Top-15 快速排序 + 严格 7 级裁决。"""
 
     def __init__(self, config: DiffGuardConfig | None = None) -> None:
         self.config = config or DiffGuardConfig()
+        self._last_newly_killed: list[Mutant] = []
 
     def _prepare_mutant(
         self,
@@ -224,8 +270,14 @@ class MutantRunner:
         extra_test_files: dict[str, str] | None,
         test_durations_ms: dict[str, int] | None,
         allow_uncovered_shortcut: bool,
+        priority_test_nodeids: list[str] | None = None,
+        cached_killed_by_key: dict[str, str] | None = None,
     ) -> tuple[Mutant | None, list[str] | None, str | None]:
         """Run preflight checks and test routing; returns `(short_circuit, targets, warn)`."""
+        cached_hit = _lookup_cached_kill(item, cached_killed_by_key)
+        if cached_hit is not None:
+            return cached_hit, None, None
+
         m = item.mutant
         norm_fp = normalize_repo_path(m.file_path)
         end_ln = m.end_line if m.end_line and m.end_line >= m.line_no else m.line_no
@@ -331,6 +383,7 @@ class MutantRunner:
         else:
             effective_targets = None
 
+        effective_targets = _prepend_priority_tests(effective_targets, priority_test_nodeids)
         return None, effective_targets, warn_msg
 
     def _finalize_mutant(
@@ -463,6 +516,8 @@ class MutantRunner:
         test_durations_ms: dict[str, int] | None = None,
         allow_line_routing: bool = True,
         allow_uncovered_shortcut: bool = True,
+        priority_test_nodeids: list[str] | None = None,
+        cached_killed_by_key: dict[str, str] | None = None,
     ) -> MutationSummary:
         """Execute generated mutants concurrently (sync ThreadPool) and aggregate summary."""
         eff_candidates = total_candidates if total_candidates is not None else len(mutants)
@@ -480,8 +535,17 @@ class MutantRunner:
         state_lock = threading.Lock()
         unsafe_warnings: list[str] = []
         hook_fallbacks = [0]
+        cached_killed_count = [0]
+        self._last_newly_killed = []
+        newly_killed_local: list[Mutant] = []
 
         def _evaluate_one(item: GeneratedMutant) -> Mutant:
+            cached_hit = _lookup_cached_kill(item, cached_killed_by_key)
+            if cached_hit is not None:
+                with state_lock:
+                    cached_killed_count[0] += 1
+                return cached_hit
+
             short_circuit, effective_targets, warn_msg = self._prepare_mutant(
                 item,
                 is_local_sandbox=is_local_sandbox,
@@ -491,6 +555,7 @@ class MutantRunner:
                 extra_test_files=extra_test_files,
                 test_durations_ms=test_durations_ms,
                 allow_uncovered_shortcut=allow_uncovered_shortcut,
+                priority_test_nodeids=priority_test_nodeids,
             )
             if warn_msg:
                 with state_lock:
@@ -515,11 +580,14 @@ class MutantRunner:
                     hook_fallbacks[0] += 1
                 if final_warn and final_warn not in unsafe_warnings:
                     unsafe_warnings.append(final_warn)
+                if mutant.status == MutantStatus.KILLED:
+                    newly_killed_local.append(mutant)
             return mutant
 
         max_workers = max(1, min(self.config.mutation_workers, len(mutants)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             evaluated = list(pool.map(_evaluate_one, mutants))
+        self._last_newly_killed = newly_killed_local
 
         return _aggregate_summary(
             evaluated,
@@ -529,6 +597,7 @@ class MutantRunner:
             hook_fallbacks=hook_fallbacks[0],
             unsafe_warnings=unsafe_warnings,
             truncated=False,
+            cached_killed_total=cached_killed_count[0],
         )
 
     async def run_async(
@@ -547,6 +616,8 @@ class MutantRunner:
         allow_uncovered_shortcut: bool = True,
         time_budget_sec: float | None = None,
         progress_callback: Callable[[int, int, str], Awaitable[None]] | None = None,
+        priority_test_nodeids: list[str] | None = None,
+        cached_killed_by_key: dict[str, str] | None = None,
     ) -> MutationSummary:
         """Execute mutants concurrently on the active event loop with budget & progress."""
         eff_candidates = total_candidates if total_candidates is not None else len(mutants)
@@ -567,13 +638,20 @@ class MutantRunner:
 
         unsafe_warnings: list[str] = []
         hook_fallbacks = 0
+        cached_killed_count = 0
+        self._last_newly_killed = []
+        newly_killed_async: list[Mutant] = []
         truncated = False
         evaluated: list[Mutant] = []
         completed = 0
         total = len(mutants)
 
         async def _eval_one(item: GeneratedMutant) -> Mutant | None:
-            nonlocal hook_fallbacks, truncated
+            nonlocal hook_fallbacks, cached_killed_count, truncated
+            cached_hit = _lookup_cached_kill(item, cached_killed_by_key)
+            if cached_hit is not None:
+                cached_killed_count += 1
+                return cached_hit
             async with sem:
                 short_circuit, effective_targets, warn_msg = self._prepare_mutant(
                     item,
@@ -584,6 +662,7 @@ class MutantRunner:
                     extra_test_files=extra_test_files,
                     test_durations_ms=test_durations_ms,
                     allow_uncovered_shortcut=allow_uncovered_shortcut,
+                    priority_test_nodeids=priority_test_nodeids,
                 )
                 if warn_msg and warn_msg not in unsafe_warnings:
                     unsafe_warnings.append(warn_msg)
@@ -614,6 +693,8 @@ class MutantRunner:
                     hook_fallbacks += 1
                 if final_warn and final_warn not in unsafe_warnings:
                     unsafe_warnings.append(final_warn)
+                if mutant.status == MutantStatus.KILLED:
+                    newly_killed_async.append(mutant)
                 return mutant
 
         tasks = [asyncio.create_task(_eval_one(item)) for item in mutants]
@@ -636,6 +717,8 @@ class MutantRunner:
         finally:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+        self._last_newly_killed = newly_killed_async
+
         if len(evaluated) < total and deadline is not None and time.monotonic() >= deadline:
             truncated = True
 
@@ -647,4 +730,5 @@ class MutantRunner:
             hook_fallbacks=hook_fallbacks,
             unsafe_warnings=unsafe_warnings,
             truncated=truncated,
+            cached_killed_total=cached_killed_count,
         )

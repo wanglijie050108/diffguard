@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import sys
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -17,8 +18,10 @@ import diffguard
 from diffguard import get_diffguard_version
 from diffguard.config import DiffGuardConfig
 from diffguard.diff_engine.context import DiffContext
+from diffguard.diff_engine.deleted_logic import detect_deleted_logic_alerts
 from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.impact.coverage_map import CoverageMapIndex
+from diffguard.impact.index_store import IndexStore
 from diffguard.impact.selector import ImpactSelector
 from diffguard.models.diff import ChangeType
 from diffguard.models.pipeline import RunConfig
@@ -253,6 +256,240 @@ def _find_test_node_meta(
     return None
 
 
+TEST_EXEMPLARS_NOTE = (
+    "Fixture and API usage reference only; existing assertions may reflect pre-diff "
+    "behavior—always assert the NEW diff behavior."
+)
+_EXEMPLAR_FIXTURE_HINTS = frozenset(
+    {"runner", "monkeypatch", "tmp_path", "capsys", "capfd", "mocker", "cli"}
+)
+
+
+def _fold_long_parametrize_in_code(
+    lines: list[str],
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    func_start_line: int,
+    max_items: int = 6,
+    keep_items: int = 2,
+) -> str:
+    """Fold `@pytest.mark.parametrize` literal sequences with >= `max_items` elements."""
+    end_line = func_node.end_lineno or func_node.lineno
+    raw_lines = lines[func_start_line - 1 : end_line]
+    # Replace spans from bottom to top using byte/line offsets in func slice.
+    replacements: list[tuple[int, int, int, int, str]] = []
+    for dec in func_node.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        fname = ""
+        if isinstance(dec.func, ast.Attribute):
+            fname = dec.func.attr
+        elif isinstance(dec.func, ast.Name):
+            fname = dec.func.id
+        if fname != "parametrize":
+            continue
+        argvals: ast.expr | None = None
+        if len(dec.args) >= 2:
+            argvals = dec.args[1]
+        else:
+            for kw in dec.keywords:
+                if kw.arg == "argvalues":
+                    argvals = kw.value
+                    break
+        if not isinstance(argvals, (ast.List, ast.Tuple)):
+            continue
+        if len(argvals.elts) < max_items or argvals.end_lineno is None:
+            continue
+        if argvals.end_col_offset is None:
+            continue
+        open_ch, close_ch = ("[", "]") if isinstance(argvals, ast.List) else ("(", ")")
+        kept = ", ".join(ast.unparse(e) for e in argvals.elts[:keep_items])
+        folded = f"{open_ch}{kept},  # ... truncated ({len(argvals.elts)} total)\n{close_ch}"
+        replacements.append(
+            (
+                argvals.lineno - func_start_line,
+                argvals.col_offset,
+                argvals.end_lineno - func_start_line,
+                argvals.end_col_offset,
+                folded,
+            )
+        )
+    if not replacements:
+        return "\n".join(raw_lines)
+
+    # Convert to flat text with newline offsets for safe span replacement.
+    text = "\n".join(raw_lines)
+    line_offsets = [0]
+    for ln in raw_lines:
+        line_offsets.append(line_offsets[-1] + len(ln) + 1)
+
+    spans: list[tuple[int, int, str]] = []
+    for s_ln, s_col, e_ln, e_col, rep in replacements:
+        if 0 <= s_ln < len(raw_lines) and 0 <= e_ln < len(raw_lines):
+            start_idx = line_offsets[s_ln] + s_col
+            end_idx = line_offsets[e_ln] + e_col
+            spans.append((start_idx, end_idx, rep))
+    for start_idx, end_idx, rep in sorted(spans, key=lambda x: x[0], reverse=True):
+        text = text[:start_idx] + rep + text[end_idx:]
+    return text
+
+
+def _truncate_at_line_boundary(code: str, max_chars: int) -> str:
+    if len(code) <= max_chars:
+        return code
+    suffix = "\n    # ... (truncated)"
+    budget = max(0, max_chars - len(suffix))
+    kept_lines: list[str] = []
+    used = 0
+    for line in code.splitlines():
+        extra = len(line) + (1 if kept_lines else 0)
+        if used + extra > budget:
+            break
+        kept_lines.append(line)
+        used += extra
+    if not kept_lines:
+        return code[:budget] + suffix if max_chars > len(suffix) else code[:max_chars]
+    return "\n".join(kept_lines) + suffix
+
+
+def _rank_exemplar_candidate_files(
+    repo_path: Path,
+    selected_tests: Iterable[str],
+    index_covering_files: Iterable[str],
+    recommended_files: Iterable[str],
+) -> list[str]:
+    resolved = repo_path.resolve()
+    sel_counts: Counter[str] = Counter()
+    for tid in selected_tests:
+        tf = normalize_repo_path(tid.split("::", 1)[0])
+        if tf and (resolved / tf).is_file():
+            sel_counts[tf] += 1
+    ordered: list[str] = [
+        tf for tf, _ in sorted(sel_counts.items(), key=lambda item: (-item[1], item[0]))
+    ]
+    seen = set(ordered)
+    for pool in (index_covering_files, recommended_files):
+        for raw in pool:
+            tf = normalize_repo_path(raw)
+            if tf and tf not in seen and (resolved / tf).is_file():
+                seen.add(tf)
+                ordered.append(tf)
+    return ordered
+
+
+def build_code_test_exemplars(
+    repo_path: Path,
+    candidate_test_files: Iterable[str],
+    changed_symbols: Iterable[str],
+    *,
+    max_exemplars: int = 2,
+    max_total_chars: int = 1200,
+) -> list[dict[str, Any]]:
+    """Extract 1–2 concise AST test skeletons (with parametrize folding) within <=1,200 chars."""
+    resolved = repo_path.resolve()
+    sym_leaves = sorted({s.split(".")[-1] for s in changed_symbols if s and s.strip()})
+    candidates: list[dict[str, Any]] = []
+
+    for rel_file in list(candidate_test_files)[:5]:
+        norm_file = normalize_repo_path(rel_file)
+        abs_file = resolved / norm_file
+        if not abs_file.is_file():
+            continue
+        try:
+            source = abs_file.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(source, filename=norm_file)
+        except (OSError, SyntaxError):
+            continue
+        lines = source.splitlines()
+
+        test_nodes: list[tuple[str | None, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith(
+                "test_"
+            ):
+                test_nodes.append((None, stmt))
+            elif isinstance(stmt, ast.ClassDef):
+                for sub in stmt.body:
+                    if isinstance(
+                        sub, (ast.FunctionDef, ast.AsyncFunctionDef)
+                    ) and sub.name.startswith("test_"):
+                        test_nodes.append((stmt.name, sub))
+
+        for cls_name, fn in test_nodes:
+            start = min(d.lineno for d in fn.decorator_list) if fn.decorator_list else fn.lineno
+            end = fn.end_lineno or fn.lineno
+            raw_code = "\n".join(lines[start - 1 : end])
+            folded_code = _fold_long_parametrize_in_code(lines, fn, start)
+            param_names = _extract_parametrize_names(fn.decorator_list)
+            raw_args = [
+                a.arg
+                for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+                if a.arg not in ("self", "cls")
+            ]
+            fixtures = [a for a in raw_args if a not in param_names]
+
+            score = 0
+            for sym in sym_leaves:
+                if sym in raw_code or sym in fn.name:
+                    score += 6
+                    break
+            if any(fx in _EXEMPLAR_FIXTURE_HINTS for fx in fixtures):
+                score += 2
+            if "CliRunner" in raw_code or "runner.invoke" in raw_code:
+                score += 2
+            n_lines = end - start + 1
+            if 3 <= n_lines <= 35:
+                score += 1
+            elif n_lines > 60:
+                score -= 1
+
+            nid = f"{norm_file}::{cls_name}::{fn.name}" if cls_name else f"{norm_file}::{fn.name}"
+            candidates.append(
+                {
+                    "test_node_id": nid,
+                    "file_path": norm_file,
+                    "start_line": start,
+                    "end_line": end,
+                    "fixtures": fixtures,
+                    "score": score,
+                    "n_lines": n_lines,
+                    "code": folded_code,
+                }
+            )
+        if candidates:
+            # Prefer exemplars from the highest-priority matched file that contains tests.
+            break
+
+    if not candidates:
+        return []
+    candidates.sort(key=lambda c: (-c["score"], c["n_lines"], c["start_line"]))
+
+    selected: list[dict[str, Any]] = []
+    remaining = max(0, max_total_chars)
+    for cand in candidates[:max_exemplars]:
+        if remaining <= 0:
+            break
+        code = cand["code"]
+        if len(code) <= remaining:
+            final_code = code
+        elif not selected:
+            final_code = _truncate_at_line_boundary(code, remaining)
+        else:
+            # Preserve complete-function boundary when a second exemplar doesn't fit.
+            break
+        selected.append(
+            {
+                "test_node_id": cand["test_node_id"],
+                "file_path": cand["file_path"],
+                "start_line": cand["start_line"],
+                "end_line": cand["end_line"],
+                "fixtures": cand["fixtures"],
+                "code": final_code,
+            }
+        )
+        remaining -= len(final_code)
+    return selected
+
+
 def extract_test_exemplars(
     repo_path: Path,
     raw_test_ids: Iterable[str],
@@ -398,6 +635,8 @@ class DiffGuardMCPServer:
             mutation_status = "NO_SOURCE_DIFF"
             semantic_blind_spot_hint = None
 
+        deleted_logic_alerts = detect_deleted_logic_alerts(repo, ctx)
+
         return {
             "diffguard_version": get_diffguard_version(),
             "package_path": _get_package_path(),
@@ -422,6 +661,7 @@ class DiffGuardMCPServer:
             "skipped_equivalent_nodes": skipped_eq,
             "mutation_status": mutation_status,
             "semantic_blind_spot_hint": semantic_blind_spot_hint,
+            "deleted_logic_alerts": deleted_logic_alerts,
             "mutation_checkpoints": [
                 {
                     "mutant_id": gm.mutant.mutant_id,
@@ -557,13 +797,53 @@ class DiffGuardMCPServer:
         else:
             mutation_status = "NO_SOURCE_DIFF"
             semantic_blind_spot_hint = None
-        return {
+        has_actionable_gaps = bool(
+            (ms is not None and ms.survived_mutants)
+            or verdict.uncovered_lines_by_file
+            or verdict.deleted_logic_alerts
+        )
+        test_exemplars: list[dict[str, Any]] = []
+        if has_actionable_gaps:
+            base_lookup_ref = (
+                "HEAD"
+                if (ctx.working_tree or ctx.staged) and ctx.base_ref in ("", "HEAD~1")
+                else (ctx.base_ref or "HEAD")
+            )
+            index_covering_files = await asyncio.to_thread(
+                IndexStore(repo).list_covering_test_files,
+                ctx.file_diffs,
+                base_lookup_ref,
+            )
+            candidate_files = _rank_exemplar_candidate_files(
+                repo,
+                verdict.impact.selected_tests,
+                index_covering_files,
+                recommended_files.values(),
+            )
+            changed_syms = [
+                sym.symbol_name
+                for fd in ctx.file_diffs
+                if not fd.is_test_file
+                for sym in fd.changed_symbols
+            ]
+            test_exemplars = await asyncio.to_thread(
+                build_code_test_exemplars,
+                repo,
+                candidate_files,
+                changed_syms,
+                max_exemplars=2,
+                max_total_chars=1200,
+            )
+
+        payload: dict[str, Any] = {
             "diffguard_version": get_diffguard_version(),
             "package_path": _get_package_path(),
             "gate_status": verdict.status.value,
             "verdict": verdict.status.value,
             "recall_confidence": verdict.recall_confidence,
             "truncated": verdict.truncated,
+            "cov_context_used": verdict.cov_context_used,
+            "cached_killed_total": verdict.cached_killed_total,
             "mutation_status": mutation_status,
             "semantic_blind_spot_hint": semantic_blind_spot_hint,
             "summary_reasons": verdict.summary_reasons,
@@ -572,11 +852,13 @@ class DiffGuardMCPServer:
             "uncovered_lines_by_file": verdict.uncovered_lines_by_file,
             "untracked_non_py_files": verdict.untracked_non_py_files,
             "deletion_audit_warnings": verdict.deletion_audit_warnings,
+            "deleted_logic_alerts": verdict.deleted_logic_alerts,
             "hook_fallback_count": verdict.hook_fallback_count,
             "recommended_test_files": recommended_files,
             "exemplars": await asyncio.to_thread(
                 extract_test_exemplars, repo, verdict.impact.selected_tests
             ),
+            "test_exemplars": test_exemplars,
             "rts": {
                 "selected_count": len(verdict.impact.selected_tests),
                 "total_tests_in_repo": verdict.impact.total_tests_in_repo,
@@ -593,6 +875,7 @@ class DiffGuardMCPServer:
                     "sampled": ms.sampled,
                     "truncated": ms.truncated,
                     "killed": ms.killed,
+                    "cached_killed_total": ms.cached_killed_total,
                     "timeout_killed": ms.timeout_killed,
                     "timeout_count": ms.timeout_count,
                     "survived": ms.survived,
@@ -644,6 +927,9 @@ class DiffGuardMCPServer:
                 for b in verdict.suspected_bugs
             ],
         }
+        if test_exemplars:
+            payload["test_exemplars_note"] = TEST_EXEMPLARS_NOTE
+        return payload
 
     def _tool_index_repo(self, args: dict[str, Any]) -> dict[str, Any]:
         repo = self._resolve_repo(args)

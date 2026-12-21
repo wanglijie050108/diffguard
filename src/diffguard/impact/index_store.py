@@ -11,11 +11,13 @@ Concurrency invariant: ONLY the main orchestrator process opens/writes `index.db
 Mutant worker subprocesses NEVER touch this database.
 """
 
+import ast
 import difflib
 import hashlib
 import sqlite3
 import subprocess
 import time
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -73,6 +75,17 @@ CREATE TABLE IF NOT EXISTS call_graph_files (
     imports_json TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mutant_kill_cache (
+    source_file_sha256 TEXT NOT NULL,
+    mutant_key TEXT NOT NULL,
+    killing_test_nodeid TEXT NOT NULL,
+    killing_test_func_sha256 TEXT NOT NULL,
+    test_file_non_test_sha256 TEXT NOT NULL,
+    diffguard_version TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (source_file_sha256, mutant_key, diffguard_version)
+);
 """
 
 
@@ -87,6 +100,172 @@ def file_sha256(path: Path) -> tuple[str, bytes] | None:
         return None
     data = path.read_bytes()
     return sha256_bytes(data), data
+
+
+def build_mutant_cache_key(
+    file_path: str,
+    line_no: int,
+    end_line: int | None,
+    operator_name: str,
+    original_code: str,
+    mutated_code: str,
+) -> str:
+    """Build a stable SHA-256 key identifying a mutant transformation."""
+    norm_fp = normalize_repo_path(file_path)
+    end_ln = end_line if end_line is not None else line_no
+    payload = "\x1f".join(
+        [norm_fp, str(line_no), str(end_ln), operator_name, original_code, mutated_code]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _strip_param_suffix(part: str) -> str:
+    return part.split("[", 1)[0].strip()
+
+
+def resolve_killing_test_location(
+    repo_path: Path,
+    killing_test: str,
+) -> tuple[str, str | None, str | None] | None:
+    """Resolve pytest path-style or JUnit dotted `killing_test` to `(rel_file, cls, func)`."""
+    raw = str(killing_test or "").strip()
+    if not raw or raw.startswith("<"):
+        return None
+    resolved_root = repo_path.resolve()
+    parts = raw.split("::")
+    head = parts[0].strip()
+    if not head:
+        return None
+
+    rel_file: str | None = None
+    class_name: str | None = None
+    func_name: str | None = None
+
+    if head.endswith(".py"):
+        cand = normalize_repo_path(head)
+        if (resolved_root / cand).is_file():
+            rel_file = cand
+            qual = [_strip_param_suffix(p) for p in parts[1:] if p.strip()]
+            if len(qual) >= 2:
+                class_name = qual[-2]
+                func_name = qual[-1]
+            elif len(qual) == 1:
+                func_name = qual[0]
+    else:
+        # Handle JUnit XML dotted classname style: `tests.test_x` or `tests.test_x.TestCls`
+        segs = [s for s in head.split(".") if s]
+        if segs:
+            cand_mod = normalize_repo_path("/".join(segs) + ".py")
+            if (resolved_root / cand_mod).is_file():
+                rel_file = cand_mod
+            elif len(segs) >= 2:
+                cand_cls_mod = normalize_repo_path("/".join(segs[:-1]) + ".py")
+                if (resolved_root / cand_cls_mod).is_file():
+                    rel_file = cand_cls_mod
+                    class_name = segs[-1]
+        if rel_file is not None:
+            qual = [_strip_param_suffix(p) for p in parts[1:] if p.strip()]
+            if len(qual) >= 2:
+                class_name = qual[-2]
+                func_name = qual[-1]
+            elif len(qual) == 1:
+                func_name = qual[0]
+
+    if rel_file is None:
+        return None
+    return rel_file, class_name, func_name
+
+
+def _is_test_func_node(node: ast.stmt) -> bool:
+    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+        "test_"
+    )
+
+
+def _compute_file_ast_cache_parts(
+    source_bytes: bytes,
+    rel_file: str,
+) -> tuple[str, dict[tuple[str | None, str], str]] | None:
+    """Return `(non_test_sha256, {(class_name, func_name): func_sha256})` for a test module."""
+    try:
+        tree = ast.parse(source_bytes.decode("utf-8", errors="replace"), filename=rel_file)
+    except SyntaxError:
+        return None
+
+    non_test_parts: list[str] = []
+    func_hashes: dict[tuple[str | None, str], str] = {}
+
+    for stmt in tree.body:
+        if _is_test_func_node(stmt):
+            assert isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            func_hashes[(None, stmt.name)] = sha256_bytes(
+                ast.dump(stmt, include_attributes=False).encode("utf-8")
+            )
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            non_test_body: list[ast.stmt] = []
+            for sub in stmt.body:
+                if _is_test_func_node(sub):
+                    assert isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    func_hashes[(stmt.name, sub.name)] = sha256_bytes(
+                        ast.dump(sub, include_attributes=False).encode("utf-8")
+                    )
+                else:
+                    non_test_body.append(sub)
+            skeleton = ast.ClassDef(
+                name=stmt.name,
+                bases=stmt.bases,
+                keywords=stmt.keywords,
+                body=non_test_body or [ast.Pass()],
+                decorator_list=stmt.decorator_list,
+                type_params=getattr(stmt, "type_params", []),
+            )
+            non_test_parts.append(ast.dump(skeleton, include_attributes=False))
+            continue
+        non_test_parts.append(ast.dump(stmt, include_attributes=False))
+
+    non_test_sha = sha256_bytes("\x00".join(non_test_parts).encode("utf-8"))
+    return non_test_sha, func_hashes
+
+
+def compute_test_cache_fingerprints(
+    repo_path: Path,
+    killing_test: str,
+    *,
+    _file_cache: dict[str, tuple[str, tuple[str, dict[tuple[str | None, str], str]] | None]]
+    | None = None,
+) -> tuple[str, str, str] | None:
+    """Return `(canonical_nodeid, func_sha256, non_test_sha256)` with conservative file fallback."""
+    loc = resolve_killing_test_location(repo_path, killing_test)
+    if loc is None:
+        return None
+    rel_file, class_name, func_name = loc
+
+    cached = _file_cache.get(rel_file) if _file_cache is not None else None
+    if cached is None:
+        info = file_sha256(repo_path / rel_file)
+        if info is None:
+            return None
+        whole_sha, raw_bytes = info
+        ast_parts = _compute_file_ast_cache_parts(raw_bytes, rel_file)
+        cached = (whole_sha, ast_parts)
+        if _file_cache is not None:
+            _file_cache[rel_file] = cached
+
+    whole_sha, ast_parts = cached
+    if func_name is not None and ast_parts is not None:
+        non_test_sha, func_hashes = ast_parts
+        func_sha = func_hashes.get((class_name, func_name))
+        if func_sha is not None:
+            canonical = (
+                f"{rel_file}::{class_name}::{func_name}"
+                if class_name is not None
+                else f"{rel_file}::{func_name}"
+            )
+            return canonical, func_sha, non_test_sha
+
+    # Conservative fallback: any byte change anywhere in the file invalidates this entry.
+    return rel_file, whole_sha, whole_sha
 
 
 def is_working_tree_clean(repo_path: Path) -> bool:
@@ -240,9 +419,11 @@ class IndexStore:
         dirty_snaps: list[tuple[str, str, bytes, float]] = []
         seen_dirty: set[str] = set()
 
+        has_dynamic_contexts = False
         if norm_target_lines is None or norm_target_lines:
             cov_data = CoverageData(basename=str(cov_file))
             cov_data.read()
+            has_dynamic_contexts = any(str(c).strip() for c in cov_data.measured_contexts())
 
             for measured_file in cov_data.measured_files():
                 rel_path = normalize_repo_path(measured_file, self.repo_path)
@@ -284,6 +465,9 @@ class IndexStore:
                         seen_dirty.add(rel_path)
                         dirty_snaps.append((rel_path, blob_sha, raw_bytes, now))
 
+        if rows_to_insert:
+            has_dynamic_contexts = True
+
         test_state_rows: list[tuple[str, str, float]] = []
         for tf in sorted(norm_updated_tests):
             info = file_sha256(self.repo_path / tf)
@@ -292,30 +476,31 @@ class IndexStore:
 
         conn = self._connect()
         try:
-            # Replace stale rows for updated test files without erasing `H_base` rows of dirty
-            # source files during non-baseline runs.
-            if is_clean_baseline:
-                for tf in sorted(norm_updated_tests):
-                    conn.execute("DELETE FROM file_coverage WHERE test_file = ?", (tf,))
-            else:
-                curr_sha_cache: dict[str, str | None] = {}
-                for tf in sorted(norm_updated_tests):
-                    existing_pairs = conn.execute(
-                        "SELECT DISTINCT rel_path, blob_sha256 FROM file_coverage "
-                        "WHERE test_file = ?",
-                        (tf,),
-                    ).fetchall()
-                    for raw_rel, raw_sha in existing_pairs:
-                        rel_key = str(raw_rel)
-                        if rel_key not in curr_sha_cache:
-                            disk_info = file_sha256(self.repo_path / rel_key)
-                            curr_sha_cache[rel_key] = disk_info[0] if disk_info else None
-                        if curr_sha_cache[rel_key] == str(raw_sha):
-                            conn.execute(
-                                "DELETE FROM file_coverage "
-                                "WHERE test_file = ? AND rel_path = ? AND blob_sha256 = ?",
-                                (tf, rel_key, str(raw_sha)),
-                            )
+            # Replace stale rows for updated test files ONLY when this coverage file actually
+            # carried dynamic per-test contexts; never wipe valid mappings on cov_context=False.
+            if has_dynamic_contexts:
+                if is_clean_baseline:
+                    for tf in sorted(norm_updated_tests):
+                        conn.execute("DELETE FROM file_coverage WHERE test_file = ?", (tf,))
+                else:
+                    curr_sha_cache: dict[str, str | None] = {}
+                    for tf in sorted(norm_updated_tests):
+                        existing_pairs = conn.execute(
+                            "SELECT DISTINCT rel_path, blob_sha256 FROM file_coverage "
+                            "WHERE test_file = ?",
+                            (tf,),
+                        ).fetchall()
+                        for raw_rel, raw_sha in existing_pairs:
+                            rel_key = str(raw_rel)
+                            if rel_key not in curr_sha_cache:
+                                disk_info = file_sha256(self.repo_path / rel_key)
+                                curr_sha_cache[rel_key] = disk_info[0] if disk_info else None
+                            if curr_sha_cache[rel_key] == str(raw_sha):
+                                conn.execute(
+                                    "DELETE FROM file_coverage "
+                                    "WHERE test_file = ? AND rel_path = ? AND blob_sha256 = ?",
+                                    (tf, rel_key, str(raw_sha)),
+                                )
             if rows_to_insert:
                 conn.executemany(
                     "INSERT OR REPLACE INTO file_coverage "
@@ -445,6 +630,102 @@ class IndexStore:
         try:
             rows = conn.execute("SELECT test_nodeid, duration_ms FROM test_metrics").fetchall()
             return {str(nid): int(ms) for nid, ms in rows}
+        finally:
+            conn.close()
+
+    def count_test_metrics_for_files(self, test_files: Iterable[str]) -> int:
+        """Count distinct historical `test_metrics` nodeids belonging to `test_files`."""
+        norm_files = sorted({normalize_repo_path(tf) for tf in test_files if tf})
+        if not norm_files:
+            return 0
+        conn = self._connect()
+        try:
+            matched: set[str] = set()
+            for tf in norm_files:
+                rows = conn.execute(
+                    "SELECT test_nodeid FROM test_metrics WHERE test_nodeid LIKE ?",
+                    (f"{tf}::%",),
+                ).fetchall()
+                for (nid,) in rows:
+                    matched.add(str(nid))
+            return len(matched)
+        finally:
+            conn.close()
+
+    def list_covering_test_files(
+        self,
+        file_diffs: Iterable[FileDiff],
+        base_ref: str = "HEAD",
+    ) -> list[str]:
+        """Return existing test files covering changed source files, ordered by hit frequency."""
+        counts: Counter[str] = Counter()
+        for fd in file_diffs:
+            if fd.is_test_file or not fd.file_path.endswith(".py"):
+                continue
+            cov_map = self.lookup_file_coverage(fd, base_ref=base_ref)
+            for tids in cov_map.values():
+                for tid in tids:
+                    tf = normalize_repo_path(tid.split("::", 1)[0])
+                    if (self.repo_path / tf).is_file():
+                        counts[tf] += 1
+        return [tf for tf, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+
+    def lookup_cached_killed_mutants(
+        self,
+        source_file_sha256: str,
+        mutant_keys: Iterable[str],
+        diffguard_version: str,
+    ) -> dict[str, str]:
+        """Return `{mutant_key: killing_test_nodeid}` for still-valid cached KILLED entries."""
+        keys = sorted({str(k) for k in mutant_keys if k})
+        if not source_file_sha256 or not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT mutant_key, killing_test_nodeid, killing_test_func_sha256, "
+                "test_file_non_test_sha256 FROM mutant_kill_cache "
+                f"WHERE source_file_sha256 = ? AND diffguard_version = ? "
+                f"AND mutant_key IN ({placeholders})",
+                (source_file_sha256, diffguard_version, *keys),
+            ).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return {}
+
+        file_cache: dict[str, tuple[str, tuple[str, dict[tuple[str | None, str], str]] | None]] = {}
+        hits: dict[str, str] = {}
+        for m_key, k_nid, stored_func_sha, stored_non_test_sha in rows:
+            fp = compute_test_cache_fingerprints(self.repo_path, str(k_nid), _file_cache=file_cache)
+            if fp is None:
+                continue
+            _canon_nid, curr_func_sha, curr_non_test_sha = fp
+            if curr_func_sha == str(stored_func_sha) and curr_non_test_sha == str(
+                stored_non_test_sha
+            ):
+                hits[str(m_key)] = str(k_nid)
+        return hits
+
+    def upsert_mutant_kill_cache(
+        self,
+        entries: list[tuple[str, str, str, str, str, str]],
+    ) -> None:
+        """Persist verified KILLED entries `(src_sha, mut_key, nid, func_sha, nt_sha, ver)`."""
+        if not entries:
+            return
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO mutant_kill_cache "
+                "(source_file_sha256, mutant_key, killing_test_nodeid, "
+                "killing_test_func_sha256, test_file_non_test_sha256, "
+                "diffguard_version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(*entry, now) for entry in entries],
+            )
+            conn.commit()
         finally:
             conn.close()
 

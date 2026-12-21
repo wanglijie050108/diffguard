@@ -18,7 +18,11 @@ from benchmarks.analyze_v2_results import (  # noqa: E402
     exact_mcnemar_test,
     percentile,
 )
-from benchmarks.run_v2_benchmark import _build_schedule, _run_single  # noqa: E402
+from benchmarks.run_v2_benchmark import (  # noqa: E402
+    _build_arm_b_cov_cmd,
+    _build_schedule,
+    _run_single,
+)
 
 
 def test_exact_mcnemar_all_agree() -> None:
@@ -162,6 +166,20 @@ def test_dry_run_harness_arms_abc_private(tmp_path: Path) -> None:
         assert rec["bug_caught"] is False  # baseline test_app.py does not catch threshold bug
         assert rec["buggy_exit_code"] == 0
         assert rec["diagnostics_preview"]
+        assert isinstance(rec["turn_logs"], list) and len(rec["turn_logs"]) == 1
+        tlog = rec["turn_logs"][0]
+        for key in (
+            "turn",
+            "pytest_rc",
+            "rolled_back",
+            "rollback_reason_preview",
+            "tool_elapsed_sec",
+            "cov_context_used",
+            "cached_killed_total",
+            "exemplars_chars",
+            "deleted_logic_alerts_count",
+        ):
+            assert key in tlog
         if arm == "B":
             assert "DIFF_COVERAGE_GAPS" in rec["diagnostics_preview"]
         if arm == "C":
@@ -169,6 +187,42 @@ def test_dry_run_harness_arms_abc_private(tmp_path: Path) -> None:
             assert "KILL_HINT:" in rec["diagnostics_preview"]
             assert "DIFFGUARD_STATUS: None" not in rec["diagnostics_preview"]
             assert "TARGET_TEST_FILES: {}" not in rec["diagnostics_preview"]
+
+
+def test_build_arm_b_cov_cmd_includes_fail_under_zero(tmp_path: Path) -> None:
+    task = {
+        "src_dir": "src/pkg",
+        "pytest_extra_args": ["-W", "ignore"],
+        "target_test_files": ["tests/test_sample.py"],
+    }
+    cmd = _build_arm_b_cov_cmd(task, tmp_path / "tmp", tmp_path / "cov.json")
+    assert "--cov=src/pkg" in cmd
+    assert "--cov-branch" in cmd
+    assert "--cov-fail-under=0" in cmd
+    assert "tests/test_sample.py" in cmd
+
+
+def test_aggregate_runs_compatible_with_turn_logs(tmp_path: Path) -> None:
+    from benchmarks.analyze_v2_results import write_outputs
+
+    runs = [
+        {
+            "task_id": "t1",
+            "kind": "oss",
+            "repo": "r",
+            "arm": "B",
+            "rep": 1,
+            "bug_caught": True,
+            "fixed_passed": True,
+            "elapsed_sec": 2.0,
+            "total_tokens": 200,
+            "cost_usd": 0.01,
+            "turn_logs": [{"turn": 1, "pytest_rc": 0, "rolled_back": False}],
+        }
+    ]
+    summary = write_outputs(runs, tmp_path / "summary.json", tmp_path / "results.csv")
+    assert summary["total_runs"] == 1
+    assert (tmp_path / "results.csv").is_file()
 
 
 def test_tasks_manifest_loads_if_present() -> None:

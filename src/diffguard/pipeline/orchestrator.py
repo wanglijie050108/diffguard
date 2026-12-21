@@ -1,5 +1,6 @@
 """End-to-end deterministic DiffGuard verification pipeline orchestrator."""
 
+import ast
 import hashlib
 import logging
 import subprocess
@@ -8,16 +9,24 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
 
+from diffguard import get_diffguard_version
 from diffguard.config import DiffGuardConfig
 from diffguard.diff_engine.context import DiffContext
+from diffguard.diff_engine.deleted_logic import detect_deleted_logic_alerts
 from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.impact.coverage_map import CoverageMapIndex
-from diffguard.impact.index_store import IndexStore, file_sha256, is_working_tree_clean
+from diffguard.impact.index_store import (
+    IndexStore,
+    build_mutant_cache_key,
+    compute_test_cache_fingerprints,
+    file_sha256,
+    is_working_tree_clean,
+)
 from diffguard.impact.selector import ImpactSelector
 from diffguard.models.diff import ChangeType
 from diffguard.models.execution import FailureCategory, FailureDiagnosis
 from diffguard.models.graph import ImpactResult, SelectionReason
-from diffguard.models.mutation import MutationSummary
+from diffguard.models.mutation import MutantStatus, MutationSummary
 from diffguard.models.pipeline import GateVerdict, RunConfig
 from diffguard.mutation.generator import MutantGenerator, select_stratified_mutants
 from diffguard.mutation.runner import MutantRunner
@@ -33,10 +42,132 @@ from diffguard.utils import normalize_repo_path
 logger = logging.getLogger(__name__)
 
 
+_COLD_COV_CONTEXT_MAX_LINES = 1000
+_COLD_COV_CONTEXT_MAX_TEST_FUNCS = 60
+_COLD_COV_CONTEXT_MAX_PARAM_CASES = 120
+_COLD_COV_CONTEXT_MAX_HIST_TESTS = 200
+
+
 def _is_runnable_test_file(rel_path: str) -> bool:
     """Return True iff `rel_path` is a runnable pytest module (`test_*.py` / `*_test.py`)."""
     name = Path(normalize_repo_path(rel_path)).name
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def _extract_diff_test_nodeids(repo_path: Path, ctx: DiffContext) -> list[str]:
+    """Extract deduplicated added/modified test function/method nodeids from `ctx`."""
+    nodeids: list[str] = []
+    seen: set[str] = set()
+    for fd in ctx.file_diffs:
+        if (
+            not fd.is_test_file
+            or fd.change_type == ChangeType.DELETED
+            or not fd.added_lines
+            or not _is_runnable_test_file(fd.file_path)
+        ):
+            continue
+        norm_path = normalize_repo_path(fd.file_path)
+        abs_path = repo_path / norm_path
+        if not abs_path.is_file():
+            continue
+        try:
+            tree = ast.parse(
+                abs_path.read_text(encoding="utf-8", errors="replace"),
+                filename=norm_path,
+            )
+        except (OSError, SyntaxError):
+            continue
+
+        added_set = set(fd.added_lines)
+
+        def _overlaps(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+            start = (
+                min(d.lineno for d in node.decorator_list) if node.decorator_list else node.lineno
+            )
+            end = node.end_lineno or node.lineno
+            return any(start <= ln <= end for ln in added_set)
+
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith(
+                "test_"
+            ):
+                if _overlaps(stmt):
+                    nid = f"{norm_path}::{stmt.name}"
+                    if nid not in seen:
+                        seen.add(nid)
+                        nodeids.append(nid)
+            elif isinstance(stmt, ast.ClassDef):
+                for sub in stmt.body:
+                    if (
+                        isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and sub.name.startswith("test_")
+                        and _overlaps(sub)
+                    ):
+                        nid = f"{norm_path}::{stmt.name}::{sub.name}"
+                        if nid not in seen:
+                            seen.add(nid)
+                            nodeids.append(nid)
+    return nodeids
+
+
+def _count_parametrize_cases_on_func(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    total = 0
+    for dec in node.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        func_name = ""
+        if isinstance(dec.func, ast.Attribute):
+            func_name = dec.func.attr
+        elif isinstance(dec.func, ast.Name):
+            func_name = dec.func.id
+        if func_name != "parametrize":
+            continue
+        argvals: ast.expr | None = None
+        if len(dec.args) >= 2:
+            argvals = dec.args[1]
+        else:
+            for kw in dec.keywords:
+                if kw.arg == "argvalues":
+                    argvals = kw.value
+                    break
+        if isinstance(argvals, (ast.List, ast.Tuple, ast.Set)):
+            total += len(argvals.elts)
+        else:
+            total += 10
+    return total
+
+
+def _estimate_test_targets_scale(
+    repo_path: Path,
+    whole_file_targets: list[str],
+    index_store: IndexStore,
+) -> tuple[int, int, int, int]:
+    """Return `(total_lines, test_func_count, parametrize_cases_est, historical_test_count)`."""
+    total_lines = 0
+    test_func_count = 0
+    parametrize_cases = 0
+    for rel in whole_file_targets:
+        norm = normalize_repo_path(rel)
+        abs_path = repo_path / norm
+        if not abs_path.is_file():
+            continue
+        try:
+            text = abs_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        total_lines += len(text.splitlines())
+        try:
+            tree = ast.parse(text, filename=norm)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                "test_"
+            ):
+                test_func_count += 1
+                parametrize_cases += _count_parametrize_cases_on_func(node)
+    historical_count = index_store.count_test_metrics_for_files(whole_file_targets)
+    return total_lines, test_func_count, parametrize_cases, historical_count
 
 
 def _compute_source_diff_hash(repo_path: Path, ctx: DiffContext) -> str:
@@ -290,6 +421,7 @@ class PipelineOrchestrator:
         )
 
         # 2.1 On-Demand local coverage (MCP default): never silently fall back to full repo.
+        has_cached_source_cov = False
         has_source_py_changes = any(
             not fd.is_test_file
             and fd.change_type != ChangeType.DELETED
@@ -297,7 +429,7 @@ class PipelineOrchestrator:
             for fd in file_diffs
         )
         if run_config.on_demand_coverage and (impact.fallback_full_run or coverage_index is None):
-            od_targets, od_reasons, _ = _select_on_demand_targets(
+            od_targets, od_reasons, has_cached_source_cov = _select_on_demand_targets(
                 repo_path=repo_path,
                 ctx=ctx,
                 call_graph=call_graph,
@@ -381,6 +513,10 @@ class PipelineOrchestrator:
         suspected_bugs: list[FailureDiagnosis] = []
         mutation_summary: MutationSummary | None = None
         baseline_passed = True
+        baseline_exit_code: int | None = None
+        cov_context_used: bool | None = None
+        cached_killed_total = 0
+        deleted_logic_alerts = detect_deleted_logic_alerts(repo_path, ctx)
         evaluator = GateEvaluator(config=effective_config)
         executed_tests_count = 0
         hook_fallback_count = 0
@@ -454,8 +590,31 @@ class PipelineOrchestrator:
                 if impact.recall_confidence == "ON_DEMAND_LOCAL" and baseline_targets:
                     whole_file_targets = [t for t in baseline_targets if "::" not in t]
                     rem_budget = (deadline - time.monotonic()) if deadline is not None else None
-                    if len(whole_file_targets) >= 2 or (
-                        rem_budget is not None and rem_budget < 18.0
+                    warm_source_cov = has_cached_source_cov
+                    if not warm_source_cov:
+                        warm_source_cov = any(
+                            bool(index_store.lookup_file_coverage(fd, base_ref=base_lookup_ref))
+                            for fd in file_diffs
+                            if not fd.is_test_file
+                            and fd.change_type != ChangeType.DELETED
+                            and fd.file_path.endswith(".py")
+                        )
+                    cold_large_target = False
+                    if whole_file_targets and not warm_source_cov:
+                        total_lines, test_funcs, param_cases, hist_tests = (
+                            _estimate_test_targets_scale(repo_path, whole_file_targets, index_store)
+                        )
+                        cold_large_target = (
+                            total_lines >= _COLD_COV_CONTEXT_MAX_LINES
+                            or test_funcs >= _COLD_COV_CONTEXT_MAX_TEST_FUNCS
+                            or param_cases >= _COLD_COV_CONTEXT_MAX_PARAM_CASES
+                            or hist_tests >= _COLD_COV_CONTEXT_MAX_HIST_TESTS
+                        )
+                    if (
+                        len(whole_file_targets) >= 2
+                        or (rem_budget is not None and rem_budget < 18.0)
+                        or warm_source_cov
+                        or cold_large_target
                     ):
                         use_cov_context = False
                     if rem_budget is not None:
@@ -493,6 +652,8 @@ class PipelineOrchestrator:
                         cov_context=False,
                         timeout_sec=retry_timeout,
                     )
+                cov_context_used = bool(use_cov_context)
+                baseline_exit_code = int(baseline_out.result.exit_code)
                 if baseline_out.test_durations_ms:
                     index_store.upsert_test_durations_ms(baseline_out.test_durations_ms)
                 executed_tests_count = max(
@@ -632,6 +793,40 @@ class PipelineOrchestrator:
                             }
                         )
                 stored_durations = index_store.get_test_durations_ms()
+                priority_test_nodeids = _extract_diff_test_nodeids(repo_path, ctx)
+
+                # Cross-turn KILLED cache lookup (ONLY when baseline pytest returned rc == 0).
+                dg_version = get_diffguard_version()
+                source_sha_by_file: dict[str, str] = {}
+                cached_killed_by_key: dict[str, str] = {}
+                if baseline_exit_code == 0:
+                    keys_by_src_sha: dict[str, list[str]] = {}
+                    for item in mutants:
+                        norm_fp = normalize_repo_path(item.mutant.file_path)
+                        if norm_fp not in source_sha_by_file:
+                            info = file_sha256(repo_path / norm_fp)
+                            if info is not None:
+                                source_sha_by_file[norm_fp] = info[0]
+                        src_sha = source_sha_by_file.get(norm_fp)
+                        if not src_sha:
+                            continue
+                        m_key = build_mutant_cache_key(
+                            item.mutant.file_path,
+                            item.mutant.line_no,
+                            item.mutant.end_line,
+                            item.mutant.operator_name,
+                            item.mutant.original_code,
+                            item.mutant.mutated_code,
+                        )
+                        keys_by_src_sha.setdefault(src_sha, []).append(m_key)
+                    for src_sha, m_keys in keys_by_src_sha.items():
+                        cached_killed_by_key.update(
+                            index_store.lookup_cached_killed_mutants(
+                                source_file_sha256=src_sha,
+                                mutant_keys=m_keys,
+                                diffguard_version=dg_version,
+                            )
+                        )
 
                 remaining_budget: float | None = None
                 if deadline is not None:
@@ -654,8 +849,50 @@ class PipelineOrchestrator:
                         test_durations_ms=stored_durations,
                         time_budget_sec=remaining_budget,
                         progress_callback=progress_callback,
+                        priority_test_nodeids=priority_test_nodeids,
+                        cached_killed_by_key=cached_killed_by_key,
                     )
                     truncated = bool(mutation_summary.truncated)
+                    cached_killed_total = int(mutation_summary.cached_killed_total)
+
+                    # Persist newly killed (non-cached) mutants ONLY when baseline rc == 0.
+                    if baseline_exit_code == 0 and mutation_summary.killed > cached_killed_total:
+                        newly_killed = getattr(mutant_runner, "_last_newly_killed", None) or []
+                        if newly_killed:
+                            fp_cache: dict[
+                                str,
+                                tuple[
+                                    str,
+                                    tuple[str, dict[tuple[str | None, str], str]] | None,
+                                ],
+                            ] = {}
+                            cache_entries: list[tuple[str, str, str, str, str, str]] = []
+                            for km in newly_killed:
+                                if km.status != MutantStatus.KILLED or not km.killing_test:
+                                    continue
+                                norm_fp = normalize_repo_path(km.file_path)
+                                src_sha = source_sha_by_file.get(norm_fp)
+                                if not src_sha:
+                                    continue
+                                test_fp = compute_test_cache_fingerprints(
+                                    repo_path, km.killing_test, _file_cache=fp_cache
+                                )
+                                if test_fp is None:
+                                    continue
+                                canon_nid, func_sha, non_test_sha = test_fp
+                                m_key = build_mutant_cache_key(
+                                    km.file_path,
+                                    km.line_no,
+                                    km.end_line,
+                                    km.operator_name,
+                                    km.original_code,
+                                    km.mutated_code,
+                                )
+                                cache_entries.append(
+                                    (src_sha, m_key, canon_nid, func_sha, non_test_sha, dg_version)
+                                )
+                            if cache_entries:
+                                index_store.upsert_mutant_kill_cache(cache_entries)
 
             hook_fallback_count = max(
                 int(getattr(sandbox, "hook_fallback_count", 0) or 0),
@@ -688,6 +925,9 @@ class PipelineOrchestrator:
             uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
             untracked_non_py_files=untracked_non_py_files,
             deletion_audit_warnings=deletion_audit_warnings,
+            deleted_logic_alerts=deleted_logic_alerts,
+            cov_context_used=cov_context_used,
+            cached_killed_total=cached_killed_total,
             hook_fallback_count=hook_fallback_count,
             mutation_summary=mutation_summary,
             suspected_bugs=suspected_bugs,
