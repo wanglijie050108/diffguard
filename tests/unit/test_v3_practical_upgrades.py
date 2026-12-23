@@ -1107,9 +1107,17 @@ async def test_mcp_exposes_version_package_path_and_no_applicable_mutants_signal
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-m", "base")
 
-    # Kwargs-only diff: 0 AST mutation candidates.
+    # Kwargs-only diff: 0 AST mutation candidates, with test updated for new kwargs behavior.
     (tmp_path / "src" / "fmt.py").write_text(
         "def render(fn, x):\n    fn(\n        x,\n        word_wrap=True,\n    )\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_fmt.py").write_text(
+        "from src.fmt import render\n"
+        "def test_render():\n"
+        "    seen = []\n"
+        "    render(lambda v, **kw: seen.append((v, kw)), 1)\n"
+        "    assert seen == [(1, {'word_wrap': True})]\n",
         encoding="utf-8",
     )
 

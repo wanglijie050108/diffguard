@@ -299,7 +299,7 @@ async def _run_fast_single_session(
             "truncation_reason": (
                 "TIME_BUDGET_TRUNCATED: time budget expired before fast-path execution could run."
             ),
-            "baseline_passed": True,
+            "baseline_passed": False,
             "suspected_bugs": [],
             "executed_tests_count": 0,
             "inc_cov": IncrementalCoverageResult(line_coverage=None, branch_coverage=None),
@@ -383,7 +383,7 @@ async def _run_fast_single_session(
                     "truncation_reason": (
                         "TIME_BUDGET_TRUNCATED: fast-path worker exceeded remaining time budget."
                     ),
-                    "baseline_passed": True,
+                    "baseline_passed": False,
                     "suspected_bugs": [],
                     "executed_tests_count": 0,
                     "inc_cov": IncrementalCoverageResult(line_coverage=None, branch_coverage=None),
@@ -455,8 +455,8 @@ async def _run_fast_single_session(
         if baseline_passed:
             fallback_queue.extend(entry.generated for entry in schemata_plan.entries)
         else:
-            # Mirror standard orchestrator behavior: run fallback_mutants only if baseline ran.
-            fallback_queue = list(mutants)
+            # Skip all fallback mutation runs when baseline already failed.
+            fallback_queue = []
     else:
         for mr in raw_res.get("mutant_results") or ():
             m_idx = int(mr["index"])
@@ -571,7 +571,7 @@ async def _run_fast_single_session(
                     }
 
     mutation_summary: MutationSummary | None = None
-    if mutants:
+    if mutants and baseline_passed:
         mutation_summary = _aggregate_summary(
             evaluated_mutants,
             eff_candidates=total_candidates,
@@ -966,6 +966,7 @@ class PipelineOrchestrator:
                 run_id=run_id,
                 status=gate_status,
                 impact=empty_impact,
+                baseline_passed=False,
                 recall_confidence=empty_impact.recall_confidence,
                 truncated=True,
                 incremental_line_coverage=None,
@@ -1042,7 +1043,11 @@ class PipelineOrchestrator:
                 fast_bugs: list[FailureDiagnosis] = fast_res["suspected_bugs"]
                 fast_truncated = bool(fast_res["truncated"])
                 fast_status, fast_reasons = evaluator.evaluate(
-                    baseline_passed=bool(fast_res["baseline_passed"]),
+                    baseline_passed=(
+                        True
+                        if (fast_truncated and not fast_bugs)
+                        else bool(fast_res["baseline_passed"])
+                    ),
                     incremental_line_coverage=fast_inc_cov.line_coverage,
                     incremental_branch_coverage=fast_inc_cov.branch_coverage,
                     mutation_summary=fast_mut_summary,
@@ -1069,6 +1074,7 @@ class PipelineOrchestrator:
                     run_id=run_id,
                     status=fast_status,
                     impact=fast_impact,
+                    baseline_passed=bool(fast_res["baseline_passed"]),
                     recall_confidence="ON_DEMAND_LOCAL",
                     execution_scope="FAST_ADDED_NODEIDS",
                     unrun_scope_note=unrun_note,
@@ -1283,6 +1289,7 @@ class PipelineOrchestrator:
         suspected_bugs: list[FailureDiagnosis] = []
         mutation_summary: MutationSummary | None = None
         baseline_passed = True
+        verdict_baseline_passed = True
         cov_context_used: bool | None = None
         cached_killed_total = 0
         deleted_logic_alerts = detect_deleted_logic_alerts(repo_path, ctx)
@@ -1458,6 +1465,7 @@ class PipelineOrchestrator:
                     )
                     if budget_expired_in_baseline:
                         truncated = True
+                        verdict_baseline_passed = False
                         truncation_reason = (
                             "TIME_BUDGET_TRUNCATED: baseline test execution exceeded remaining "
                             "time budget before completing."
@@ -1474,6 +1482,7 @@ class PipelineOrchestrator:
                             and baseline_out.result.exit_code != 5
                         ):
                             baseline_passed = False
+                            verdict_baseline_passed = False
                             for fail in baseline_out.raw_failures:
                                 suspected_bugs.append(
                                     FailureDiagnosis(
@@ -1564,7 +1573,7 @@ class PipelineOrchestrator:
                     "TIME_BUDGET_TRUNCATED: time budget expired before mutation testing could run."
                 )
 
-            if not truncated:
+            if not truncated and baseline_passed:
                 generator = MutantGenerator(include_v15=effective_config.mutation_include_v15)
                 all_mutants, skipped_eq = generator.generate_for_diffs(repo_path, file_diffs)
                 total_candidates = len(all_mutants)
@@ -1672,6 +1681,7 @@ class PipelineOrchestrator:
             run_id=run_id,
             status=gate_status,
             impact=impact,
+            baseline_passed=verdict_baseline_passed,
             recall_confidence=impact.recall_confidence,
             execution_scope=(
                 "FAST_ADDED_NODEIDS"

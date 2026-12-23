@@ -43,6 +43,7 @@ class GateVerdict(BaseModel):
     run_id: str
     status: GateStatus
     impact: ImpactResult
+    baseline_passed: bool = True
     recall_confidence: str = "HIGH_DYNAMIC"
     execution_scope: Literal["FAST_ADDED_NODEIDS", "ON_DEMAND_LOCAL", "FULL"] = "FULL"
     unrun_scope_note: str | None = None

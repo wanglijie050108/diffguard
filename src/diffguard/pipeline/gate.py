@@ -169,6 +169,7 @@ class GateEvaluator:
 
         if (
             mutation_summary is None
+            and baseline_passed
             and not truncated
             and any(p.endswith(".py") for p in (changed_files or []))
         ):

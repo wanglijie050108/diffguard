@@ -452,3 +452,101 @@ def test_revert_commit_test_assets_reverts_all_modified_and_added_assets(tmp_pat
     status_tests = _git(tmp_path, "status", "--porcelain", "--", "tests/")
     assert status_tests == ""
     assert (tmp_path / "src" / "app.py").read_text(encoding="utf-8") == "def f(): return 2\n"
+
+
+@pytest.mark.asyncio
+async def test_baseline_failure_skips_fallback_mutants_and_sets_skipped_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both fast path and standard path must skip mutation testing when baseline fails."""
+    from diffguard.mutation.runner import MutantRunner
+
+    _init_repo(
+        tmp_path,
+        {
+            "src/app.py": "def classify(x: int) -> bool:\n    return x > 0\n",
+            "tests/test_app.py": (
+                "from app import classify\n\ndef test_ok() -> None:\n    assert classify(1)\n"
+            ),
+        },
+    )
+    (tmp_path / "src" / "app.py").write_text(
+        "def classify(x: int) -> bool:\n    return x > 10\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_app.py").write_text(
+        "from app import classify\n\n"
+        "def test_ok() -> None:\n    assert classify(11)\n\n"
+        "def test_bad_call() -> None:\n    assert classify(val=11)\n",
+        encoding="utf-8",
+    )
+
+    mut_calls = 0
+
+    async def _spy_run_async(self: MutantRunner, *args: Any, **kwargs: Any) -> Any:
+        nonlocal mut_calls
+        mut_calls += 1
+        raise AssertionError("MutantRunner.run_async must not run when baseline fails")
+
+    monkeypatch.setattr(MutantRunner, "run_async", _spy_run_async)
+
+    for disable_fast in ("0", "1"):
+        if disable_fast == "1":
+            monkeypatch.setenv("DIFFGUARD_DISABLE_FAST_PATH", "1")
+        else:
+            monkeypatch.delenv("DIFFGUARD_DISABLE_FAST_PATH", raising=False)
+        pool = WarmWorkerPool()
+        server = DiffGuardMCPServer(default_repo_path=tmp_path, warm_pool=pool)
+        try:
+            res = await server.call_tool_async(
+                "diffguard_check_diff", {"repo_path": str(tmp_path), "working_tree": True}
+            )
+        finally:
+            server.close()
+        assert mut_calls == 0
+        assert res["baseline_passed"] is False
+        assert res["mutation"] is None
+        assert res["mutation_status"] == "SKIPPED_BASELINE_FAILED"
+        assert res["repair_context"] is not None
+        assert "SIGNATURE (src/app.py:1):" in res["repair_context"]
+
+
+def test_decide_arm_c_turn_rollback_contract() -> None:
+    """Arm C rolls back ONLY when baseline_passed is False, never on WARN/FAIL/PARTIAL."""
+    from benchmarks.run_v2_benchmark import _decide_arm_c_turn
+
+    # Baseline failure rolls back and injects REPAIR_CONTEXT
+    rb_fail, rc_fail, fb_fail, prev_fail = _decide_arm_c_turn(
+        "chk",
+        False,
+        {
+            "baseline_passed": False,
+            "baseline_timed_out": False,
+            "baseline_failures": [
+                {
+                    "test_name": "tests/test_a.py::test_bad",
+                    "error_summary": "TypeError: foo() got unexpected kwarg",
+                    "traceback_tail": "src/a.py:1: in foo",
+                }
+            ],
+            "summary_reasons": ["Baseline regression tests failed."],
+            "repair_context": "SIGNATURE (src/a.py:1): def foo(x: int)",
+        },
+    )
+    assert rb_fail is True
+    assert rc_fail == 1
+    assert "REPAIR_CONTEXT:" in fb_fail
+    assert "SIGNATURE (src/a.py:1): def foo(x: int)" in fb_fail
+    assert "test_bad" in prev_fail
+
+    # Baseline passed keeps patch regardless of gate_status
+    for gstatus in ("FAIL", "WARN", "PARTIAL", "PASS"):
+        rb_ok, rc_ok, fb_ok, prev_ok = _decide_arm_c_turn(
+            f"DIFFGUARD_STATUS: {gstatus}",
+            gstatus == "PARTIAL",
+            {"baseline_passed": True, "gate_status": gstatus},
+        )
+        assert rb_ok is False
+        assert rc_ok == 0
+        assert f"DIFFGUARD_STATUS: {gstatus}" in fb_ok
+        assert prev_ok == ""

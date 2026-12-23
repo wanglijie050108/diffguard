@@ -968,6 +968,9 @@ class DiffGuardMCPServer:
         if ms is not None:
             mutation_status = "EVALUATED"
             semantic_blind_spot_hint: str | None = None
+        elif not verdict.baseline_passed:
+            mutation_status = "SKIPPED_BASELINE_FAILED"
+            semantic_blind_spot_hint = None
         elif verdict.truncated:
             mutation_status = "TRUNCATED"
             semantic_blind_spot_hint = None
@@ -1027,6 +1030,7 @@ class DiffGuardMCPServer:
             "package_path": _get_package_path(),
             "gate_status": verdict.status.value,
             "verdict": verdict.status.value,
+            "baseline_passed": verdict.baseline_passed,
             "recall_confidence": verdict.recall_confidence,
             "execution_scope": verdict.execution_scope,
             "unrun_scope_note": verdict.unrun_scope_note,

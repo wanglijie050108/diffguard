@@ -68,7 +68,17 @@ def _conftest_fixtures(repo_root: Path, test_rel: str) -> list[str]:
     clean = test_rel.split("::", 1)[0].strip().replace("\\", "/")
     if not clean:
         return []
-    cur = (repo_root / clean).resolve().parent
+    candidate = repo_root / clean
+    if not clean.endswith(".py") and "/" not in clean and "." in clean:
+        dotted_py = repo_root / (clean.replace(".", "/") + ".py")
+        dotted_dir = repo_root / clean.replace(".", "/")
+        if dotted_py.is_file():
+            candidate = dotted_py
+        elif dotted_dir.is_dir():
+            candidate = dotted_dir
+    cur = candidate.resolve()
+    if cur.is_file() or not cur.is_dir():
+        cur = cur.parent
     lines: list[str] = []
     while cur.is_relative_to(repo_root):
         cf = cur / "conftest.py"

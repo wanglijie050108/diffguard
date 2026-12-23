@@ -547,14 +547,82 @@ async def _run_arm_c_check(work_dir: Path) -> tuple[str, bool, dict[str, Any]]:
     was_truncated = bool(payload.get("truncated")) or bool(
         (payload.get("mutation") or {}).get("truncated")
     )
+    baseline_failures = list(payload.get("baseline_failures") or [])
+    baseline_passed = bool(payload.get("baseline_passed", True)) and not bool(baseline_failures)
+    repair_ctx = str(payload.get("repair_context") or "")
+    mut_status = str(payload.get("mutation_status") or "")
+    exec_scope = str(payload.get("execution_scope") or "UNKNOWN")
+    gate_status = str(payload.get("gate_status") or payload.get("verdict") or "")
+    alerts = list(payload.get("deleted_logic_alerts") or [])
+    reasons = [str(r) for r in (payload.get("summary_reasons") or [])]
+    baseline_timed_out = bool(was_truncated and not baseline_passed)
+    unverified_blind_spot = bool(
+        baseline_passed
+        and not was_truncated
+        and mut_status == "NO_APPLICABLE_MUTANTS"
+        and len(alerts) == 0
+    )
     ex_list = payload.get("test_exemplars") or []
-    meta = {
+    meta: dict[str, Any] = {
+        "baseline_passed": baseline_passed,
+        "baseline_timed_out": baseline_timed_out,
+        "baseline_failures": baseline_failures,
+        "summary_reasons": reasons,
+        "gate_status": gate_status,
+        "execution_scope": exec_scope,
+        "mutation_status": mut_status,
+        "unverified_blind_spot": unverified_blind_spot,
+        "repair_context": repair_ctx,
+        "repair_context_triggered": bool(repair_ctx),
+        "repair_context_chars": len(repair_ctx),
         "cov_context_used": payload.get("cov_context_used"),
         "cached_killed_total": int(payload.get("cached_killed_total", 0) or 0),
         "exemplars_chars": sum(len(str(e.get("code", ""))) for e in ex_list),
-        "deleted_logic_alerts_count": len(payload.get("deleted_logic_alerts") or []),
+        "deleted_logic_alerts_count": len(alerts),
     }
     return _format_arm_c_check(payload), was_truncated, meta
+
+
+def _decide_arm_c_turn(
+    chk_text: str,
+    was_trunc: bool,
+    turn_meta: dict[str, Any],
+) -> tuple[bool, int, str, str]:
+    """Return `(should_rollback, turn_rc, feedback, rollback_reason_preview)` for Arm C."""
+    del was_trunc
+    if not turn_meta.get("baseline_passed", True):
+        turn_rc = 124 if turn_meta.get("baseline_timed_out") else 1
+        details: list[str] = []
+        for fail in turn_meta.get("baseline_failures") or ():
+            tname = str(fail.get("test_name") or "<baseline>")
+            msg = str(fail.get("error_summary") or "")
+            tb = str(fail.get("traceback_tail") or "")
+            part = f"- {tname}: {msg}".strip()
+            if tb:
+                part += f"\n{tb[-600:]}"
+            details.append(part)
+        if not details:
+            reasons = [str(r) for r in (turn_meta.get("summary_reasons") or ())]
+            details = reasons or ["Baseline verification failed or timed out."]
+        fb_lines = [
+            f"Appended test failed baseline verification (exit_code={turn_rc}):",
+            "\n".join(details),
+        ]
+        repair_ctx = str(turn_meta.get("repair_context") or "")
+        if repair_ctx:
+            fb_lines.append(f"REPAIR_CONTEXT:\n{repair_ctx}")
+        fb_lines.append(
+            "Appended test failed baseline verification and was rolled back. "
+            "Fix the test and resubmit one valid fenced ```python block, or reply DONE."
+        )
+        preview = details[0][:240]
+        return True, turn_rc, "\n".join(fb_lines), preview
+    return (
+        False,
+        0,
+        f"{chk_text}\n\nKill remaining mutants/gaps or reply DONE.",
+        "",
+    )
 
 
 def _apply_test_snippet(test_path: Path, response_text: str) -> tuple[bool, str, str]:
@@ -837,6 +905,7 @@ async def _run_single(
     initial_prompt_chars = 0
     prompt_chars_total = 0
     turn_logs: list[dict[str, Any]] = []
+    rejected_snippets_count = 0
     arm_prompt_summary = {
         "A": "native_pytest_generic_self_review",
         "B": "pytest_cov_diff_gaps_boundary_checklist",
@@ -884,10 +953,17 @@ async def _run_single(
                 turn_logs.append(
                     {
                         "turn": 0,
-                        "pytest_rc": 0,
+                        "pytest_rc": 0 if meta["baseline_passed"] else 1,
+                        "baseline_passed": meta["baseline_passed"],
                         "rolled_back": False,
                         "rollback_reason_preview": "",
                         "tool_elapsed_sec": round(time.perf_counter() - t_tool, 3),
+                        "gate_status": meta["gate_status"],
+                        "execution_scope": meta["execution_scope"],
+                        "mutation_status": meta["mutation_status"],
+                        "unverified_blind_spot": meta["unverified_blind_spot"],
+                        "repair_context_triggered": meta["repair_context_triggered"],
+                        "repair_context_chars": meta["repair_context_chars"],
                         "cov_context_used": meta["cov_context_used"],
                         "cached_killed_total": meta["cached_killed_total"],
                         "exemplars_chars": meta["exemplars_chars"],
@@ -902,9 +978,16 @@ async def _run_single(
                     {
                         "turn": 0,
                         "pytest_rc": rc_dry,
+                        "baseline_passed": rc_dry == 0,
                         "rolled_back": False,
                         "rollback_reason_preview": "",
                         "tool_elapsed_sec": round(tool_elapsed_sec, 3),
+                        "gate_status": "",
+                        "execution_scope": "TARGET_TEST_FILES",
+                        "mutation_status": "",
+                        "unverified_blind_spot": False,
+                        "repair_context_triggered": False,
+                        "repair_context_chars": 0,
                         "cov_context_used": False if arm == "B" else None,
                         "cached_killed_total": 0,
                         "exemplars_chars": 0,
@@ -992,6 +1075,7 @@ async def _run_single(
                 if status == "done":
                     break
                 if not applied:
+                    rejected_snippets_count += 1
                     feedback = (
                         f"Your response was not applied ({status}). "
                         "Provide one valid fenced ```python block or reply DONE."
@@ -1002,9 +1086,16 @@ async def _run_single(
 
                 t_tool = time.perf_counter()
                 turn_rc = -1
+                turn_baseline_passed = True
                 rolled_back = False
                 rollback_reason_preview = ""
                 turn_meta: dict[str, Any] = {
+                    "gate_status": "",
+                    "execution_scope": "TARGET_TEST_FILES",
+                    "mutation_status": "",
+                    "unverified_blind_spot": False,
+                    "repair_context_triggered": False,
+                    "repair_context_chars": 0,
                     "cov_context_used": False if arm == "B" else None,
                     "cached_killed_total": 0,
                     "exemplars_chars": 0,
@@ -1013,13 +1104,14 @@ async def _run_single(
                 if arm == "A":
                     rc, out = _run_pytest_plain(task, work_dir, tmp_sub, f"turn{turn}_a")
                     turn_rc = rc
+                    turn_baseline_passed = rc == 0
                     if rc == 124:
                         timed_out = True
                     diagnostics_preview = out[:600]
                     if rc != 0:
                         target_path.write_text(backup, encoding="utf-8")
                         rolled_back = True
-                        rollback_reason_preview = out[:200]
+                        rollback_reason_preview = out[:240]
                     feedback = (
                         f"pytest exit_code={rc}:\n{out}\n\n"
                         "Self-review: if any test failed, fix your appended test; otherwise add "
@@ -1028,45 +1120,45 @@ async def _run_single(
                 elif arm == "B":
                     rc, out = _run_arm_b_cov(task, work_dir, tmp_sub, added_lines)
                     turn_rc = rc
+                    turn_baseline_passed = rc == 0
                     if rc == 124:
                         timed_out = True
                     diagnostics_preview = out[:600]
                     if rc != 0:
                         target_path.write_text(backup, encoding="utf-8")
                         rolled_back = True
-                        rollback_reason_preview = out[:200]
+                        rollback_reason_preview = out[:240]
                     feedback = f"{out}\n\nAddress remaining gaps or reply DONE."
                 else:
-                    rc_plain, out_plain = _run_pytest_plain(
-                        task, work_dir, tmp_sub, f"turn{turn}_c"
-                    )
-                    turn_rc = rc_plain
-                    if rc_plain == 124:
+                    chk, was_trunc, turn_meta = await _run_arm_c_check(work_dir)
+                    if was_trunc:
+                        truncated_count += 1
+                    if turn_meta.get("baseline_timed_out"):
                         timed_out = True
-                    if rc_plain != 0:
+                    should_rb, turn_rc, feedback, rollback_reason_preview = _decide_arm_c_turn(
+                        chk, was_trunc, turn_meta
+                    )
+                    turn_baseline_passed = bool(turn_meta["baseline_passed"])
+                    if should_rb:
                         target_path.write_text(backup, encoding="utf-8")
                         rolled_back = True
-                        rollback_reason_preview = out_plain[:200]
-                        diagnostics_preview = out_plain[:600]
-                        feedback = (
-                            f"Appended test failed (exit_code={rc_plain}):\n{out_plain}\n"
-                            "Fix the test assertions and resubmit, or reply DONE."
-                        )
-                    else:
-                        chk, was_trunc, turn_meta = await _run_arm_c_check(work_dir)
-                        if was_trunc:
-                            truncated_count += 1
-                        diagnostics_preview = chk[:600]
-                        feedback = f"{chk}\n\nKill remaining mutants/gaps or reply DONE."
+                    diagnostics_preview = feedback[:600]
                 turn_tool_elapsed = time.perf_counter() - t_tool
                 tool_elapsed_sec += turn_tool_elapsed
                 turn_logs.append(
                     {
                         "turn": turn,
                         "pytest_rc": turn_rc,
+                        "baseline_passed": turn_baseline_passed,
                         "rolled_back": rolled_back,
                         "rollback_reason_preview": rollback_reason_preview,
                         "tool_elapsed_sec": round(turn_tool_elapsed, 3),
+                        "gate_status": turn_meta["gate_status"],
+                        "execution_scope": turn_meta["execution_scope"],
+                        "mutation_status": turn_meta["mutation_status"],
+                        "unverified_blind_spot": turn_meta["unverified_blind_spot"],
+                        "repair_context_triggered": turn_meta["repair_context_triggered"],
+                        "repair_context_chars": turn_meta["repair_context_chars"],
                         "cov_context_used": turn_meta["cov_context_used"],
                         "cached_killed_total": turn_meta["cached_killed_total"],
                         "exemplars_chars": turn_meta["exemplars_chars"],
@@ -1095,6 +1187,18 @@ async def _run_single(
         shutil.rmtree(tmp_sub, ignore_errors=True)
 
     wall_elapsed_sec = round(time.perf_counter() - t0, 3)
+    if arm != "C":
+        run_execution_scope = "TARGET_TEST_FILES"
+    else:
+        scopes = [
+            str(t.get("execution_scope") or "") for t in turn_logs if t.get("execution_scope")
+        ]
+        if "FAST_ADDED_NODEIDS" in scopes:
+            run_execution_scope = "FAST_ADDED_NODEIDS"
+        elif scopes:
+            run_execution_scope = scopes[-1]
+        else:
+            run_execution_scope = "NONE"
     return {
         "task_id": task["task_id"],
         "kind": task["kind"],
@@ -1106,6 +1210,13 @@ async def _run_single(
         "temperature": temperature,
         "patch_strategy": "append_only_ast_validated",
         "arm_prompt_summary": arm_prompt_summary,
+        "execution_scope": run_execution_scope,
+        "rollback_count": sum(1 for t in turn_logs if t.get("rolled_back")),
+        "rejected_snippets_count": rejected_snippets_count,
+        "repair_context_triggered_count": sum(
+            1 for t in turn_logs if t.get("repair_context_triggered")
+        ),
+        "unverified_blind_spot": any(bool(t.get("unverified_blind_spot")) for t in turn_logs),
         "initial_prompt_chars": initial_prompt_chars,
         "prompt_chars_total": prompt_chars_total,
         "bug_caught": bug_caught,
@@ -1229,6 +1340,8 @@ async def _main_async(args: argparse.Namespace) -> int:
 
     manifest = json.loads(args.tasks_file.read_text(encoding="utf-8"))
     tasks: list[dict[str, Any]] = list(manifest["tasks"])
+    if args.only_oss:
+        tasks = [t for t in tasks if t.get("kind") == "oss"]
     if args.task_ids:
         wanted = {x.strip() for x in args.task_ids.split(",") if x.strip()}
         tasks = [t for t in tasks if t["task_id"] in wanted]
@@ -1320,10 +1433,22 @@ async def _main_async(args: argparse.Namespace) -> int:
     finally:
         if http_client is not None:
             http_client.close()
+        try:
+            from diffguard.sandbox.warm_worker import close_shared_warm_pool
+
+            close_shared_warm_pool()
+        except Exception:
+            pass
         shutil.rmtree(tmp_root, ignore_errors=True)
 
     if not args.dry_run:
-        write_outputs(completed_records, DEFAULT_SUMMARY_JSON, DEFAULT_RESULTS_CSV)
+        if args.output_dir.resolve() != DEFAULT_RUNS_DIR.resolve():
+            summary_out = args.summary_json or (args.output_dir.parent / "summary.json")
+            results_out = args.results_csv or (args.output_dir.parent / "results.csv")
+        else:
+            summary_out = args.summary_json or DEFAULT_SUMMARY_JSON
+            results_out = args.results_csv or DEFAULT_RESULTS_CSV
+        write_outputs(completed_records, summary_out, results_out)
     return 0
 
 
@@ -1342,8 +1467,11 @@ def main() -> int:
     parser.add_argument("--task-ids", type=str, default="")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--only-rep1", action="store_true")
+    parser.add_argument("--only-oss", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    parser.add_argument("--summary-json", type=Path, default=None)
+    parser.add_argument("--results-csv", type=Path, default=None)
     parser.add_argument("--tmp-dir", type=Path, default=REPO_ROOT.parent / "_dg_bench_tmp")
     args = parser.parse_args()
     return asyncio.run(_main_async(args))
