@@ -9,7 +9,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
 
-from diffguard import get_diffguard_version
 from diffguard.config import DiffGuardConfig
 from diffguard.diff_engine.context import DiffContext
 from diffguard.diff_engine.deleted_logic import detect_deleted_logic_alerts
@@ -17,8 +16,6 @@ from diffguard.impact.call_graph import CallGraphEngine
 from diffguard.impact.coverage_map import CoverageMapIndex
 from diffguard.impact.index_store import (
     IndexStore,
-    build_mutant_cache_key,
-    compute_test_cache_fingerprints,
     file_sha256,
     is_working_tree_clean,
 )
@@ -26,7 +23,7 @@ from diffguard.impact.selector import ImpactSelector
 from diffguard.models.diff import ChangeType
 from diffguard.models.execution import FailureCategory, FailureDiagnosis
 from diffguard.models.graph import ImpactResult, SelectionReason
-from diffguard.models.mutation import MutantStatus, MutationSummary
+from diffguard.models.mutation import MutationSummary
 from diffguard.models.pipeline import GateVerdict, RunConfig
 from diffguard.mutation.generator import MutantGenerator, select_stratified_mutants
 from diffguard.mutation.runner import MutantRunner
@@ -256,20 +253,8 @@ def _select_on_demand_targets(
         }
     )
     if runnable_changed_tests:
-        stale_runnable = sorted(
-            {
-                norm
-                for tf in stale_test_files
-                if _is_runnable_test_file(norm := normalize_repo_path(tf))
-                and (repo_path / norm).is_file()
-            }
-        )
-        if has_cached_source_cov and stale_runnable:
-            fast_targets = stale_runnable
-            src_label = "on_demand_changed_test"
-        else:
-            fast_targets = runnable_changed_tests
-            src_label = "on_demand_changed_test" if has_cached_source_cov else "direct_test_diff"
+        fast_targets = runnable_changed_tests
+        src_label = "on_demand_changed_test" if has_cached_source_cov else "direct_test_diff"
         for tf in fast_targets:
             _add(tf, src_label, tf, 0)
         return fast_targets, [reasons_by_target[t] for t in fast_targets], has_cached_source_cov
@@ -367,7 +352,14 @@ class PipelineOrchestrator:
         *,
         diff_context: DiffContext | None = None,
         progress_callback: Callable[[int, int, str], Awaitable[None]] | None = None,
+        deadline: float | None = None,
     ) -> GateVerdict:
+        if deadline is None and run_config.time_budget_sec is not None:
+            deadline = time.monotonic() + run_config.time_budget_sec
+
+        def _remaining() -> float | None:
+            return (deadline - time.monotonic()) if deadline is not None else None
+
         repo_path = run_config.repo_path.resolve()
         run_id = uuid4().hex[:12]
 
@@ -386,6 +378,56 @@ class PipelineOrchestrator:
         changed_source_files = ctx.changed_source_files
         changed_test_files = ctx.changed_test_files
         untracked_non_py_files = ctx.untracked_non_py_files
+        evaluator = GateEvaluator(config=effective_config)
+
+        # Fail closed honestly if entry budget already expired before CallGraph / RTS / pytest.
+        rem_entry = _remaining()
+        if rem_entry is not None and rem_entry <= 0:
+            trunc_reason = (
+                "TIME_BUDGET_TRUNCATED: time budget expired before baseline tests "
+                "and mutation testing could run."
+            )
+            empty_impact = ImpactResult(
+                selected_tests=[],
+                selection_reasons=[],
+                total_tests_in_repo=0,
+                fallback_full_run=False,
+                fallback_reason=trunc_reason,
+                recall_confidence="ON_DEMAND_LOCAL"
+                if run_config.on_demand_coverage
+                else "LOW_STATIC_ONLY",
+                reduction_ratio=0.0,
+            )
+            gate_status, gate_reasons = evaluator.evaluate(
+                baseline_passed=True,
+                incremental_line_coverage=None,
+                incremental_branch_coverage=None,
+                mutation_summary=None,
+                suspected_bugs=[],
+                changed_files=changed_source_files,
+                untracked_non_py_files=untracked_non_py_files,
+                executed_tests_count=0,
+                recall_confidence=empty_impact.recall_confidence,
+                truncated=True,
+                truncation_reason=trunc_reason,
+            )
+            verdict = GateVerdict(
+                run_id=run_id,
+                status=gate_status,
+                impact=empty_impact,
+                recall_confidence=empty_impact.recall_confidence,
+                truncated=True,
+                incremental_line_coverage=None,
+                incremental_branch_coverage=None,
+                untracked_non_py_files=untracked_non_py_files,
+                cached_killed_total=0,
+                summary_reasons=gate_reasons,
+            )
+            if run_config.report_out_path is not None:
+                md = render_markdown_report(verdict)
+                run_config.report_out_path.parent.mkdir(parents=True, exist_ok=True)
+                run_config.report_out_path.write_text(md, encoding="utf-8")
+            return verdict
 
         # 2. SQLite CallGraph + Content-Addressed IndexStore + Hybrid RTS
         source_diff_hash = _compute_source_diff_hash(repo_path, ctx)
@@ -412,6 +454,18 @@ class PipelineOrchestrator:
             staged=ctx.staged,
             allow_static_cold_start=run_config.static_only,
         )
+
+        # Capture structural fallback signals (critical config / shared fixture / module globals)
+        # so on-demand local mode cannot silently swallow them into an unconditional PASS.
+        has_structural_fallback = any(fd.is_critical_config for fd in file_diffs) or any(
+            not fd.is_test_file and fd.has_module_level_changes for fd in file_diffs
+        )
+        structural_fallback_reason: str | None = (
+            impact.fallback_reason
+            if (impact.fallback_full_run and has_structural_fallback)
+            else None
+        )
+        scope_degradation_reason: str | None = None
 
         # 2.2 Pure DeletionAudit ref calculation
         base_lookup_ref = (
@@ -464,12 +518,17 @@ class PipelineOrchestrator:
                 red_ratio = (
                     max(0.0, min(1.0, 1.0 - (covered_static / total_t))) if total_t > 0 else 0.0
                 )
+                if structural_fallback_reason:
+                    scope_degradation_reason = (
+                        "Local on-demand mode skipped full-suite fallback despite: "
+                        f"{structural_fallback_reason}"
+                    )
                 impact = ImpactResult(
                     selected_tests=od_targets,
                     selection_reasons=od_reasons,
                     total_tests_in_repo=total_t,
                     fallback_full_run=False,
-                    fallback_reason=None,
+                    fallback_reason=scope_degradation_reason,
                     recall_confidence="ON_DEMAND_LOCAL",
                     reduction_ratio=round(red_ratio, 4),
                 )
@@ -513,19 +572,13 @@ class PipelineOrchestrator:
         suspected_bugs: list[FailureDiagnosis] = []
         mutation_summary: MutationSummary | None = None
         baseline_passed = True
-        baseline_exit_code: int | None = None
         cov_context_used: bool | None = None
         cached_killed_total = 0
         deleted_logic_alerts = detect_deleted_logic_alerts(repo_path, ctx)
-        evaluator = GateEvaluator(config=effective_config)
         executed_tests_count = 0
         hook_fallback_count = 0
         truncated = False
-        deadline = (
-            (time.monotonic() + run_config.time_budget_sec)
-            if run_config.time_budget_sec is not None
-            else None
-        )
+        truncation_reason: str | None = None
 
         on_demand_target_lines: dict[str, set[int]] = {}
         for fd in file_diffs:
@@ -560,178 +613,230 @@ class PipelineOrchestrator:
                 and not impact.fallback_full_run
                 and impact.recall_confidence != "NO_COVERAGE"
             ):
-                try:
-                    test_cov_out = await sandbox.run_pytest_async(
-                        tests=refresh_test_files,
-                        collect_coverage=True,
-                        cov_target=effective_config.src_dir,
+                rem_refresh = _remaining()
+                if rem_refresh is not None and rem_refresh <= 0:
+                    truncated = True
+                    truncation_reason = (
+                        "TIME_BUDGET_TRUNCATED: time budget expired before refreshing test "
+                        "coverage."
                     )
-                    if test_cov_out.test_durations_ms:
-                        index_store.upsert_test_durations_ms(test_cov_out.test_durations_ms)
-                    if test_cov_out.coverage_data_path is not None:
-                        index_store.update_from_coverage_file(
-                            cov_file=test_cov_out.coverage_data_path,
-                            updated_test_files=refresh_test_files,
-                            dirty_source_files=([] if clean_tree else changed_source_files),
-                            is_clean_baseline=False,
-                            target_lines_by_file=(
-                                on_demand_target_lines
-                                if impact.recall_confidence == "ON_DEMAND_LOCAL"
-                                else None
-                            ),
+                else:
+                    refresh_timeout = (
+                        min(
+                            float(effective_config.sandbox_timeout_sec),
+                            max(0.05, rem_refresh * 0.5),
                         )
-                except Exception as exc:
-                    logger.debug("Skipped on-demand test-file coverage refresh: %s", exc)
+                        if rem_refresh is not None
+                        else None
+                    )
+                    try:
+                        test_cov_out = await sandbox.run_pytest_async(
+                            tests=refresh_test_files,
+                            collect_coverage=True,
+                            cov_target=effective_config.src_dir,
+                            timeout_sec=refresh_timeout,
+                        )
+                        if test_cov_out.test_durations_ms:
+                            index_store.upsert_test_durations_ms(test_cov_out.test_durations_ms)
+                        if test_cov_out.coverage_data_path is not None:
+                            index_store.update_from_coverage_file(
+                                cov_file=test_cov_out.coverage_data_path,
+                                updated_test_files=refresh_test_files,
+                                dirty_source_files=([] if clean_tree else changed_source_files),
+                                is_clean_baseline=False,
+                                target_lines_by_file=(
+                                    on_demand_target_lines
+                                    if impact.recall_confidence == "ON_DEMAND_LOCAL"
+                                    else None
+                                ),
+                            )
+                    except Exception as exc:
+                        logger.debug("Skipped on-demand test-file coverage refresh: %s", exc)
 
             # 3. Baseline RTS execution + Incremental Coverage
-            if impact.fallback_full_run or impact.selected_tests:
-                use_cov_context = True
-                cov_timeout: int | None = None
-                if impact.recall_confidence == "ON_DEMAND_LOCAL" and baseline_targets:
-                    whole_file_targets = [t for t in baseline_targets if "::" not in t]
-                    rem_budget = (deadline - time.monotonic()) if deadline is not None else None
-                    warm_source_cov = has_cached_source_cov
-                    if not warm_source_cov:
-                        warm_source_cov = any(
-                            bool(index_store.lookup_file_coverage(fd, base_ref=base_lookup_ref))
-                            for fd in file_diffs
-                            if not fd.is_test_file
-                            and fd.change_type != ChangeType.DELETED
-                            and fd.file_path.endswith(".py")
-                        )
-                    cold_large_target = False
-                    if whole_file_targets and not warm_source_cov:
-                        total_lines, test_funcs, param_cases, hist_tests = (
-                            _estimate_test_targets_scale(repo_path, whole_file_targets, index_store)
-                        )
-                        cold_large_target = (
-                            total_lines >= _COLD_COV_CONTEXT_MAX_LINES
-                            or test_funcs >= _COLD_COV_CONTEXT_MAX_TEST_FUNCS
-                            or param_cases >= _COLD_COV_CONTEXT_MAX_PARAM_CASES
-                            or hist_tests >= _COLD_COV_CONTEXT_MAX_HIST_TESTS
-                        )
-                    if (
-                        len(whole_file_targets) >= 2
-                        or (rem_budget is not None and rem_budget < 18.0)
-                        or warm_source_cov
-                        or cold_large_target
-                    ):
-                        use_cov_context = False
-                    if rem_budget is not None:
+            inc_cov = IncrementalCoverageResult(line_coverage=None, branch_coverage=None)
+            if truncated:
+                pass
+            elif impact.fallback_full_run or impact.selected_tests:
+                rem_baseline = _remaining()
+                if rem_baseline is not None and rem_baseline <= 0:
+                    truncated = True
+                    truncation_reason = (
+                        "TIME_BUDGET_TRUNCATED: time budget expired before baseline tests "
+                        "could run."
+                    )
+                else:
+                    use_cov_context = True
+                    cov_timeout: float | None = None
+                    if impact.recall_confidence == "ON_DEMAND_LOCAL" and baseline_targets:
+                        whole_file_targets = [t for t in baseline_targets if "::" not in t]
+                        warm_source_cov = has_cached_source_cov
+                        if not warm_source_cov:
+                            warm_source_cov = any(
+                                bool(index_store.lookup_file_coverage(fd, base_ref=base_lookup_ref))
+                                for fd in file_diffs
+                                if not fd.is_test_file
+                                and fd.change_type != ChangeType.DELETED
+                                and fd.file_path.endswith(".py")
+                            )
+                        cold_large_target = False
+                        if whole_file_targets and not warm_source_cov:
+                            total_lines, test_funcs, param_cases, hist_tests = (
+                                _estimate_test_targets_scale(
+                                    repo_path, whole_file_targets, index_store
+                                )
+                            )
+                            cold_large_target = (
+                                total_lines >= _COLD_COV_CONTEXT_MAX_LINES
+                                or test_funcs >= _COLD_COV_CONTEXT_MAX_TEST_FUNCS
+                                or param_cases >= _COLD_COV_CONTEXT_MAX_PARAM_CASES
+                                or hist_tests >= _COLD_COV_CONTEXT_MAX_HIST_TESTS
+                            )
+                        if (
+                            len(whole_file_targets) >= 2
+                            or (rem_baseline is not None and rem_baseline < 18.0)
+                            or warm_source_cov
+                            or cold_large_target
+                        ):
+                            use_cov_context = False
+                    if rem_baseline is not None:
                         ratio = 0.55 if use_cov_context else 0.7
-                        floor = 8 if use_cov_context else 5
-                        cov_timeout = max(
-                            floor,
-                            min(effective_config.sandbox_timeout_sec, int(rem_budget * ratio)),
-                        )
-                baseline_out = await sandbox.run_pytest_async(
-                    tests=baseline_targets,
-                    collect_coverage=True,
-                    cov_target=effective_config.src_dir,
-                    cov_context=use_cov_context,
-                    timeout_sec=cov_timeout,
-                )
-                if (
-                    impact.recall_confidence == "ON_DEMAND_LOCAL"
-                    and use_cov_context
-                    and baseline_out.result.timed_out
-                    and (deadline is None or (deadline - time.monotonic()) > 5.0)
-                ):
-                    use_cov_context = False
-                    retry_timeout: int | None = None
-                    if deadline is not None:
-                        retry_rem = deadline - time.monotonic()
-                        retry_timeout = max(
-                            5,
-                            min(effective_config.sandbox_timeout_sec, int(retry_rem * 0.7)),
+                        cov_timeout = min(
+                            float(effective_config.sandbox_timeout_sec),
+                            max(0.05, rem_baseline * ratio),
                         )
                     baseline_out = await sandbox.run_pytest_async(
                         tests=baseline_targets,
                         collect_coverage=True,
                         cov_target=effective_config.src_dir,
-                        cov_context=False,
-                        timeout_sec=retry_timeout,
+                        cov_context=use_cov_context,
+                        timeout_sec=cov_timeout,
                     )
-                cov_context_used = bool(use_cov_context)
-                baseline_exit_code = int(baseline_out.result.exit_code)
-                if baseline_out.test_durations_ms:
-                    index_store.upsert_test_durations_ms(baseline_out.test_durations_ms)
-                executed_tests_count = max(
-                    baseline_out.result.passed_count + baseline_out.result.failed_count,
-                    len(baseline_targets) if baseline_targets else 0,
-                )
-                if baseline_out.result.exit_code != 0 and baseline_out.result.exit_code != 5:
-                    baseline_passed = False
-                    for fail in baseline_out.raw_failures:
-                        suspected_bugs.append(
-                            FailureDiagnosis(
-                                category=FailureCategory.ASSERTION_MISMATCH,
-                                failed_test_name=fail.get("test_name", "<baseline>"),
-                                error_summary=fail.get("message", "Baseline test failed"),
-                                traceback_tail=fail.get("traceback", "")[-1500:],
-                                repairable=False,
-                                suspected_source_bug=True,
-                                reason="Existing regression test failed on PR changes.",
+                    if (
+                        impact.recall_confidence == "ON_DEMAND_LOCAL"
+                        and use_cov_context
+                        and baseline_out.result.timed_out
+                        and (deadline is None or (deadline - time.monotonic()) > 1.0)
+                    ):
+                        use_cov_context = False
+                        retry_timeout: float | None = None
+                        if deadline is not None:
+                            retry_rem = deadline - time.monotonic()
+                            retry_timeout = min(
+                                float(effective_config.sandbox_timeout_sec),
+                                max(0.05, retry_rem * 0.7),
                             )
+                        baseline_out = await sandbox.run_pytest_async(
+                            tests=baseline_targets,
+                            collect_coverage=True,
+                            cov_target=effective_config.src_dir,
+                            cov_context=False,
+                            timeout_sec=retry_timeout,
                         )
-                if baseline_out.coverage_data_path is not None:
-                    inc_cov = compute_incremental_coverage(
-                        cov_file=baseline_out.coverage_data_path,
-                        repo_root=repo_path,
-                        file_diffs=file_diffs,
+                    cov_context_used = bool(use_cov_context)
+                    budget_expired_in_baseline = bool(
+                        baseline_out.result.timed_out
+                        and deadline is not None
+                        and (
+                            (
+                                cov_timeout is not None
+                                and cov_timeout < float(effective_config.sandbox_timeout_sec)
+                            )
+                            or time.monotonic() >= deadline
+                        )
                     )
-                    try:
-                        head_sha: str | None = None
-                        if clean_tree and baseline_targets is None and baseline_passed:
-                            head_proc = subprocess.run(
-                                ["git", "rev-parse", "HEAD"],
-                                cwd=repo_path,
-                                capture_output=True,
-                                text=True,
-                                encoding="utf-8",
-                                errors="replace",
-                            )
-                            head_sha = (
-                                head_proc.stdout.strip() if head_proc.returncode == 0 else None
-                            )
-                        if use_cov_context:
-                            is_clean_baseline = bool(
-                                clean_tree and baseline_targets is None and baseline_passed
-                            )
-                            index_store.update_from_coverage_file(
-                                cov_file=baseline_out.coverage_data_path,
-                                updated_test_files=(stale_test_files if baseline_passed else None),
-                                dirty_source_files=([] if clean_tree else changed_source_files),
-                                is_clean_baseline=is_clean_baseline,
-                                head_commit=head_sha,
-                                target_lines_by_file=(
-                                    on_demand_target_lines
-                                    if (
-                                        impact.recall_confidence == "ON_DEMAND_LOCAL"
-                                        and not is_clean_baseline
-                                    )
-                                    else None
-                                ),
-                            )
+                    if budget_expired_in_baseline:
+                        truncated = True
+                        truncation_reason = (
+                            "TIME_BUDGET_TRUNCATED: baseline test execution exceeded remaining "
+                            "time budget before completing."
+                        )
+                    else:
+                        if baseline_out.test_durations_ms:
+                            index_store.upsert_test_durations_ms(baseline_out.test_durations_ms)
+                        executed_tests_count = max(
+                            baseline_out.result.passed_count + baseline_out.result.failed_count,
+                            len(baseline_targets) if baseline_targets else 0,
+                        )
                         if (
-                            use_cov_context
-                            and clean_tree
-                            and baseline_targets is None
-                            and baseline_passed
-                            and (coverage_index is None or impact.fallback_full_run)
+                            baseline_out.result.exit_code != 0
+                            and baseline_out.result.exit_code != 5
                         ):
-                            warmed_idx = CoverageMapIndex.build_from_coverage_file(
+                            baseline_passed = False
+                            for fail in baseline_out.raw_failures:
+                                suspected_bugs.append(
+                                    FailureDiagnosis(
+                                        category=FailureCategory.ASSERTION_MISMATCH,
+                                        failed_test_name=fail.get("test_name", "<baseline>"),
+                                        error_summary=fail.get("message", "Baseline test failed"),
+                                        traceback_tail=fail.get("traceback", "")[-1500:],
+                                        repairable=False,
+                                        suspected_source_bug=True,
+                                        reason="Existing regression test failed on PR changes.",
+                                    )
+                                )
+                        if baseline_out.coverage_data_path is not None:
+                            inc_cov = compute_incremental_coverage(
                                 cov_file=baseline_out.coverage_data_path,
                                 repo_root=repo_path,
-                                all_tests=call_graph.get_all_test_node_ids(),
-                                indexed_commit=head_sha or None,
+                                file_diffs=file_diffs,
                             )
-                            if warmed_idx.line_to_tests:
-                                warmed_idx.save(cov_cache)
-                    except Exception as exc:
-                        logger.debug("Skipped content-addressed coverage update: %s", exc)
-                else:
-                    inc_cov = IncrementalCoverageResult(line_coverage=None, branch_coverage=None)
+                            try:
+                                head_sha: str | None = None
+                                if clean_tree and baseline_targets is None and baseline_passed:
+                                    head_proc = subprocess.run(
+                                        ["git", "rev-parse", "HEAD"],
+                                        cwd=repo_path,
+                                        capture_output=True,
+                                        text=True,
+                                        encoding="utf-8",
+                                        errors="replace",
+                                    )
+                                    head_sha = (
+                                        head_proc.stdout.strip()
+                                        if head_proc.returncode == 0
+                                        else None
+                                    )
+                                if use_cov_context:
+                                    is_clean_baseline = bool(
+                                        clean_tree and baseline_targets is None and baseline_passed
+                                    )
+                                    index_store.update_from_coverage_file(
+                                        cov_file=baseline_out.coverage_data_path,
+                                        updated_test_files=(
+                                            stale_test_files if baseline_passed else None
+                                        ),
+                                        dirty_source_files=(
+                                            [] if clean_tree else changed_source_files
+                                        ),
+                                        is_clean_baseline=is_clean_baseline,
+                                        head_commit=head_sha,
+                                        target_lines_by_file=(
+                                            on_demand_target_lines
+                                            if (
+                                                impact.recall_confidence == "ON_DEMAND_LOCAL"
+                                                and not is_clean_baseline
+                                            )
+                                            else None
+                                        ),
+                                    )
+                                if (
+                                    use_cov_context
+                                    and clean_tree
+                                    and baseline_targets is None
+                                    and baseline_passed
+                                    and (coverage_index is None or impact.fallback_full_run)
+                                ):
+                                    warmed_idx = CoverageMapIndex.build_from_coverage_file(
+                                        cov_file=baseline_out.coverage_data_path,
+                                        repo_root=repo_path,
+                                        all_tests=call_graph.get_all_test_node_ids(),
+                                        indexed_commit=head_sha or None,
+                                    )
+                                    if warmed_idx.line_to_tests:
+                                        warmed_idx.save(cov_cache)
+                            except Exception as exc:
+                                logger.debug("Skipped content-addressed coverage update: %s", exc)
             else:
                 inc_cov = compute_incremental_coverage(
                     cov_file=repo_path / ".diffguard" / "__missing__.cov",
@@ -740,159 +845,83 @@ class PipelineOrchestrator:
                 )
 
             # 4. Diff-Level Byte-Offset AST Mutation Testing (with Stratified Sampling & Budget)
-            generator = MutantGenerator(include_v15=effective_config.mutation_include_v15)
-            all_mutants, skipped_eq = generator.generate_for_diffs(repo_path, file_diffs)
-            total_candidates = len(all_mutants)
-            was_sampled = (
-                effective_config.max_mutants_per_run > 0
-                and total_candidates > effective_config.max_mutants_per_run
-            )
-            mutants = select_stratified_mutants(all_mutants, effective_config.max_mutants_per_run)
-            mutant_runner = MutantRunner(config=effective_config)
+            rem_before_mut = _remaining()
+            if not truncated and rem_before_mut is not None and rem_before_mut <= 0:
+                truncated = True
+                truncation_reason = (
+                    "TIME_BUDGET_TRUNCATED: time budget expired before mutation testing could run."
+                )
 
-            if mutants:
-                eff_line_routes: dict[str, dict[int, list[str]]] = {
-                    fp: {int(ln): list(tids) for ln, tids in lm.items()}
-                    for fp, lm in inc_cov.line_to_tests_by_file.items()
-                }
-                for fd in file_diffs:
-                    if fd.is_test_file or fd.change_type == ChangeType.DELETED:
-                        continue
-                    cached_routes = index_store.lookup_file_coverage(fd, base_ref=base_lookup_ref)
-                    if cached_routes:
-                        merged_fp = eff_line_routes.setdefault(fd.file_path, {})
-                        for ln, tids in cached_routes.items():
-                            ln_int = int(ln)
-                            existing_tids = merged_fp.setdefault(ln_int, [])
-                            for tid in tids:
-                                if tid not in existing_tids:
-                                    existing_tids.append(tid)
-                # Recompute uncovered lines/coverage when persisted IndexStore fills Turn 2+ gaps.
-                if inc_cov.uncovered_lines_by_file and inc_cov.total_executable_changed_lines > 0:
-                    updated_uncov: dict[str, list[int]] = {}
-                    filled_count = 0
-                    for fp, lines in inc_cov.uncovered_lines_by_file.items():
-                        fp_routes = eff_line_routes.get(fp, {})
-                        remaining_lines = [ln for ln in lines if ln not in fp_routes]
-                        filled_count += len(lines) - len(remaining_lines)
-                        if remaining_lines:
-                            updated_uncov[fp] = remaining_lines
-                    if filled_count > 0:
-                        new_cov_lines = min(
-                            inc_cov.total_executable_changed_lines,
-                            inc_cov.covered_changed_lines + filled_count,
-                        )
-                        inc_cov = inc_cov.model_copy(
-                            update={
-                                "uncovered_lines_by_file": updated_uncov,
-                                "covered_changed_lines": new_cov_lines,
-                                "line_coverage": round(
-                                    new_cov_lines / inc_cov.total_executable_changed_lines,
-                                    4,
-                                ),
-                            }
-                        )
-                stored_durations = index_store.get_test_durations_ms()
-                priority_test_nodeids = _extract_diff_test_nodeids(repo_path, ctx)
+            if not truncated:
+                generator = MutantGenerator(include_v15=effective_config.mutation_include_v15)
+                all_mutants, skipped_eq = generator.generate_for_diffs(repo_path, file_diffs)
+                total_candidates = len(all_mutants)
+                was_sampled = (
+                    effective_config.max_mutants_per_run > 0
+                    and total_candidates > effective_config.max_mutants_per_run
+                )
+                mutants = select_stratified_mutants(
+                    all_mutants, effective_config.max_mutants_per_run
+                )
+                mutant_runner = MutantRunner(config=effective_config)
 
-                # Cross-turn KILLED cache lookup (ONLY when baseline pytest returned rc == 0).
-                dg_version = get_diffguard_version()
-                source_sha_by_file: dict[str, str] = {}
-                cached_killed_by_key: dict[str, str] = {}
-                if baseline_exit_code == 0:
-                    keys_by_src_sha: dict[str, list[str]] = {}
-                    for item in mutants:
-                        norm_fp = normalize_repo_path(item.mutant.file_path)
-                        if norm_fp not in source_sha_by_file:
-                            info = file_sha256(repo_path / norm_fp)
-                            if info is not None:
-                                source_sha_by_file[norm_fp] = info[0]
-                        src_sha = source_sha_by_file.get(norm_fp)
-                        if not src_sha:
+                if mutants:
+                    eff_line_routes: dict[str, dict[int, list[str]]] = {
+                        fp: {int(ln): list(tids) for ln, tids in lm.items()}
+                        for fp, lm in inc_cov.line_to_tests_by_file.items()
+                    }
+                    # Historical IndexStore routes are ONLY used for test prioritization on lines
+                    # already observed executed in the current run — never to backfill coverage or
+                    # override current-run `uncovered_lines_by_file` / `NO_COVERAGE`.
+                    for fd in file_diffs:
+                        if fd.is_test_file or fd.change_type == ChangeType.DELETED:
                             continue
-                        m_key = build_mutant_cache_key(
-                            item.mutant.file_path,
-                            item.mutant.line_no,
-                            item.mutant.end_line,
-                            item.mutant.operator_name,
-                            item.mutant.original_code,
-                            item.mutant.mutated_code,
+                        norm_fp = normalize_repo_path(fd.file_path)
+                        curr_uncov = set(inc_cov.uncovered_lines_by_file.get(norm_fp, ()))
+                        cached_routes = index_store.lookup_file_coverage(
+                            fd, base_ref=base_lookup_ref
                         )
-                        keys_by_src_sha.setdefault(src_sha, []).append(m_key)
-                    for src_sha, m_keys in keys_by_src_sha.items():
-                        cached_killed_by_key.update(
-                            index_store.lookup_cached_killed_mutants(
-                                source_file_sha256=src_sha,
-                                mutant_keys=m_keys,
-                                diffguard_version=dg_version,
-                            )
-                        )
+                        if cached_routes:
+                            merged_fp = eff_line_routes.setdefault(fd.file_path, {})
+                            for ln, tids in cached_routes.items():
+                                ln_int = int(ln)
+                                if ln_int in curr_uncov:
+                                    continue
+                                existing_tids = merged_fp.setdefault(ln_int, [])
+                                for tid in tids:
+                                    if tid not in existing_tids:
+                                        existing_tids.append(tid)
+                    stored_durations = index_store.get_test_durations_ms()
+                    priority_test_nodeids = _extract_diff_test_nodeids(repo_path, ctx)
 
-                remaining_budget: float | None = None
-                if deadline is not None:
-                    remaining_budget = deadline - time.monotonic()
-                    if remaining_budget <= 0:
+                    remaining_budget = _remaining()
+                    if remaining_budget is not None and remaining_budget <= 0:
                         truncated = True
-                if not truncated:
-                    mut_selected_tests: list[str] | None = (
-                        [] if impact.recall_confidence == "NO_COVERAGE" else baseline_targets
-                    )
-                    mutation_summary = await mutant_runner.run_async(
-                        mutants=mutants,
-                        sandbox=sandbox,
-                        selected_tests=mut_selected_tests,
-                        skipped_equivalent_count=skipped_eq,
-                        total_candidates=total_candidates,
-                        sampled=was_sampled,
-                        uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
-                        line_to_tests_by_file=eff_line_routes,
-                        test_durations_ms=stored_durations,
-                        time_budget_sec=remaining_budget,
-                        progress_callback=progress_callback,
-                        priority_test_nodeids=priority_test_nodeids,
-                        cached_killed_by_key=cached_killed_by_key,
-                    )
-                    truncated = bool(mutation_summary.truncated)
-                    cached_killed_total = int(mutation_summary.cached_killed_total)
-
-                    # Persist newly killed (non-cached) mutants ONLY when baseline rc == 0.
-                    if baseline_exit_code == 0 and mutation_summary.killed > cached_killed_total:
-                        newly_killed = getattr(mutant_runner, "_last_newly_killed", None) or []
-                        if newly_killed:
-                            fp_cache: dict[
-                                str,
-                                tuple[
-                                    str,
-                                    tuple[str, dict[tuple[str | None, str], str]] | None,
-                                ],
-                            ] = {}
-                            cache_entries: list[tuple[str, str, str, str, str, str]] = []
-                            for km in newly_killed:
-                                if km.status != MutantStatus.KILLED or not km.killing_test:
-                                    continue
-                                norm_fp = normalize_repo_path(km.file_path)
-                                src_sha = source_sha_by_file.get(norm_fp)
-                                if not src_sha:
-                                    continue
-                                test_fp = compute_test_cache_fingerprints(
-                                    repo_path, km.killing_test, _file_cache=fp_cache
-                                )
-                                if test_fp is None:
-                                    continue
-                                canon_nid, func_sha, non_test_sha = test_fp
-                                m_key = build_mutant_cache_key(
-                                    km.file_path,
-                                    km.line_no,
-                                    km.end_line,
-                                    km.operator_name,
-                                    km.original_code,
-                                    km.mutated_code,
-                                )
-                                cache_entries.append(
-                                    (src_sha, m_key, canon_nid, func_sha, non_test_sha, dg_version)
-                                )
-                            if cache_entries:
-                                index_store.upsert_mutant_kill_cache(cache_entries)
+                        truncation_reason = (
+                            "TIME_BUDGET_TRUNCATED: time budget expired before mutation testing "
+                            "could run."
+                        )
+                    if not truncated:
+                        mut_selected_tests: list[str] | None = (
+                            [] if impact.recall_confidence == "NO_COVERAGE" else baseline_targets
+                        )
+                        mutation_summary = await mutant_runner.run_async(
+                            mutants=mutants,
+                            sandbox=sandbox,
+                            selected_tests=mut_selected_tests,
+                            skipped_equivalent_count=skipped_eq,
+                            total_candidates=total_candidates,
+                            sampled=was_sampled,
+                            uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
+                            line_to_tests_by_file=eff_line_routes,
+                            test_durations_ms=stored_durations,
+                            time_budget_sec=remaining_budget,
+                            progress_callback=progress_callback,
+                            priority_test_nodeids=priority_test_nodeids,
+                        )
+                        if mutation_summary.truncated:
+                            truncated = True
+                        cached_killed_total = 0
 
             hook_fallback_count = max(
                 int(getattr(sandbox, "hook_fallback_count", 0) or 0),
@@ -912,6 +941,8 @@ class PipelineOrchestrator:
             recall_confidence=impact.recall_confidence,
             deletion_audit_warnings=deletion_audit_warnings,
             truncated=truncated,
+            scope_degradation_reason=scope_degradation_reason,
+            truncation_reason=truncation_reason,
         )
 
         verdict = GateVerdict(

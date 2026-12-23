@@ -45,7 +45,7 @@ def compute_incremental_coverage(
         total = sum(len(v) for v in uncovered.values())
         return IncrementalCoverageResult(
             line_coverage=0.0,
-            branch_coverage=0.0,
+            branch_coverage=None,
             total_executable_changed_lines=total,
             covered_changed_lines=0,
             uncovered_lines_by_file=uncovered,
@@ -100,6 +100,12 @@ def compute_incremental_coverage(
         if matched_measured is None:
             total_exec_lines += len(exec_changed)
             uncovered_by_file[rel] = exec_changed
+            arcs_by_src_unmeasured: dict[int, set[tuple[int, int]]] = {}
+            for arc in all_possible_arcs:
+                arcs_by_src_unmeasured.setdefault(arc[0], set()).add(arc)
+            for src_ln, outgoing in arcs_by_src_unmeasured.items():
+                if src_ln in changed_set and len(outgoing) > 1:
+                    total_branches += len(outgoing)
             continue
 
         executed_lines = set(cov_data.lines(matched_measured) or [])
@@ -161,11 +167,13 @@ def compute_incremental_coverage(
         )
 
     line_cov = covered_exec_lines / total_exec_lines
-    branch_cov = (taken_branches / total_branches) if total_branches > 0 else line_cov
+    branch_cov: float | None = (taken_branches / total_branches) if total_branches > 0 else None
 
     return IncrementalCoverageResult(
         line_coverage=round(min(1.0, max(0.0, line_cov)), 4),
-        branch_coverage=round(min(1.0, max(0.0, branch_cov)), 4),
+        branch_coverage=(
+            round(min(1.0, max(0.0, branch_cov)), 4) if branch_cov is not None else None
+        ),
         total_executable_changed_lines=total_exec_lines,
         covered_changed_lines=covered_exec_lines,
         uncovered_lines_by_file=uncovered_by_file,

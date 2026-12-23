@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
@@ -868,14 +869,17 @@ class DiffGuardMCPServer:
         *,
         progress_callback: ProgressCallback | None = None,
     ) -> dict[str, Any]:
+        entry_ts = time.monotonic()
+        raw_budget = args.get("time_budget_sec", self.config.mcp_time_budget_sec)
+        time_budget_sec = float(raw_budget) if raw_budget is not None else None
+        entry_deadline = (entry_ts + time_budget_sec) if time_budget_sec is not None else None
+
         ctx = await asyncio.to_thread(self._build_diff_context, args)
         repo = ctx.repo_path
         static_only = bool(args.get("static_only", False) or args.get("fast", False))
         allow_full_fallback = bool(args.get("allow_full_fallback", False))
         on_demand_coverage = (not static_only) and (not allow_full_fallback)
         max_mutants = int(args.get("max_mutants", 12))
-        raw_budget = args.get("time_budget_sec", self.config.mcp_time_budget_sec)
-        time_budget_sec = float(raw_budget) if raw_budget is not None else None
 
         updates: dict[str, Any] = {
             "src_dir": ctx.src_dir,
@@ -900,6 +904,7 @@ class DiffGuardMCPServer:
             run_cfg,
             diff_context=ctx,
             progress_callback=progress_callback,
+            deadline=entry_deadline,
         )
 
         recommended_files = {

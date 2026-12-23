@@ -55,6 +55,8 @@ class GateEvaluator:
         recall_confidence: str = "HIGH_DYNAMIC",
         deletion_audit_warnings: list[str] | None = None,
         truncated: bool = False,
+        scope_degradation_reason: str | None = None,
+        truncation_reason: str | None = None,
     ) -> tuple[GateStatus, list[str]]:
         reasons: list[str] = []
         status = GateStatus.PASS
@@ -149,9 +151,15 @@ class GateEvaluator:
             if status == GateStatus.PASS:
                 status = GateStatus.PARTIAL
             reasons.append(
-                "TIME_BUDGET_TRUNCATED: mutation testing reached time budget before "
+                truncation_reason
+                or "TIME_BUDGET_TRUNCATED: mutation testing reached time budget before "
                 "evaluating all mutants."
             )
+
+        if scope_degradation_reason:
+            if status == GateStatus.PASS:
+                status = GateStatus.PARTIAL
+            reasons.append(f"PARTIAL_LOCAL_SCOPE: {scope_degradation_reason}")
 
         if (
             mutation_summary is None

@@ -540,3 +540,33 @@ def test_local_sandbox_falls_back_to_repo_diffguard_tmp_when_gettempdir_inside_r
 
     assert mkdtemp_called is False
     assert not artifact_dir.exists()
+
+
+def test_compute_incremental_coverage_branchless_returns_none(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "pure.py").write_text(
+        "def is_pos(x: int) -> bool:\n    return x > 0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_pure.py").write_text(
+        "from src.pure import is_pos\ndef test_is_pos():\n    assert is_pos(1) is True\n",
+        encoding="utf-8",
+    )
+
+    cfg = DiffGuardConfig(src_dir="src")
+    with LocalSandboxRunner(tmp_path, cfg) as sandbox:
+        out = sandbox.run_pytest(collect_coverage=True, cov_target="src")
+        assert out.result.exit_code == 0
+        assert out.coverage_data_path is not None
+
+        diffs = [
+            FileDiff(
+                file_path="src/pure.py",
+                change_type=ChangeType.MODIFIED,
+                added_lines=[2],
+            )
+        ]
+        cov_res = compute_incremental_coverage(out.coverage_data_path, tmp_path, diffs)
+        assert cov_res.line_coverage == 1.0
+        assert cov_res.branch_coverage is None

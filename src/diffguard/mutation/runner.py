@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from diffguard.config import DiffGuardConfig
-from diffguard.impact.index_store import build_mutant_cache_key
 from diffguard.models.mutation import Mutant, MutantStatus, MutationSummary
 from diffguard.mutation.generator import GeneratedMutant
 from diffguard.sandbox.runner import BaseSandboxRunner, SandboxExecutionOutput
@@ -225,33 +224,6 @@ def _prepend_priority_tests(
     return merged[:max_tests] if max_tests > 0 else merged
 
 
-def _lookup_cached_kill(
-    item: GeneratedMutant,
-    cached_killed_by_key: dict[str, str] | None,
-) -> Mutant | None:
-    if not cached_killed_by_key:
-        return None
-    m = item.mutant
-    key = build_mutant_cache_key(
-        m.file_path,
-        m.line_no,
-        m.end_line,
-        m.operator_name,
-        m.original_code,
-        m.mutated_code,
-    )
-    killer = cached_killed_by_key.get(key)
-    if killer is None:
-        return None
-    return m.model_copy(
-        update={
-            "status": MutantStatus.KILLED,
-            "killing_test": killer,
-            "duration_ms": 0,
-        }
-    )
-
-
 class MutantRunner:
     """并发变异测试执行器：多行并集行级路由 + Top-15 快速排序 + 严格 7 级裁决。"""
 
@@ -274,10 +246,7 @@ class MutantRunner:
         cached_killed_by_key: dict[str, str] | None = None,
     ) -> tuple[Mutant | None, list[str] | None, str | None]:
         """Run preflight checks and test routing; returns `(short_circuit, targets, warn)`."""
-        cached_hit = _lookup_cached_kill(item, cached_killed_by_key)
-        if cached_hit is not None:
-            return cached_hit, None, None
-
+        del cached_killed_by_key
         m = item.mutant
         norm_fp = normalize_repo_path(m.file_path)
         end_ln = m.end_line if m.end_line and m.end_line >= m.line_no else m.line_no
@@ -520,6 +489,7 @@ class MutantRunner:
         cached_killed_by_key: dict[str, str] | None = None,
     ) -> MutationSummary:
         """Execute generated mutants concurrently (sync ThreadPool) and aggregate summary."""
+        del cached_killed_by_key
         eff_candidates = total_candidates if total_candidates is not None else len(mutants)
         if not mutants:
             return _empty_summary(eff_candidates, sampled, skipped_equivalent_count)
@@ -535,17 +505,10 @@ class MutantRunner:
         state_lock = threading.Lock()
         unsafe_warnings: list[str] = []
         hook_fallbacks = [0]
-        cached_killed_count = [0]
         self._last_newly_killed = []
         newly_killed_local: list[Mutant] = []
 
         def _evaluate_one(item: GeneratedMutant) -> Mutant:
-            cached_hit = _lookup_cached_kill(item, cached_killed_by_key)
-            if cached_hit is not None:
-                with state_lock:
-                    cached_killed_count[0] += 1
-                return cached_hit
-
             short_circuit, effective_targets, warn_msg = self._prepare_mutant(
                 item,
                 is_local_sandbox=is_local_sandbox,
@@ -597,7 +560,7 @@ class MutantRunner:
             hook_fallbacks=hook_fallbacks[0],
             unsafe_warnings=unsafe_warnings,
             truncated=False,
-            cached_killed_total=cached_killed_count[0],
+            cached_killed_total=0,
         )
 
     async def run_async(
@@ -620,6 +583,7 @@ class MutantRunner:
         cached_killed_by_key: dict[str, str] | None = None,
     ) -> MutationSummary:
         """Execute mutants concurrently on the active event loop with budget & progress."""
+        del cached_killed_by_key
         eff_candidates = total_candidates if total_candidates is not None else len(mutants)
         if not mutants:
             return _empty_summary(eff_candidates, sampled, skipped_equivalent_count)
@@ -638,7 +602,6 @@ class MutantRunner:
 
         unsafe_warnings: list[str] = []
         hook_fallbacks = 0
-        cached_killed_count = 0
         self._last_newly_killed = []
         newly_killed_async: list[Mutant] = []
         truncated = False
@@ -647,11 +610,7 @@ class MutantRunner:
         total = len(mutants)
 
         async def _eval_one(item: GeneratedMutant) -> Mutant | None:
-            nonlocal hook_fallbacks, cached_killed_count, truncated
-            cached_hit = _lookup_cached_kill(item, cached_killed_by_key)
-            if cached_hit is not None:
-                cached_killed_count += 1
-                return cached_hit
+            nonlocal hook_fallbacks, truncated
             async with sem:
                 short_circuit, effective_targets, warn_msg = self._prepare_mutant(
                     item,
@@ -674,9 +633,9 @@ class MutantRunner:
                     if remaining <= 0:
                         truncated = True
                         return None
-                    per_timeout = max(1, min(self.config.sandbox_timeout_sec, int(remaining) + 1))
+                    per_timeout = min(float(self.config.sandbox_timeout_sec), max(0.05, remaining))
                 else:
-                    per_timeout = self.config.sandbox_timeout_sec
+                    per_timeout = float(self.config.sandbox_timeout_sec)
 
                 exec_out = await sandbox.run_pytest_async(
                     tests=effective_targets,
@@ -697,25 +656,50 @@ class MutantRunner:
                     newly_killed_async.append(mutant)
                 return mutant
 
-        tasks = [asyncio.create_task(_eval_one(item)) for item in mutants]
+        pending_tasks: set[asyncio.Task[Mutant | None]] = {
+            asyncio.create_task(_eval_one(item)) for item in mutants
+        }
+        all_tasks = list(pending_tasks)
         try:
-            for fut in asyncio.as_completed(tasks):
-                result = await fut
-                if result is None:
-                    continue
-                evaluated.append(result)
-                completed += 1
-                if progress_callback is not None:
-                    msg = f"{result.file_path}:{result.line_no} -> {result.status.value}"
-                    await progress_callback(completed, total, msg)
-                if deadline is not None and time.monotonic() >= deadline:
-                    truncated = True
-                    for pending in tasks:
-                        if not pending.done():
+            while pending_tasks:
+                if deadline is not None:
+                    wait_rem = deadline - time.monotonic()
+                    if wait_rem <= 0:
+                        truncated = True
+                        for pending in pending_tasks:
                             pending.cancel()
+                        break
+                    done, pending_tasks = await asyncio.wait(
+                        pending_tasks,
+                        timeout=wait_rem,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        truncated = True
+                        for pending in pending_tasks:
+                            pending.cancel()
+                        break
+                else:
+                    done, pending_tasks = await asyncio.wait(
+                        pending_tasks,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                for fut in done:
+                    result = await fut
+                    if result is None:
+                        continue
+                    evaluated.append(result)
+                    completed += 1
+                    if progress_callback is not None:
+                        msg = f"{result.file_path}:{result.line_no} -> {result.status.value}"
+                        await progress_callback(completed, total, msg)
+                if deadline is not None and time.monotonic() >= deadline and pending_tasks:
+                    truncated = True
+                    for pending in pending_tasks:
+                        pending.cancel()
                     break
         finally:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*all_tasks, return_exceptions=True)
 
         self._last_newly_killed = newly_killed_async
 
@@ -730,5 +714,5 @@ class MutantRunner:
             hook_fallbacks=hook_fallbacks,
             unsafe_warnings=unsafe_warnings,
             truncated=truncated,
-            cached_killed_total=cached_killed_count,
+            cached_killed_total=0,
         )

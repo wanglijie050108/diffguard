@@ -1176,10 +1176,10 @@ async def test_mcp_exposes_version_package_path_and_no_applicable_mutants_signal
 
 
 @pytest.mark.asyncio
-async def test_v23_warm_turn_skips_cov_context_injects_new_nodeid_and_caches_killed(
+async def test_v23_warm_turn_skips_cov_context_injects_new_nodeid_no_cache_skip(
     tmp_path: Path,
 ) -> None:
-    """Warm turn uses cov_context=False, prioritizes new test nodeid, and caches KILLED only."""
+    """Warm turn uses cov_context=False, prioritizes new test nodeid, and never skips execution."""
     _git(tmp_path, "init")
     _git(tmp_path, "config", "user.email", "dev@example.com")
     _git(tmp_path, "config", "user.name", "Dev")
@@ -1234,11 +1234,11 @@ async def test_v23_warm_turn_skips_cov_context_injects_new_nodeid_and_caches_kil
         {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
     )
     assert t2["cov_context_used"] is False
-    assert t2["cached_killed_total"] >= t1_killed
+    assert t2["cached_killed_total"] == 0
     assert t2["mutation"]["killed"] > t1_killed
     assert t2["mutation"]["survived"] == 0
 
-    # Turn 3 (append unrelated test): ALL killed mutants from Turn 2 must hit cache!
+    # Turn 3 (append unrelated test): all mutants still re-execute (cached_killed_total == 0).
     t2_killed = t2["mutation"]["killed"]
     test_file.write_text(
         test_file.read_text(encoding="utf-8")
@@ -1250,44 +1250,10 @@ async def test_v23_warm_turn_skips_cov_context_injects_new_nodeid_and_caches_kil
         {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
     )
     assert t3["cov_context_used"] is False
-    assert t3["cached_killed_total"] == t2_killed
+    assert t3["cached_killed_total"] == 0
+    assert t3["mutation"]["killed"] == t2_killed
     assert t3["test_exemplars"] == []
     assert "test_exemplars_note" not in t3
-
-    # Turn 4 (modify killing test body): cache for that test invalidates.
-    orig_test_text = test_file.read_text(encoding="utf-8")
-    test_file.write_text(
-        orig_test_text.replace("assert check(helper_base()) == 0", "assert check(10) == 0"),
-        encoding="utf-8",
-    )
-    t4 = await server.call_tool_async(
-        "diffguard_check_diff",
-        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
-    )
-    assert t4["cached_killed_total"] < t2_killed
-    assert t4["mutation"]["killed"] == t2_killed
-
-    # Turn 5 (modify non-test helper in same test file): ALL cached kills invalidate!
-    test_file.write_text(
-        test_file.read_text(encoding="utf-8").replace("return 10", "return 10 + 0"),
-        encoding="utf-8",
-    )
-    t5 = await server.call_tool_async(
-        "diffguard_check_diff",
-        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
-    )
-    assert t5["cached_killed_total"] == 0
-
-    # Turn 6 (modify source file): source SHA changes so ALL cached kills invalidate!
-    src_file.write_text(
-        "def check(x: int) -> int:\n    if x > 10:\n        return 1\n    return -0\n",
-        encoding="utf-8",
-    )
-    t6 = await server.call_tool_async(
-        "diffguard_check_diff",
-        {"repo_path": str(tmp_path), "working_tree": True, "max_mutants": 12},
-    )
-    assert t6["cached_killed_total"] == 0
 
 
 def test_v23_test_exemplars_priority_parametrize_fold_and_cap(tmp_path: Path) -> None:
@@ -1497,3 +1463,229 @@ async def test_v231_mutation_hints_static_symbol_discovery_without_target_test_f
     assert sum(len(e["code"]) for e in exemplars) <= 1200
     assert hints["test_exemplars_note"] == TEST_EXEMPLARS_NOTE
     assert not (tmp_path / ".diffguard" / "index.db").exists()
+
+
+def _init_minimal_repo(repo: Path, files: dict[str, str]) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+
+@pytest.mark.asyncio
+async def test_v24_p0_same_line_identical_expr_no_warm_cache_false_pass(
+    tmp_path: Path,
+) -> None:
+    """Counterexample 1: `(x > 0, x > 0)` testing only `[0]` must WARN on cold, warm, and clean."""
+    base = {
+        "src/app.py": "def flags(x):\n    return (False, False)\n",
+        "tests/test_app.py": (
+            "from app import flags\n\ndef test_flags():\n    assert flags(0)[0] is False\n"
+        ),
+    }
+    diff_src = "def flags(x):\n    return (x > 0, x > 0)\n"
+
+    r_main = tmp_path / "main"
+    _init_minimal_repo(r_main, base)
+    (r_main / "src" / "app.py").write_text(diff_src, encoding="utf-8")
+    srv = DiffGuardMCPServer(default_repo_path=r_main)
+    cold = await srv.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_main), "working_tree": True}
+    )
+    warm = await srv.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_main), "working_tree": True}
+    )
+
+    r_clean = tmp_path / "clean"
+    _init_minimal_repo(r_clean, base)
+    (r_clean / "src" / "app.py").write_text(diff_src, encoding="utf-8")
+    srv_clean = DiffGuardMCPServer(default_repo_path=r_clean)
+    clean = await srv_clean.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_clean), "working_tree": True}
+    )
+
+    for res in (cold, warm, clean):
+        assert res["verdict"] == "WARN"
+        assert res["cached_killed_total"] == 0
+        assert res["incremental_line_coverage"] == 1.0
+        assert res["incremental_branch_coverage"] is None
+        assert res["mutation"]["killed"] == 2
+        assert res["mutation"]["survived"] == 1
+
+
+@pytest.mark.asyncio
+async def test_v24_p0_conftest_change_invalidates_and_marks_partial_scope(
+    tmp_path: Path,
+) -> None:
+    """Counterexample 2: editing `tests/conftest.py` invalidates verdict and flags scope."""
+    base = {
+        "src/app.py": "def is_pos(x):\n    return False\n",
+        "tests/conftest.py": "import pytest\n\n@pytest.fixture\ndef sample_x():\n    return 0\n",
+        "tests/test_app.py": (
+            "from app import is_pos\n\n"
+            "def test_is_pos(sample_x):\n"
+            "    assert is_pos(sample_x) is False\n"
+        ),
+    }
+    diff_src = "def is_pos(x):\n    return x > 0\n"
+    conftest_minus_one = "import pytest\n\n@pytest.fixture\ndef sample_x():\n    return -1\n"
+
+    r_main = tmp_path / "main"
+    _init_minimal_repo(r_main, base)
+    (r_main / "src" / "app.py").write_text(diff_src, encoding="utf-8")
+    srv = DiffGuardMCPServer(default_repo_path=r_main)
+    cold = await srv.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_main), "working_tree": True}
+    )
+    assert cold["verdict"] == "PASS"
+    assert cold["cached_killed_total"] == 0
+    assert cold["mutation"]["killed"] == 2
+    assert cold["mutation"]["survived"] == 0
+
+    (r_main / "tests" / "conftest.py").write_text(conftest_minus_one, encoding="utf-8")
+    warm = await srv.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_main), "working_tree": True}
+    )
+
+    r_clean = tmp_path / "clean"
+    _init_minimal_repo(r_clean, base)
+    (r_clean / "src" / "app.py").write_text(diff_src, encoding="utf-8")
+    (r_clean / "tests" / "conftest.py").write_text(conftest_minus_one, encoding="utf-8")
+    srv_clean = DiffGuardMCPServer(default_repo_path=r_clean)
+    clean = await srv_clean.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_clean), "working_tree": True}
+    )
+
+    for res in (warm, clean):
+        assert res["verdict"] == "WARN"
+        assert res["cached_killed_total"] == 0
+        assert res["mutation"]["killed"] == 1
+        assert res["mutation"]["survived"] == 1
+        assert any("conftest.py" in r for r in res["summary_reasons"])
+
+    # When conftest.py changes without breaking local mutants, on-demand mode must return PARTIAL.
+    r_partial = tmp_path / "partial"
+    _init_minimal_repo(r_partial, base)
+    (r_partial / "src" / "app.py").write_text(diff_src, encoding="utf-8")
+    (r_partial / "tests" / "conftest.py").write_text(
+        "import pytest\n\n@pytest.fixture\ndef sample_x():\n    return 0  # touched\n",
+        encoding="utf-8",
+    )
+    srv_partial = DiffGuardMCPServer(default_repo_path=r_partial)
+    partial_res = await srv_partial.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_partial), "working_tree": True}
+    )
+    assert partial_res["verdict"] == "PARTIAL"
+    assert any("PARTIAL_LOCAL_SCOPE" in r for r in partial_res["summary_reasons"])
+    assert any("conftest.py" in r for r in partial_res["summary_reasons"])
+
+
+@pytest.mark.asyncio
+async def test_v24_p0_historical_routes_never_whitewash_zero_coverage(
+    tmp_path: Path,
+) -> None:
+    """Counterexample 3: changing test body to `assert True` reports 0% cov & no_coverage."""
+    base = {
+        "src/app.py": "def is_pos(x):\n    return False\n",
+        "tests/test_app.py": (
+            "from app import is_pos\n\ndef test_is_pos():\n    assert is_pos(0) is False\n"
+        ),
+    }
+    diff_src = "def is_pos(x):\n    return x > 0\n"
+    empty_test = "from app import is_pos\n\ndef test_is_pos():\n    assert True\n"
+
+    r_main = tmp_path / "main"
+    _init_minimal_repo(r_main, base)
+    (r_main / "src" / "app.py").write_text(diff_src, encoding="utf-8")
+    srv = DiffGuardMCPServer(default_repo_path=r_main)
+    cold = await srv.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_main), "working_tree": True}
+    )
+    assert cold["verdict"] == "PASS"
+    assert cold["incremental_line_coverage"] == 1.0
+    assert cold["incremental_branch_coverage"] is None
+
+    (r_main / "tests" / "test_app.py").write_text(empty_test, encoding="utf-8")
+    warm = await srv.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_main), "working_tree": True}
+    )
+
+    r_clean = tmp_path / "clean"
+    _init_minimal_repo(r_clean, base)
+    (r_clean / "src" / "app.py").write_text(diff_src, encoding="utf-8")
+    (r_clean / "tests" / "test_app.py").write_text(empty_test, encoding="utf-8")
+    srv_clean = DiffGuardMCPServer(default_repo_path=r_clean)
+    clean = await srv_clean.call_tool_async(
+        "diffguard_check_diff", {"repo_path": str(r_clean), "working_tree": True}
+    )
+
+    for res in (warm, clean):
+        assert res["verdict"] == "FAIL"
+        assert res["cached_killed_total"] == 0
+        assert res["incremental_line_coverage"] == 0.0
+        assert res["incremental_branch_coverage"] is None
+        assert res["uncovered_lines_by_file"] == {"src/app.py": [2]}
+        assert res["mutation"]["no_coverage"] == 2
+        assert res["mutation"]["survived"] == 0
+
+
+@pytest.mark.asyncio
+async def test_v24_p0_entry_deadline_truncates_promptly_without_floor_overrun(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Entry deadline bounds total run time and never inflates sandbox timeouts to 5s/8s floors."""
+    import time as time_mod
+
+    base = {
+        "src/app.py": "def is_pos(x):\n    return False\n",
+        "tests/test_app.py": (
+            "from app import is_pos\n\ndef test_is_pos():\n    assert is_pos(0) is False\n"
+        ),
+    }
+    r_tight = tmp_path / "tight"
+    _init_minimal_repo(r_tight, base)
+    (r_tight / "src" / "app.py").write_text("def is_pos(x):\n    return x > 0\n", encoding="utf-8")
+
+    srv = DiffGuardMCPServer(default_repo_path=r_tight, config=DiffGuardConfig(mutation_workers=1))
+    t0 = time_mod.monotonic()
+    tight_res = await srv.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(r_tight), "working_tree": True, "time_budget_sec": 0.05},
+    )
+    elapsed = time_mod.monotonic() - t0
+    assert elapsed < 3.0
+    assert tight_res["truncated"] is True
+    assert tight_res["gate_status"] == "PARTIAL"
+    assert any("TIME_BUDGET_TRUNCATED" in r for r in tight_res["summary_reasons"])
+
+    # Verify passed timeout_sec never exceeds remaining budget (no 5s/8s hardcoded floor).
+    r_spy = tmp_path / "spy"
+    _init_minimal_repo(r_spy, base)
+    (r_spy / "src" / "app.py").write_text("def is_pos(x):\n    return x > 0\n", encoding="utf-8")
+
+    seen_timeouts: list[float | None] = []
+    orig_run_async = LocalSandboxRunner.run_pytest_async
+
+    async def _spy_run_async(self, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout_sec"))
+        return await orig_run_async(self, **kwargs)
+
+    monkeypatch.setattr(LocalSandboxRunner, "run_pytest_async", _spy_run_async)
+    srv_spy = DiffGuardMCPServer(
+        default_repo_path=r_spy, config=DiffGuardConfig(mutation_workers=1)
+    )
+    await srv_spy.call_tool_async(
+        "diffguard_check_diff",
+        {"repo_path": str(r_spy), "working_tree": True, "time_budget_sec": 1.5},
+    )
+    assert seen_timeouts
+    for t_val in seen_timeouts:
+        assert t_val is not None
+        assert t_val <= 1.5

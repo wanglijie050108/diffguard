@@ -267,3 +267,46 @@ def test_gate_evaluator_critical_path_tiered_thresholds() -> None:
     )
     assert crit_fail == GateStatus.FAIL
     assert any("below fail threshold 70.0%" in r for r in fail_reasons)
+
+
+def test_gate_evaluator_and_markdown_render_branchless_na_and_partial_local_scope() -> None:
+    ev = GateEvaluator(DiffGuardConfig())
+    high_mut = MutationSummary(
+        total_generated=2, killed=2, survived=0, timeout_killed=0, skipped=0, mutation_score=1.0
+    )
+
+    status, reasons = ev.evaluate(True, 1.0, None, high_mut, [])
+    assert status == GateStatus.PASS
+    assert any("inc_branch_cov=N/A" in r for r in reasons)
+
+    partial_status, partial_reasons = ev.evaluate(
+        True,
+        1.0,
+        None,
+        high_mut,
+        [],
+        scope_degradation_reason=(
+            "Local on-demand mode skipped full-suite fallback despite: "
+            "Critical config or shared fixture modified: tests/conftest.py"
+        ),
+    )
+    assert partial_status == GateStatus.PARTIAL
+    assert any("PARTIAL_LOCAL_SCOPE" in r for r in partial_reasons)
+
+    md = render_markdown_report(
+        GateVerdict(
+            run_id="run_na",
+            status=status,
+            impact=ImpactResult(
+                selected_tests=["tests/test_a.py::test_1"],
+                selection_reasons=[],
+                total_tests_in_repo=1,
+                reduction_ratio=0.0,
+            ),
+            incremental_line_coverage=1.0,
+            incremental_branch_coverage=None,
+            mutation_summary=high_mut,
+            summary_reasons=reasons,
+        )
+    )
+    assert "| **Incremental Branch Coverage** | `N/A` |" in md

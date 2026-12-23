@@ -124,7 +124,7 @@ class BaseSandboxRunner(ABC):
         cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
-        timeout_sec: int | None = None,
+        timeout_sec: float | None = None,
     ) -> SandboxExecutionOutput:
         """Run pytest inside an isolated environment without mutating the host repository."""
 
@@ -138,7 +138,7 @@ class BaseSandboxRunner(ABC):
         cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
-        timeout_sec: int | None = None,
+        timeout_sec: float | None = None,
     ) -> SandboxExecutionOutput:
         """Async wrapper defaulting to `asyncio.to_thread(self.run_pytest, ...)`."""
         return await asyncio.to_thread(
@@ -729,7 +729,7 @@ def _run_subprocess_with_tree_kill(
     cmd: list[str],
     cwd: Path,
     env: dict[str, str],
-    timeout_sec: int,
+    timeout_sec: float,
 ) -> tuple[int, str, str, bool]:
     """Run subprocess in an isolated process group/session and kill the whole tree on timeout."""
     popen_kwargs: dict[str, Any] = {
@@ -838,7 +838,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         cov_context: bool,
         fail_fast: bool,
         extra_pytest_args: list[str] | None,
-        timeout_sec: int | None,
+        timeout_sec: float | None,
     ) -> SandboxExecutionOutput:
         assert self._artifact_dir is not None
         if not self._is_git_repo_with_head():
@@ -855,7 +855,11 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 force_copy=True,
             )
 
-        effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
+        effective_timeout = (
+            float(timeout_sec)
+            if timeout_sec is not None
+            else float(self.config.sandbox_timeout_sec)
+        )
         t0 = time.perf_counter()
         run_dir = self._artifact_dir / f"wt_{uuid.uuid4().hex}"
         wt_dir = run_dir / "repo"
@@ -993,7 +997,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
-        timeout_sec: int | None = None,
+        timeout_sec: float | None = None,
         force_copy: bool = False,
     ) -> SandboxExecutionOutput:
         if self._artifact_dir is None or self._workspace_pool is None:
@@ -1014,7 +1018,11 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 timeout_sec=timeout_sec,
             )
 
-        effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
+        effective_timeout = (
+            float(timeout_sec)
+            if timeout_sec is not None
+            else float(self.config.sandbox_timeout_sec)
+        )
         t0 = time.perf_counter()
 
         run_dir = self._artifact_dir / f"run_{uuid.uuid4().hex}"
@@ -1222,7 +1230,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         cov_context: bool,
         fail_fast: bool,
         extra_pytest_args: list[str] | None,
-        timeout_sec: int | None,
+        timeout_sec: float | None,
     ) -> SandboxExecutionOutput:
         assert self._artifact_dir is not None
         if not await asyncio.to_thread(self._is_git_repo_with_head):
@@ -1239,7 +1247,11 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 force_copy=True,
             )
 
-        effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
+        effective_timeout = (
+            float(timeout_sec)
+            if timeout_sec is not None
+            else float(self.config.sandbox_timeout_sec)
+        )
         t0 = time.perf_counter()
         run_dir = self._artifact_dir / f"wt_{uuid.uuid4().hex}"
         wt_dir = run_dir / "repo"
@@ -1379,7 +1391,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
         cov_context: bool = True,
         fail_fast: bool = False,
         extra_pytest_args: list[str] | None = None,
-        timeout_sec: int | None = None,
+        timeout_sec: float | None = None,
         force_copy: bool = False,
     ) -> SandboxExecutionOutput:
         """Execute pytest asynchronously on the caller's event loop with tree-kill cleanup."""
@@ -1401,7 +1413,11 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 timeout_sec=timeout_sec,
             )
 
-        effective_timeout = timeout_sec or self.config.sandbox_timeout_sec
+        effective_timeout = (
+            float(timeout_sec)
+            if timeout_sec is not None
+            else float(self.config.sandbox_timeout_sec)
+        )
         t0 = time.perf_counter()
 
         run_dir = self._artifact_dir / f"run_{uuid.uuid4().hex}"

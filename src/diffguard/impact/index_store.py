@@ -102,6 +102,9 @@ def file_sha256(path: Path) -> tuple[str, bytes] | None:
     return sha256_bytes(data), data
 
 
+_MUTANT_CACHE_KEY_VERSION = "v2"
+
+
 def build_mutant_cache_key(
     file_path: str,
     line_no: int,
@@ -109,12 +112,31 @@ def build_mutant_cache_key(
     operator_name: str,
     original_code: str,
     mutated_code: str,
+    *,
+    source_file_sha256: str = "",
+    mutated_source_sha256: str = "",
+    start_byte: int | None = None,
+    end_byte: int | None = None,
 ) -> str:
-    """Build a stable SHA-256 key identifying a mutant transformation."""
+    """Build a versioned SHA-256 key uniquely identifying a mutant transformation."""
     norm_fp = normalize_repo_path(file_path)
     end_ln = end_line if end_line is not None else line_no
+    sb = "" if start_byte is None else str(start_byte)
+    eb = "" if end_byte is None else str(end_byte)
     payload = "\x1f".join(
-        [norm_fp, str(line_no), str(end_ln), operator_name, original_code, mutated_code]
+        [
+            _MUTANT_CACHE_KEY_VERSION,
+            norm_fp,
+            source_file_sha256,
+            str(line_no),
+            str(end_ln),
+            sb,
+            eb,
+            operator_name,
+            original_code,
+            mutated_code,
+            mutated_source_sha256,
+        ]
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
