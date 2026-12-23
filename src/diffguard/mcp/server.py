@@ -644,9 +644,40 @@ class DiffGuardMCPServer:
         self,
         default_repo_path: Path | None = None,
         config: DiffGuardConfig | None = None,
+        *,
+        warm_pool: Any | None = None,
     ) -> None:
         self.default_repo_path = (default_repo_path or Path.cwd()).resolve()
         self.config = config or DiffGuardConfig()
+        self._warm_pool = warm_pool
+        self._owns_warm_pool = warm_pool is not None
+
+    def _get_warm_pool(self) -> Any:
+        if self._warm_pool is None:
+            from diffguard.sandbox.warm_worker import get_shared_warm_pool
+
+            self._warm_pool = get_shared_warm_pool()
+            self._owns_warm_pool = False
+        return self._warm_pool
+
+    def warm_up(self, repo_path: Path | None = None) -> None:
+        """Asynchronously pre-warm one blank disposable pytest worker."""
+        from diffguard.utils import resolve_target_python
+
+        target_repo = (repo_path or self.default_repo_path).resolve()
+        target_py = resolve_target_python(target_repo, configured_python=self.config.target_python)
+        self._get_warm_pool().prewarm(target_py)
+
+    def close(self) -> None:
+        """Terminate any idle pre-warmed worker owned by this dispatcher."""
+        if self._warm_pool is not None and self._owns_warm_pool:
+            self._warm_pool.close()
+
+    def __enter__(self) -> "DiffGuardMCPServer":
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
 
     def _resolve_repo(self, args: dict[str, Any]) -> Path:
         raw = str(args.get("repo_path") or "").strip()
@@ -693,6 +724,7 @@ class DiffGuardMCPServer:
     def _tool_mutation_hints(self, args: dict[str, Any]) -> dict[str, Any]:
         ctx = self._build_diff_context(args)
         repo = ctx.repo_path
+        self.warm_up(repo)
         max_mutants = int(args.get("max_mutants", 25))
         source_diffs = [
             fd
@@ -905,6 +937,7 @@ class DiffGuardMCPServer:
             diff_context=ctx,
             progress_callback=progress_callback,
             deadline=entry_deadline,
+            warm_pool=self._get_warm_pool() if on_demand_coverage else None,
         )
 
         recommended_files = {
@@ -990,6 +1023,8 @@ class DiffGuardMCPServer:
             "gate_status": verdict.status.value,
             "verdict": verdict.status.value,
             "recall_confidence": verdict.recall_confidence,
+            "execution_scope": verdict.execution_scope,
+            "unrun_scope_note": verdict.unrun_scope_note,
             "truncated": verdict.truncated,
             "cov_context_used": verdict.cov_context_used,
             "cached_killed_total": verdict.cached_killed_total,
@@ -1175,12 +1210,17 @@ async def _serve_stdio_async(
     from mcp.server.stdio import stdio_server
 
     server = build_official_mcp_server(repo_path=repo_path, config=config)
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            server.create_initialization_options(),
-        )
+    try:
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(
+                read_stream,
+                write_stream,
+                server.create_initialization_options(),
+            )
+    finally:
+        from diffguard.sandbox.warm_worker import close_shared_warm_pool
+
+        close_shared_warm_pool()
 
 
 def run_mcp_stdio_server(

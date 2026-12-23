@@ -27,6 +27,7 @@ def render_markdown_report(verdict: GateVerdict) -> str:
         "| :--- | :--- |",
         f"| **Gate Status** | **{badge}** |",
         f"| **Recall Confidence** | `{verdict.recall_confidence}` |",
+        f"| **Execution Scope** | `{verdict.execution_scope}` |",
         (
             f"| **RTS Selected Tests** | `{len(verdict.impact.selected_tests)}` / "
             f"`{verdict.impact.total_tests_in_repo}` "
@@ -69,6 +70,9 @@ def render_markdown_report(verdict: GateVerdict) -> str:
         for reason in verdict.summary_reasons:
             lines.append(f"- {reason}")
         lines.append("")
+
+    if verdict.unrun_scope_note:
+        lines.append(f"> [!NOTE]\n> **Execution Scope:** {verdict.unrun_scope_note}\n")
 
     if verdict.impact.fallback_full_run:
         lines.append(

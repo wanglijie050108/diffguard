@@ -2,7 +2,7 @@
 
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field
 
@@ -44,6 +44,8 @@ class GateVerdict(BaseModel):
     status: GateStatus
     impact: ImpactResult
     recall_confidence: str = "HIGH_DYNAMIC"
+    execution_scope: Literal["FAST_ADDED_NODEIDS", "ON_DEMAND_LOCAL", "FULL"] = "FULL"
+    unrun_scope_note: str | None = None
     truncated: bool = False
     incremental_line_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
     incremental_branch_coverage: float | None = Field(default=None, ge=0.0, le=1.0)

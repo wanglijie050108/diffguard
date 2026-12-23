@@ -702,6 +702,7 @@ class MutantRunner:
             await asyncio.gather(*all_tasks, return_exceptions=True)
 
         self._last_newly_killed = newly_killed_async
+        self._last_evaluated: list[Mutant] = list(evaluated)
 
         if len(evaluated) < total and deadline is not None and time.monotonic() >= deadline:
             truncated = True

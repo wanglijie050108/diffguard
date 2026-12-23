@@ -68,16 +68,21 @@ def probe_target_pytest_plugins(target_python: str) -> dict[str, bool]:
         return cached
 
     probe_code = (
-        "import importlib.util, json; "
+        "import importlib.util, json, sys; "
         "print(json.dumps({"
         "'pytest_cov': bool(importlib.util.find_spec('pytest_cov')), "
-        "'pytest_randomly': bool(importlib.util.find_spec('pytest_randomly'))"
+        "'pytest_randomly': bool(importlib.util.find_spec('pytest_randomly')), "
+        "'has_monitoring': hasattr(sys, 'monitoring')"
         "}))"
     )
     popen_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    result: dict[str, bool] = {"pytest_cov": False, "pytest_randomly": False}
+    result: dict[str, bool] = {
+        "pytest_cov": False,
+        "pytest_randomly": False,
+        "has_monitoring": False,
+    }
     try:
         proc = subprocess.run([target_python, "-c", probe_code], **popen_kwargs)
         if proc.returncode == 0 and proc.stdout.strip():
@@ -86,6 +91,7 @@ def probe_target_pytest_plugins(target_python: str) -> dict[str, bool]:
                 result = {
                     "pytest_cov": bool(parsed.get("pytest_cov", False)),
                     "pytest_randomly": bool(parsed.get("pytest_randomly", False)),
+                    "has_monitoring": bool(parsed.get("has_monitoring", False)),
                 }
     except (OSError, subprocess.SubprocessError, ValueError):
         pass

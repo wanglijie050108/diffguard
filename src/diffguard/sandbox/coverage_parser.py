@@ -182,6 +182,21 @@ def compute_incremental_coverage(
     )
 
 
+def get_executable_changed_lines(host_source_file: Path, added_lines: list[int]) -> list[int]:
+    """Return sorted executable changed lines using coverage.py's PythonParser."""
+    changed_set = set(added_lines)
+    if not changed_set or not host_source_file.is_file():
+        return []
+    source_text = host_source_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        parser = PythonParser(text=source_text, filename=str(host_source_file))
+        parser.parse_source()
+        statements = set(parser.statements)
+    except CoverageException:
+        statements = set(_fallback_executable_lines(host_source_file, changed_set))
+    return sorted(statements & changed_set)
+
+
 def _fallback_executable_lines(file_path: Path, changed_set: set[int]) -> list[int]:
     if not file_path.is_file():
         return sorted(changed_set)

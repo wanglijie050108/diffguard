@@ -1,12 +1,19 @@
 """End-to-end deterministic DiffGuard verification pipeline orchestrator."""
 
 import ast
+import asyncio
 import hashlib
 import logging
+import os
+import shutil
 import subprocess
+import tempfile
 import time
+import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from diffguard.config import DiffGuardConfig
@@ -23,18 +30,23 @@ from diffguard.impact.selector import ImpactSelector
 from diffguard.models.diff import ChangeType
 from diffguard.models.execution import FailureCategory, FailureDiagnosis
 from diffguard.models.graph import ImpactResult, SelectionReason
-from diffguard.models.mutation import MutationSummary
+from diffguard.models.mutation import Mutant, MutantStatus, MutationSummary
 from diffguard.models.pipeline import GateVerdict, RunConfig
-from diffguard.mutation.generator import MutantGenerator, select_stratified_mutants
-from diffguard.mutation.runner import MutantRunner
+from diffguard.mutation.generator import (
+    GeneratedMutant,
+    MutantGenerator,
+    select_stratified_mutants,
+)
+from diffguard.mutation.runner import MutantRunner, _aggregate_summary
 from diffguard.pipeline.gate import GateEvaluator
 from diffguard.reporters.markdown import render_markdown_report
 from diffguard.sandbox.coverage_parser import (
     IncrementalCoverageResult,
     compute_incremental_coverage,
+    get_executable_changed_lines,
 )
-from diffguard.sandbox.runner import create_sandbox_runner
-from diffguard.utils import normalize_repo_path
+from diffguard.sandbox.runner import create_sandbox_runner, probe_target_pytest_plugins
+from diffguard.utils import normalize_repo_path, resolve_target_python
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +55,543 @@ _COLD_COV_CONTEXT_MAX_LINES = 1000
 _COLD_COV_CONTEXT_MAX_TEST_FUNCS = 60
 _COLD_COV_CONTEXT_MAX_PARAM_CASES = 120
 _COLD_COV_CONTEXT_MAX_HIST_TESTS = 200
+_DISABLE_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+@dataclass
+class _FastNodeidAnalysis:
+    eligible: bool = False
+    nodeids: list[str] = field(default_factory=list)
+    test_files: list[str] = field(default_factory=list)
+    total_test_funcs: int = 0
+    has_unrun_tests: bool = False
+
+
+def _is_fixture_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name) and target.id == "fixture":
+            return True
+        if isinstance(target, ast.Attribute) and target.attr == "fixture":
+            return True
+    return False
+
+
+def _collect_test_func_spans(
+    source_text: str,
+    norm_path: str,
+) -> tuple[list[tuple[int, int, str]], int] | None:
+    """Return `([(start_ln, end_ln, nodeid), ...], total_test_funcs)` or None on SyntaxError."""
+    try:
+        tree = ast.parse(source_text, filename=norm_path)
+    except SyntaxError:
+        return None
+    spans: list[tuple[int, int, str]] = []
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name.startswith("test_")
+            and not _is_fixture_decorated(stmt)
+        ):
+            start = (
+                min(d.lineno for d in stmt.decorator_list) if stmt.decorator_list else stmt.lineno
+            )
+            end = int(stmt.end_lineno or stmt.lineno)
+            spans.append((start, end, f"{norm_path}::{stmt.name}"))
+        elif isinstance(stmt, ast.ClassDef):
+            for sub in stmt.body:
+                if (
+                    isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and sub.name.startswith("test_")
+                    and not _is_fixture_decorated(sub)
+                ):
+                    start = (
+                        min(d.lineno for d in sub.decorator_list)
+                        if sub.decorator_list
+                        else sub.lineno
+                    )
+                    end = int(sub.end_lineno or sub.lineno)
+                    spans.append((start, end, f"{norm_path}::{stmt.name}::{sub.name}"))
+    return spans, len(spans)
+
+
+def _lines_strictly_inside_spans(
+    source_text: str,
+    line_nos: list[int],
+    spans: list[tuple[int, int, str]],
+) -> tuple[bool, set[str]]:
+    lines = source_text.splitlines()
+    hit_nodeids: set[str] = set()
+    for ln in line_nos:
+        if not (1 <= ln <= len(lines)):
+            return False, set()
+        stripped = lines[ln - 1].strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        matched = [nid for start, end, nid in spans if start <= ln <= end]
+        if not matched:
+            return False, set()
+        hit_nodeids.update(matched)
+    return True, hit_nodeids
+
+
+def _analyze_fast_added_nodeids(
+    repo_path: Path,
+    ctx: DiffContext,
+    base_lookup_ref: str,
+) -> _FastNodeidAnalysis:
+    """Check if diff qualifies for the exact-nodeid fast path (pure deterministic AST)."""
+    if os.environ.get("DIFFGUARD_DISABLE_FAST_PATH", "").strip().lower() in _DISABLE_ENV_VALUES:
+        return _FastNodeidAnalysis()
+    if ctx.pure_deletion_files:
+        return _FastNodeidAnalysis()
+    if any(fd.is_critical_config for fd in ctx.file_diffs):
+        return _FastNodeidAnalysis()
+    if any(not fd.is_test_file and fd.has_module_level_changes for fd in ctx.file_diffs):
+        return _FastNodeidAnalysis()
+    if not ctx.changed_test_files:
+        return _FastNodeidAnalysis()
+
+    test_files: list[str] = []
+    nodeids: list[str] = []
+    seen_nids: set[str] = set()
+    total_funcs = 0
+
+    test_diffs_by_path: dict[str, Any] = {
+        normalize_repo_path(fd.file_path): fd for fd in ctx.file_diffs if fd.is_test_file
+    }
+
+    for tf in sorted({normalize_repo_path(p) for p in ctx.changed_test_files}):
+        if not _is_runnable_test_file(tf):
+            return _FastNodeidAnalysis()
+        abs_path = repo_path / tf
+        fd = test_diffs_by_path.get(tf)
+        if fd is None or fd.change_type == ChangeType.DELETED or not abs_path.is_file():
+            return _FastNodeidAnalysis()
+        if fd.has_module_level_changes:
+            return _FastNodeidAnalysis()
+
+        curr_text = abs_path.read_text(encoding="utf-8", errors="replace")
+        parsed = _collect_test_func_spans(curr_text, tf)
+        if parsed is None:
+            return _FastNodeidAnalysis()
+        spans, file_total = parsed
+        total_funcs += file_total
+
+        if fd.added_lines:
+            ok_add, hit_add = _lines_strictly_inside_spans(curr_text, fd.added_lines, spans)
+            if not ok_add:
+                return _FastNodeidAnalysis()
+            for nid in sorted(hit_add):
+                if nid not in seen_nids:
+                    seen_nids.add(nid)
+                    nodeids.append(nid)
+
+        if fd.deleted_lines and fd.change_type != ChangeType.ADDED:
+            if not (repo_path / ".git").exists():
+                return _FastNodeidAnalysis()
+            proc = subprocess.run(
+                ["git", "show", f"{base_lookup_ref}:{tf}"],
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode != 0:
+                return _FastNodeidAnalysis()
+            old_parsed = _collect_test_func_spans(proc.stdout, tf)
+            if old_parsed is None:
+                return _FastNodeidAnalysis()
+            ok_del, _ = _lines_strictly_inside_spans(proc.stdout, fd.deleted_lines, old_parsed[0])
+            if not ok_del:
+                return _FastNodeidAnalysis()
+
+        test_files.append(tf)
+
+    if not nodeids:
+        return _FastNodeidAnalysis()
+
+    return _FastNodeidAnalysis(
+        eligible=True,
+        nodeids=nodeids,
+        test_files=test_files,
+        total_test_funcs=total_funcs,
+        has_unrun_tests=total_funcs > len(nodeids),
+    )
+
+
+def _make_fast_run_dir(repo_path: Path) -> Path:
+    """Create a writable temp dir outside the repo when possible, else `.diffguard/tmp`."""
+    try:
+        sys_tmp = Path(tempfile.gettempdir()).resolve()
+        if not sys_tmp.is_relative_to(repo_path.resolve()):
+            d = sys_tmp / f"diffguard_fast_{uuid.uuid4().hex[:10]}"
+            d.mkdir(parents=True, exist_ok=True)
+            probe = d / ".write_probe"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return d
+    except OSError:
+        pass
+    fallback = repo_path.resolve() / ".diffguard" / "tmp" / f"fast_{uuid.uuid4().hex[:10]}"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+async def _run_fast_single_session(
+    *,
+    repo_path: Path,
+    ctx: DiffContext,
+    effective_config: DiffGuardConfig,
+    fast_analysis: _FastNodeidAnalysis,
+    remaining_fn: Callable[[], float | None],
+    warm_pool: Any | None,
+    progress_callback: Callable[[int, int, str], Awaitable[None]] | None,
+) -> dict[str, Any] | None:
+    """Run baseline + sys.monitoring + Mutant Schemata in one disposable worker session.
+
+    Returns a dict with results, or `None` to fall back to the standard sandbox path.
+    """
+    from diffguard.mutation.schemata import build_schemata_plan
+    from diffguard.sandbox.warm_worker import run_disposable_worker_once
+
+    target_python = resolve_target_python(
+        repo_path, configured_python=effective_config.target_python
+    )
+    plugins = probe_target_pytest_plugins(target_python)
+    if not plugins.get("has_monitoring"):
+        return None
+
+    generator = MutantGenerator(include_v15=effective_config.mutation_include_v15)
+    all_mutants, skipped_eq = generator.generate_for_diffs(repo_path, ctx.file_diffs)
+    total_candidates = len(all_mutants)
+    was_sampled = (
+        effective_config.max_mutants_per_run > 0
+        and total_candidates > effective_config.max_mutants_per_run
+    )
+    mutants = select_stratified_mutants(all_mutants, effective_config.max_mutants_per_run)
+    schemata_plan = build_schemata_plan(repo_path, mutants, test_files=fast_analysis.test_files)
+
+    resolved_root = repo_path.resolve()
+    exec_changed_abs: dict[str, list[int]] = {}
+    rel_by_abs: dict[str, str] = {}
+    for fd in ctx.file_diffs:
+        if (
+            fd.is_test_file
+            or fd.change_type == ChangeType.DELETED
+            or not fd.file_path.endswith(".py")
+            or not fd.added_lines
+        ):
+            continue
+        rel = normalize_repo_path(fd.file_path)
+        abs_p = (resolved_root / rel).resolve()
+        exec_lines = get_executable_changed_lines(abs_p, fd.added_lines)
+        if exec_lines:
+            abs_str = str(abs_p)
+            exec_changed_abs[abs_str] = exec_lines
+            rel_by_abs[abs_str] = rel
+
+    rem_before = remaining_fn()
+    if rem_before is not None and rem_before <= 0:
+        return {
+            "truncated": True,
+            "truncation_reason": (
+                "TIME_BUDGET_TRUNCATED: time budget expired before fast-path execution could run."
+            ),
+            "baseline_passed": True,
+            "suspected_bugs": [],
+            "executed_tests_count": 0,
+            "inc_cov": IncrementalCoverageResult(line_coverage=None, branch_coverage=None),
+            "mutation_summary": None,
+            "hook_fallback_count": 0,
+        }
+
+    run_dir = _make_fast_run_dir(repo_path)
+    try:
+        cache_dir = run_dir / "pytest_cache"
+        run_tmp = run_dir / "tmp"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        run_tmp.mkdir(parents=True, exist_ok=True)
+
+        pytest_args: list[str] = [
+            "-o",
+            f"cache_dir={cache_dir}",
+            "-W",
+            "ignore::pytest.PytestDeprecationWarning",
+            "-q",
+        ]
+        if plugins.get("pytest_randomly"):
+            pytest_args.append("--randomly-dont-reorganize")
+        if plugins.get("pytest_cov"):
+            pytest_args.append("--no-cov")
+        pytest_args.extend(fast_analysis.nodeids)
+
+        py_paths: list[str] = []
+        if (resolved_root / "src").is_dir():
+            py_paths.append(str(resolved_root / "src"))
+        py_paths.append(str(resolved_root))
+
+        mutant_meta = [
+            {
+                "index": entry.index,
+                "file_abs": entry.target_abs,
+                "line_span": entry.line_span,
+            }
+            for entry in schemata_plan.entries
+        ]
+        worker_timeout = (
+            min(float(effective_config.sandbox_timeout_sec), max(0.05, rem_before))
+            if rem_before is not None
+            else float(effective_config.sandbox_timeout_sec)
+        )
+        batch_budget = (
+            max(0.05, worker_timeout * 0.85) if (rem_before is not None and mutant_meta) else None
+        )
+
+        payload: dict[str, Any] = {
+            "cwd": str(resolved_root),
+            "pythonpath": py_paths,
+            "run_tmp": str(run_tmp),
+            "pytest_args": pytest_args,
+            "file_overrides": schemata_plan.file_overrides,
+            "target_lines_by_file": exec_changed_abs,
+            "line_maps_by_file": schemata_plan.line_maps_by_abs,
+            "exec_changed_by_file": exec_changed_abs,
+            "mutant_meta": mutant_meta,
+            "batch_budget_sec": batch_budget,
+        }
+
+        if warm_pool is not None:
+            raw_res, timed_out = await warm_pool.execute_task(
+                target_python, payload, worker_timeout, replenish=True
+            )
+        else:
+            raw_res, timed_out = await asyncio.to_thread(
+                run_disposable_worker_once, target_python, payload, worker_timeout
+            )
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+    if raw_res is None:
+        if timed_out:
+            rem_after = remaining_fn()
+            if rem_after is not None and rem_after <= 0.1:
+                return {
+                    "truncated": True,
+                    "truncation_reason": (
+                        "TIME_BUDGET_TRUNCATED: fast-path worker exceeded remaining time budget."
+                    ),
+                    "baseline_passed": True,
+                    "suspected_bugs": [],
+                    "executed_tests_count": 0,
+                    "inc_cov": IncrementalCoverageResult(line_coverage=None, branch_coverage=None),
+                    "mutation_summary": None,
+                    "hook_fallback_count": 0,
+                }
+            # Batch watchdog timed out before returning: fall back to independent processes.
+            return None
+        return None
+
+    pytest_rc = int(raw_res.get("pytest_exit_code", 2))
+    if pytest_rc not in (0, 1, 5):
+        return None
+
+    # Compute incremental line coverage from sys.monitoring hits (branch_coverage honestly None).
+    raw_hits = raw_res.get("hit_lines_by_file") or {}
+    total_exec = 0
+    total_cov = 0
+    uncov_by_file: dict[str, list[int]] = {}
+    cov_by_file: dict[str, list[int]] = {}
+    for abs_str, exec_lines in exec_changed_abs.items():
+        rel = rel_by_abs[abs_str]
+        hit_set = {int(x) for x in (raw_hits.get(abs_str) or ())}
+        present = sorted(ln for ln in exec_lines if ln in hit_set)
+        missing = sorted(ln for ln in exec_lines if ln not in hit_set)
+        total_exec += len(exec_lines)
+        total_cov += len(present)
+        if present:
+            cov_by_file[rel] = present
+        if missing:
+            uncov_by_file[rel] = missing
+
+    inc_cov = IncrementalCoverageResult(
+        line_coverage=(round(total_cov / total_exec, 4) if total_exec > 0 else None),
+        branch_coverage=None,
+        total_executable_changed_lines=total_exec,
+        covered_changed_lines=total_cov,
+        uncovered_lines_by_file=uncov_by_file,
+        covered_lines_by_file=cov_by_file,
+    )
+
+    baseline_passed = bool(raw_res.get("baseline_passed", False))
+    executed_tests_count = max(
+        int(raw_res.get("executed_tests_count", 0)),
+        len(fast_analysis.nodeids),
+    )
+    suspected_bugs: list[FailureDiagnosis] = []
+    if not baseline_passed and int(raw_res.get("baseline_exit_code", 1)) != 5:
+        for fail in raw_res.get("baseline_failures") or ():
+            suspected_bugs.append(
+                FailureDiagnosis(
+                    category=FailureCategory.ASSERTION_MISMATCH,
+                    failed_test_name=str(fail.get("test_name", "<baseline>")),
+                    error_summary=str(fail.get("message", "Baseline test failed")),
+                    traceback_tail=str(fail.get("traceback", ""))[-1500:],
+                    repairable=False,
+                    suspected_source_bug=True,
+                    reason="Existing regression test failed on PR changes.",
+                )
+            )
+
+    evaluated_mutants: list[Mutant] = []
+    fallback_queue: list[GeneratedMutant] = list(schemata_plan.fallback_mutants)
+    abort_reason = raw_res.get("schemata_abort_reason")
+    mut_by_idx = {entry.index: entry.generated for entry in schemata_plan.entries}
+    seen_indices: set[int] = set()
+
+    if abort_reason is not None or not baseline_passed:
+        if baseline_passed:
+            fallback_queue.extend(entry.generated for entry in schemata_plan.entries)
+        else:
+            # Mirror standard orchestrator behavior: run fallback_mutants only if baseline ran.
+            fallback_queue = list(mutants)
+    else:
+        for mr in raw_res.get("mutant_results") or ():
+            m_idx = int(mr["index"])
+            gm = mut_by_idx.get(m_idx)
+            if gm is None:
+                continue
+            seen_indices.add(m_idx)
+            st = str(mr.get("status", "unevaluated"))
+            if st == "unevaluated":
+                fallback_queue.append(gm)
+                continue
+            m = gm.mutant
+            if st == "no_coverage":
+                hint = (
+                    f"No test executed line {m.line_no}. "
+                    f"Add a test reaching this path first, then: {m.kill_hint}"
+                    if m.kill_hint
+                    else f"No test executed line {m.line_no}."
+                )
+                evaluated_mutants.append(
+                    m.model_copy(
+                        update={
+                            "status": MutantStatus.NO_COVERAGE,
+                            "duration_ms": 0,
+                            "kill_hint": hint,
+                        }
+                    )
+                )
+            elif st == "killed":
+                evaluated_mutants.append(
+                    m.model_copy(
+                        update={
+                            "status": MutantStatus.KILLED,
+                            "killing_test": mr.get("killing_test"),
+                            "duration_ms": int(mr.get("duration_ms", 0)),
+                        }
+                    )
+                )
+            elif st == "hook_missed":
+                evaluated_mutants.append(
+                    m.model_copy(
+                        update={
+                            "status": MutantStatus.HOOK_MISSED,
+                            "duration_ms": int(mr.get("duration_ms", 0)),
+                        }
+                    )
+                )
+            else:
+                evaluated_mutants.append(
+                    m.model_copy(
+                        update={
+                            "status": MutantStatus.SURVIVED,
+                            "duration_ms": int(mr.get("duration_ms", 0)),
+                        }
+                    )
+                )
+        for entry in schemata_plan.entries:
+            if entry.index not in seen_indices:
+                fallback_queue.append(entry.generated)
+
+    truncated = False
+    truncation_reason: str | None = None
+    hook_fallback_count = 0
+    unsafe_warnings: list[str] = []
+
+    if fallback_queue:
+        rem_fb = remaining_fn()
+        if rem_fb is not None and rem_fb <= 0:
+            truncated = True
+            truncation_reason = (
+                "TIME_BUDGET_TRUNCATED: time budget expired before fallback mutants could run."
+            )
+        else:
+            mutant_runner = MutantRunner(config=effective_config)
+            with create_sandbox_runner(repo_path, effective_config) as sandbox:
+                fb_summary = await mutant_runner.run_async(
+                    mutants=fallback_queue,
+                    sandbox=sandbox,
+                    selected_tests=fast_analysis.nodeids,
+                    skipped_equivalent_count=0,
+                    total_candidates=len(fallback_queue),
+                    sampled=False,
+                    uncovered_lines_by_file=inc_cov.uncovered_lines_by_file,
+                    line_to_tests_by_file={},
+                    time_budget_sec=rem_fb,
+                    progress_callback=progress_callback,
+                    priority_test_nodeids=fast_analysis.nodeids,
+                )
+                hook_fallback_count = max(
+                    int(getattr(sandbox, "hook_fallback_count", 0) or 0),
+                    fb_summary.hook_fallback_count,
+                )
+                unsafe_warnings.extend(fb_summary.unsafe_warnings)
+                if fb_summary.truncated:
+                    truncated = True
+                # Reconstruct full Mutant list from runner's last evaluation.
+                # Runner summary stores only survived/no_coverage lists, so read `_last_evaluated`.
+                fb_eval = getattr(mutant_runner, "_last_evaluated", None)
+                if isinstance(fb_eval, list):
+                    evaluated_mutants.extend(fb_eval)
+                else:
+                    # Fallback safety if mocked in tests
+                    return {
+                        "truncated": truncated,
+                        "truncation_reason": truncation_reason,
+                        "baseline_passed": baseline_passed,
+                        "suspected_bugs": suspected_bugs,
+                        "executed_tests_count": executed_tests_count,
+                        "inc_cov": inc_cov,
+                        "mutation_summary": fb_summary,
+                        "hook_fallback_count": hook_fallback_count,
+                    }
+
+    mutation_summary: MutationSummary | None = None
+    if mutants:
+        mutation_summary = _aggregate_summary(
+            evaluated_mutants,
+            eff_candidates=total_candidates,
+            sampled=was_sampled,
+            skipped_equivalent_count=skipped_eq,
+            hook_fallbacks=hook_fallback_count,
+            unsafe_warnings=unsafe_warnings,
+            truncated=truncated,
+            cached_killed_total=0,
+        )
+
+    return {
+        "truncated": truncated,
+        "truncation_reason": truncation_reason,
+        "baseline_passed": baseline_passed,
+        "suspected_bugs": suspected_bugs,
+        "executed_tests_count": executed_tests_count,
+        "inc_cov": inc_cov,
+        "mutation_summary": mutation_summary,
+        "hook_fallback_count": hook_fallback_count,
+    }
 
 
 def _is_runnable_test_file(rel_path: str) -> bool:
@@ -353,6 +902,7 @@ class PipelineOrchestrator:
         diff_context: DiffContext | None = None,
         progress_callback: Callable[[int, int, str], Awaitable[None]] | None = None,
         deadline: float | None = None,
+        warm_pool: Any | None = None,
     ) -> GateVerdict:
         if deadline is None and run_config.time_budget_sec is not None:
             deadline = time.monotonic() + run_config.time_budget_sec
@@ -429,10 +979,108 @@ class PipelineOrchestrator:
                 run_config.report_out_path.write_text(md, encoding="utf-8")
             return verdict
 
-        # 2. SQLite CallGraph + Content-Addressed IndexStore + Hybrid RTS
-        source_diff_hash = _compute_source_diff_hash(repo_path, ctx)
-        call_graph = CallGraphEngine.load_or_build(repo_path, source_diff_hash=source_diff_hash)
+        # 2. Fast exact-nodeid path & CallGraph cold-build bypass
+        base_lookup_ref = (
+            "HEAD"
+            if (ctx.working_tree or ctx.staged) and ctx.base_ref in ("", "HEAD~1")
+            else (ctx.base_ref or "HEAD")
+        )
+        has_structural_fallback = any(fd.is_critical_config for fd in file_diffs) or any(
+            not fd.is_test_file and fd.has_module_level_changes for fd in file_diffs
+        )
+        fast_analysis = (
+            _analyze_fast_added_nodeids(repo_path, ctx, base_lookup_ref)
+            if (run_config.on_demand_coverage and not run_config.static_only)
+            else _FastNodeidAnalysis()
+        )
+        if fast_analysis.eligible:
+            unrun_count = max(0, fast_analysis.total_test_funcs - len(fast_analysis.nodeids))
+            unrun_note: str | None = (
+                f"Executed {len(fast_analysis.nodeids)} added/modified test node(s) in "
+                f"{', '.join(fast_analysis.test_files)}; skipped {unrun_count} unmodified "
+                "test function(s) in the target file(s) and full-repo regression suite."
+                if fast_analysis.has_unrun_tests
+                else None
+            )
+            fast_scope_reason: str | None = unrun_note
+            fast_res = await _run_fast_single_session(
+                repo_path=repo_path,
+                ctx=ctx,
+                effective_config=effective_config,
+                fast_analysis=fast_analysis,
+                remaining_fn=_remaining,
+                warm_pool=warm_pool,
+                progress_callback=progress_callback,
+            )
+            if fast_res is not None:
+                total_t = max(fast_analysis.total_test_funcs, len(fast_analysis.nodeids))
+                red_ratio = (
+                    max(0.0, min(1.0, 1.0 - (len(fast_analysis.nodeids) / total_t)))
+                    if total_t > 0
+                    else 0.0
+                )
+                fast_impact = ImpactResult(
+                    selected_tests=list(fast_analysis.nodeids),
+                    selection_reasons=[
+                        SelectionReason(
+                            test_node_id=nid,
+                            source="fast_added_nodeid",
+                            matched_symbol=nid.split("::", 1)[0],
+                            hop_distance=0,
+                        )
+                        for nid in fast_analysis.nodeids
+                    ],
+                    total_tests_in_repo=total_t,
+                    fallback_full_run=False,
+                    fallback_reason=fast_scope_reason,
+                    recall_confidence="ON_DEMAND_LOCAL",
+                    reduction_ratio=round(red_ratio, 4),
+                )
+                fast_inc_cov: IncrementalCoverageResult = fast_res["inc_cov"]
+                fast_mut_summary: MutationSummary | None = fast_res["mutation_summary"]
+                fast_bugs: list[FailureDiagnosis] = fast_res["suspected_bugs"]
+                fast_truncated = bool(fast_res["truncated"])
+                fast_status, fast_reasons = evaluator.evaluate(
+                    baseline_passed=bool(fast_res["baseline_passed"]),
+                    incremental_line_coverage=fast_inc_cov.line_coverage,
+                    incremental_branch_coverage=fast_inc_cov.branch_coverage,
+                    mutation_summary=fast_mut_summary,
+                    suspected_bugs=fast_bugs,
+                    changed_files=changed_source_files,
+                    untracked_non_py_files=untracked_non_py_files,
+                    executed_tests_count=int(fast_res["executed_tests_count"]),
+                    recall_confidence="ON_DEMAND_LOCAL",
+                    truncated=fast_truncated,
+                    truncation_reason=fast_res["truncation_reason"],
+                    fast_scope_reason=fast_scope_reason,
+                )
+                fast_verdict = GateVerdict(
+                    run_id=run_id,
+                    status=fast_status,
+                    impact=fast_impact,
+                    recall_confidence="ON_DEMAND_LOCAL",
+                    execution_scope="FAST_ADDED_NODEIDS",
+                    unrun_scope_note=unrun_note,
+                    truncated=fast_truncated,
+                    incremental_line_coverage=fast_inc_cov.line_coverage,
+                    incremental_branch_coverage=fast_inc_cov.branch_coverage,
+                    uncovered_lines_by_file=fast_inc_cov.uncovered_lines_by_file,
+                    untracked_non_py_files=untracked_non_py_files,
+                    deleted_logic_alerts=detect_deleted_logic_alerts(repo_path, ctx),
+                    cov_context_used=False,
+                    cached_killed_total=0,
+                    hook_fallback_count=int(fast_res["hook_fallback_count"]),
+                    mutation_summary=fast_mut_summary,
+                    suspected_bugs=fast_bugs,
+                    summary_reasons=fast_reasons,
+                )
+                if run_config.report_out_path is not None:
+                    md = render_markdown_report(fast_verdict)
+                    run_config.report_out_path.parent.mkdir(parents=True, exist_ok=True)
+                    run_config.report_out_path.write_text(md, encoding="utf-8")
+                return fast_verdict
 
+        # SQLite CallGraph + Content-Addressed IndexStore + Hybrid RTS
         index_store = IndexStore(repo_path)
         clean_tree = not ctx.working_tree and not ctx.staged and is_working_tree_clean(repo_path)
         stale_test_files = index_store.detect_changed_test_files(changed_test_files)
@@ -440,49 +1088,99 @@ class PipelineOrchestrator:
         cov_cache = CoverageMapIndex.default_cache_path(repo_path)
         coverage_index = CoverageMapIndex.load(cov_cache) if cov_cache.is_file() else None
 
-        selector = ImpactSelector(
-            call_graph=call_graph,
-            coverage_index=coverage_index,
-            max_bfs_depth=effective_config.max_bfs_depth,
-            max_index_commit_lag=effective_config.max_index_commit_lag,
+        runnable_changed_only = sorted(
+            {
+                norm
+                for tf in changed_test_files
+                if _is_runnable_test_file(norm := normalize_repo_path(tf))
+                and (repo_path / norm).is_file()
+            }
         )
-        impact = selector.select(
-            repo_path,
-            file_diffs,
-            head_ref=ctx.head_ref,
-            working_tree=ctx.working_tree,
-            staged=ctx.staged,
-            allow_static_cold_start=run_config.static_only,
+        bypass_call_graph = bool(
+            run_config.on_demand_coverage
+            and not run_config.static_only
+            and not has_structural_fallback
+            and not ctx.pure_deletion_files
+            and coverage_index is None
+            and runnable_changed_only
         )
+        fast_scope_reason_fallback: str | None = None
+        unrun_note_fallback: str | None = None
 
-        # Capture structural fallback signals (critical config / shared fixture / module globals)
-        # so on-demand local mode cannot silently swallow them into an unconditional PASS.
-        has_structural_fallback = any(fd.is_critical_config for fd in file_diffs) or any(
-            not fd.is_test_file and fd.has_module_level_changes for fd in file_diffs
-        )
-        structural_fallback_reason: str | None = (
-            impact.fallback_reason
-            if (impact.fallback_full_run and has_structural_fallback)
-            else None
-        )
-        scope_degradation_reason: str | None = None
+        if bypass_call_graph:
+            call_graph: CallGraphEngine | None = None
+            od_targets = (
+                list(fast_analysis.nodeids) if fast_analysis.eligible else runnable_changed_only
+            )
+            exec_scope_label = "FAST_ADDED_NODEIDS" if fast_analysis.eligible else "ON_DEMAND_LOCAL"
+            if fast_analysis.eligible and fast_analysis.has_unrun_tests:
+                unrun_cnt = max(0, fast_analysis.total_test_funcs - len(fast_analysis.nodeids))
+                unrun_note_fallback = (
+                    f"Executed {len(fast_analysis.nodeids)} added/modified test node(s) in "
+                    f"{', '.join(fast_analysis.test_files)}; skipped {unrun_cnt} unmodified "
+                    "test function(s) in the target file(s) and full-repo regression suite."
+                )
+                fast_scope_reason_fallback = unrun_note_fallback
+            impact = ImpactResult(
+                selected_tests=od_targets,
+                selection_reasons=[
+                    SelectionReason(
+                        test_node_id=t,
+                        source="fast_added_nodeid"
+                        if fast_analysis.eligible
+                        else "direct_test_diff",
+                        matched_symbol=t.split("::", 1)[0],
+                        hop_distance=0,
+                    )
+                    for t in od_targets
+                ],
+                total_tests_in_repo=max(fast_analysis.total_test_funcs, len(od_targets)),
+                fallback_full_run=False,
+                fallback_reason=fast_scope_reason_fallback,
+                recall_confidence="ON_DEMAND_LOCAL",
+                reduction_ratio=0.0,
+            )
+            structural_fallback_reason: str | None = None
+            scope_degradation_reason: str | None = None
+            has_cached_source_cov = False
+        else:
+            source_diff_hash = _compute_source_diff_hash(repo_path, ctx)
+            call_graph = CallGraphEngine.load_or_build(repo_path, source_diff_hash=source_diff_hash)
+            selector = ImpactSelector(
+                call_graph=call_graph,
+                coverage_index=coverage_index,
+                max_bfs_depth=effective_config.max_bfs_depth,
+                max_index_commit_lag=effective_config.max_index_commit_lag,
+            )
+            impact = selector.select(
+                repo_path,
+                file_diffs,
+                head_ref=ctx.head_ref,
+                working_tree=ctx.working_tree,
+                staged=ctx.staged,
+                allow_static_cold_start=run_config.static_only,
+            )
+            structural_fallback_reason = (
+                impact.fallback_reason
+                if (impact.fallback_full_run and has_structural_fallback)
+                else None
+            )
+            scope_degradation_reason = None
+            has_cached_source_cov = False
+            exec_scope_label = "FULL" if impact.fallback_full_run else "ON_DEMAND_LOCAL"
 
-        # 2.2 Pure DeletionAudit ref calculation
-        base_lookup_ref = (
-            "HEAD"
-            if (ctx.working_tree or ctx.staged) and ctx.base_ref in ("", "HEAD~1")
-            else (ctx.base_ref or "HEAD")
-        )
-
-        # 2.1 On-Demand local coverage (MCP default): never silently fall back to full repo.
-        has_cached_source_cov = False
         has_source_py_changes = any(
             not fd.is_test_file
             and fd.change_type != ChangeType.DELETED
             and fd.file_path.endswith(".py")
             for fd in file_diffs
         )
-        if run_config.on_demand_coverage and (impact.fallback_full_run or coverage_index is None):
+        if (
+            not bypass_call_graph
+            and call_graph is not None
+            and run_config.on_demand_coverage
+            and (impact.fallback_full_run or coverage_index is None)
+        ):
             od_targets, od_reasons, has_cached_source_cov = _select_on_demand_targets(
                 repo_path=repo_path,
                 ctx=ctx,
@@ -532,6 +1230,7 @@ class PipelineOrchestrator:
                     recall_confidence="ON_DEMAND_LOCAL",
                     reduction_ratio=round(red_ratio, 4),
                 )
+                exec_scope_label = "ON_DEMAND_LOCAL"
 
         # 2.2 Pure DeletionAudit: surface warnings & route baseline tests covering deleted lines
         deletion_audit_warnings: list[str] = []
@@ -822,6 +1521,7 @@ class PipelineOrchestrator:
                                     )
                                 if (
                                     use_cov_context
+                                    and call_graph is not None
                                     and clean_tree
                                     and baseline_targets is None
                                     and baseline_passed
@@ -943,6 +1643,7 @@ class PipelineOrchestrator:
             truncated=truncated,
             scope_degradation_reason=scope_degradation_reason,
             truncation_reason=truncation_reason,
+            fast_scope_reason=fast_scope_reason_fallback,
         )
 
         verdict = GateVerdict(
@@ -950,6 +1651,12 @@ class PipelineOrchestrator:
             status=gate_status,
             impact=impact,
             recall_confidence=impact.recall_confidence,
+            execution_scope=(
+                "FAST_ADDED_NODEIDS"
+                if exec_scope_label == "FAST_ADDED_NODEIDS"
+                else ("FULL" if exec_scope_label == "FULL" else "ON_DEMAND_LOCAL")
+            ),
+            unrun_scope_note=unrun_note_fallback,
             truncated=truncated,
             incremental_line_coverage=inc_cov.line_coverage,
             incremental_branch_coverage=inc_cov.branch_coverage,

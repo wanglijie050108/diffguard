@@ -57,6 +57,7 @@ class GateEvaluator:
         truncated: bool = False,
         scope_degradation_reason: str | None = None,
         truncation_reason: str | None = None,
+        fast_scope_reason: str | None = None,
     ) -> tuple[GateStatus, list[str]]:
         reasons: list[str] = []
         status = GateStatus.PASS
@@ -160,6 +161,11 @@ class GateEvaluator:
             if status == GateStatus.PASS:
                 status = GateStatus.PARTIAL
             reasons.append(f"PARTIAL_LOCAL_SCOPE: {scope_degradation_reason}")
+
+        if fast_scope_reason:
+            if status == GateStatus.PASS:
+                status = GateStatus.PARTIAL
+            reasons.append(f"PARTIAL_FAST_NODEID_SCOPE: {fast_scope_reason}")
 
         if (
             mutation_summary is None

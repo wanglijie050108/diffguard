@@ -1000,6 +1000,9 @@ async def test_on_demand_prioritizes_changed_test_and_falls_back_from_cov_contex
     """ON_DEMAND_LOCAL picks only changed test file and retries without cov_context on timeout."""
     from diffguard.impact.call_graph import clear_call_graph_mem_cache
 
+    # Explicitly disable Phase 2 FAST_ADDED_NODEIDS so this test exercises the whole-file
+    # `cov_context` timeout retry path (single-func test edits otherwise use the fast path).
+    monkeypatch.setenv("DIFFGUARD_DISABLE_FAST_PATH", "1")
     clear_call_graph_mem_cache()
     _git(tmp_path, "init")
     _git(tmp_path, "config", "user.email", "dev@example.com")
