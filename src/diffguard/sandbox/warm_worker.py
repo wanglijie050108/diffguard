@@ -17,6 +17,41 @@ from typing import Any
 from diffguard.sandbox.runner import _kill_process_tree
 
 _DISABLE_VALUES = frozenset({"1", "true", "yes"})
+_INTERNAL_TB_MARKERS = (
+    "site-packages/pluggy/",
+    "/pluggy/_",
+    "pluggy/_",
+    "site-packages/_pytest/",
+    "/_pytest/",
+)
+
+
+def _strip_pluggy_frames(raw_tb: str) -> str:
+    """Drop internal pluggy/_pytest wrapper frames while keeping user frames and `E   ` lines."""
+    if not raw_tb:
+        return raw_tb
+    kept: list[str] = []
+    skip_block = False
+    for line in raw_tb.splitlines():
+        if line.startswith(("E ", "E\t")):
+            skip_block = False
+            kept.append(line)
+            continue
+        is_header = not line.startswith((" ", "\t")) and ": in " in line
+        if is_header:
+            norm = line.replace("\\", "/")
+            skip_block = any(m in norm for m in _INTERNAL_TB_MARKERS)
+            if not skip_block:
+                kept.append(line)
+            continue
+        if skip_block:
+            if line.startswith(("    ", "\t")) or not line.strip():
+                continue
+            skip_block = False
+        kept.append(line)
+    filtered = "\n".join(kept).strip()
+    return filtered or raw_tb
+
 
 # Child script strictly imports ONLY stdlib + pytest before receiving a task.
 _WORKER_SCRIPT = r"""
@@ -26,6 +61,38 @@ import pytest
 
 _NON_FUNC_SCOPES = ("session", "module", "package")
 _BUILTIN_PREFIXES = ("_pytest.", "pytest.", "pytest_", "anyio.", "pluggy.")
+_INTERNAL_TB_MARKERS = (
+    "site-packages/pluggy/",
+    "/pluggy/_",
+    "pluggy/_",
+    "site-packages/_pytest/",
+    "/_pytest/",
+)
+
+def _strip_pluggy_frames(raw_tb):
+    if not raw_tb:
+        return raw_tb
+    kept = []
+    skip_block = False
+    for line in raw_tb.splitlines():
+        if line.startswith(("E ", "E\t")):
+            skip_block = False
+            kept.append(line)
+            continue
+        is_header = not line.startswith((" ", "\t")) and ": in " in line
+        if is_header:
+            norm = line.replace("\\", "/")
+            skip_block = any(m in norm for m in _INTERNAL_TB_MARKERS)
+            if not skip_block:
+                kept.append(line)
+            continue
+        if skip_block:
+            if line.startswith(("    ", "\t")) or not line.strip():
+                continue
+            skip_block = False
+        kept.append(line)
+    filtered = "\n".join(kept).strip()
+    return filtered or raw_tb
 
 def _norm(p):
     return os.path.normcase(os.path.abspath(p))
@@ -97,7 +164,15 @@ class _SingleSessionPlugin:
             tb = ""
             if is_base:
                 msg = str(call.excinfo.value)[:500]
-                tb = str(call.excinfo.getrepr(style="short"))[-1500:]
+                raw_repr = None
+                if hasattr(item, "_repr_failure_py"):
+                    try:
+                        raw_repr = item._repr_failure_py(call.excinfo, style="short")
+                    except Exception:
+                        raw_repr = None
+                if raw_repr is None:
+                    raw_repr = call.excinfo.getrepr(style="short")
+                tb = _strip_pluggy_frames(str(raw_repr))[-1500:]
             if not self._phase_failed:
                 self._phase_failed = True
                 self._fail_exc = typename

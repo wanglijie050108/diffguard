@@ -550,3 +550,162 @@ def test_decide_arm_c_turn_rollback_contract() -> None:
         assert rc_ok == 0
         assert f"DIFFGUARD_STATUS: {gstatus}" in fb_ok
         assert prev_ok == ""
+
+
+def test_parallel_pyproject_with_subprocess_coverage_run_avoids_data_error(
+    tmp_path: Path,
+) -> None:
+    """Isolated coveragerc prevents branch-vs-statement DataError from child `coverage run`."""
+    from diffguard.models.diff import ChangeType, FileDiff
+    from diffguard.sandbox.coverage_parser import compute_incremental_coverage
+    from diffguard.sandbox.runner import LocalSandboxRunner
+
+    _init_repo(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                "[tool.coverage.run]\n"
+                "parallel = true\n"
+                'data_file = "coverage/.coverage"\n'
+                'omit = ["src/ignored.py"]\n'
+            ),
+            "src/app.py": (
+                "def check(x: int) -> int:\n    if x > 0:\n        return 1\n    return 0\n"
+            ),
+            "src/ignored.py": "def unused() -> int:\n    return 99\n",
+            "tests/helper_script.py": (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))\n"
+                "from app import check\n"
+                "from ignored import unused\n"
+                "assert check(0) == 0\n"
+                "assert unused() == 99\n"
+            ),
+            "tests/test_app.py": (
+                "import os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from app import check\n"
+                "\n"
+                "def test_parent_and_child_coverage() -> None:\n"
+                "    assert check(5) == 1\n"
+                "    script = Path(__file__).parent / 'helper_script.py'\n"
+                "    subprocess.run(\n"
+                "        [sys.executable, '-m', 'coverage', 'run', str(script)],\n"
+                "        check=True,\n"
+                "        env={**os.environ},\n"
+                "    )\n"
+            ),
+        },
+    )
+
+    runner = LocalSandboxRunner(tmp_path)
+    artifact_dir: Path | None = None
+    try:
+        runner.start()
+        artifact_dir = runner._artifact_dir
+        out = runner.run_pytest(
+            tests=["tests/test_app.py"],
+            collect_coverage=True,
+            cov_target="src",
+        )
+        assert out.result.exit_code == 0, out.result.stderr_tail + "\n" + out.result.stdout_tail
+        assert out.coverage_data_path is not None and out.coverage_data_path.is_file()
+        cov = compute_incremental_coverage(
+            out.coverage_data_path,
+            tmp_path,
+            [
+                FileDiff(
+                    file_path="src/app.py",
+                    change_type=ChangeType.MODIFIED,
+                    added_lines=[1, 2, 3, 4],
+                )
+            ],
+        )
+        assert cov.line_coverage == 1.0
+        assert cov.branch_coverage == 1.0
+        assert "src/ignored.py" not in cov.covered_lines_by_file
+    finally:
+        runner.stop()
+    assert artifact_dir is not None and not artifact_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_fast_added_nodeids_traceback_strips_pluggy_frames(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm worker failure tracebacks must strip pluggy/_pytest wrapper frames."""
+    from diffguard.sandbox.warm_worker import _strip_pluggy_frames
+
+    raw = (
+        r"..\..\diffguard\.venv\Lib\site-packages\pluggy\_execution.py:49: "
+        "in run_old_style_hookwrapper\n"
+        "    res = yield\n"
+        "          ^^^^^\n"
+        r"..\..\diffguard\.venv\Lib\site-packages\_pytest\python.py:187: in pytest_pyfunc_call\n"
+        "    result = testfunction(**testargs)\n"
+        "             ^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "tests\\test_requirements.py:1334: in test_arbitrary_equality_specifier_with_comma\n"
+        '    r = Requirement("demo===1,2")\n'
+        "        ^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "E   ValueError: Invalid specifier: '2'"
+    )
+    cleaned = _strip_pluggy_frames(raw)
+    assert "pluggy" not in cleaned
+    assert "_execution.py" not in cleaned
+    assert "_pytest" not in cleaned
+    assert "tests\\test_requirements.py:1334" in cleaned
+    assert "E   ValueError: Invalid specifier: '2'" in cleaned
+
+    _init_repo(
+        tmp_path,
+        {
+            "src/spec.py": (
+                "def parse_spec(raw: str) -> str:\n"
+                "    if ',' in raw:\n"
+                "        raise ValueError(\"Invalid specifier: '2'\")\n"
+                "    return raw\n"
+            ),
+            "tests/test_spec.py": (
+                "from spec import parse_spec\n\n"
+                "def test_ok() -> None:\n"
+                "    assert parse_spec('1') == '1'\n"
+            ),
+        },
+    )
+    (tmp_path / "src" / "spec.py").write_text(
+        "def parse_spec(raw: str) -> str:\n"
+        "    if ',' in raw:\n"
+        "        raise ValueError(\"Invalid specifier: '2'\")\n"
+        "    return raw.strip()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_spec.py").write_text(
+        "from spec import parse_spec\n\n"
+        "def test_ok() -> None:\n"
+        "    assert parse_spec('1') == '1'\n\n"
+        "def test_bad_spec() -> None:\n"
+        "    assert parse_spec('demo===1,2') == 'demo===1,2'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DIFFGUARD_DISABLE_FAST_PATH", raising=False)
+    monkeypatch.delenv("DIFFGUARD_DISABLE_WARM_WORKER", raising=False)
+    pool = WarmWorkerPool()
+    server = DiffGuardMCPServer(default_repo_path=tmp_path, warm_pool=pool)
+    try:
+        res = await server.call_tool_async(
+            "diffguard_check_diff", {"repo_path": str(tmp_path), "working_tree": True}
+        )
+    finally:
+        server.close()
+
+    assert res["execution_scope"] == "FAST_ADDED_NODEIDS"
+    assert res["baseline_passed"] is False
+    failures = res["baseline_failures"]
+    assert failures
+    tb = failures[0]["traceback_tail"]
+    summary = failures[0]["error_summary"]
+    assert "pluggy" not in tb
+    assert "_execution.py" not in tb
+    assert "Invalid specifier: '2'" in tb or "Invalid specifier: '2'" in summary

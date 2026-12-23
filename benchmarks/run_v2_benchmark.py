@@ -39,6 +39,7 @@ from benchmarks.analyze_v2_results import (  # noqa: E402
 )
 from diffguard.config import DiffGuardConfig  # noqa: E402
 from diffguard.mcp.server import DiffGuardMCPServer  # noqa: E402
+from diffguard.sandbox.runner import prepare_isolated_coveragerc  # noqa: E402
 
 DEFAULT_TASKS_FILE = REPO_ROOT / "benchmarks" / "v2_tasks.json"
 DEFAULT_RUNS_DIR = REPO_ROOT / "benchmarks" / "results" / "v2_runs"
@@ -301,10 +302,11 @@ def _build_arm_b_cov_cmd(
     task: dict[str, Any],
     tmp_sub: Path,
     cov_json: Path,
+    cov_rc: Path | None = None,
 ) -> list[str]:
     bt = tmp_sub / "bt_arm_b"
     pc = tmp_sub / "pc_arm_b"
-    return [
+    cmd = [
         sys.executable,
         "-m",
         "pytest",
@@ -320,8 +322,11 @@ def _build_arm_b_cov_cmd(
         f"--cov-report=json:{cov_json}",
         "-q",
         "--tb=short",
-        *list(task["target_test_files"]),
     ]
+    if cov_rc is not None:
+        cmd.append(f"--cov-config={cov_rc}")
+    cmd.extend(list(task["target_test_files"]))
+    return cmd
 
 
 def _run_arm_b_cov(
@@ -334,8 +339,10 @@ def _run_arm_b_cov(
     env = _build_py_env(work_dir, tmp_sub)
     cov_json = tmp_sub / "cov_arm_b.json"
     cov_file = tmp_sub / ".coverage_arm_b"
+    cov_rc = prepare_isolated_coveragerc(work_dir, tmp_sub)
     env["COVERAGE_FILE"] = str(cov_file)
-    cmd = _build_arm_b_cov_cmd(task, tmp_sub, cov_json)
+    env["COVERAGE_RCFILE"] = str(cov_rc)
+    cmd = _build_arm_b_cov_cmd(task, tmp_sub, cov_json, cov_rc=cov_rc)
     try:
         res = _run(cmd, cwd=work_dir, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:

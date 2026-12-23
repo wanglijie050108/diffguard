@@ -295,6 +295,60 @@ class _WorkspacePool:
             self._available.put(workspace)
 
 
+def prepare_isolated_coveragerc(workspace: Path, run_dir: Path) -> Path:
+    """Write an isolated `.coveragerc` aligning `branch=True` and `parallel=True`.
+
+    Prevents `coverage.exceptions.DataError: Can't combine branch coverage data with statement
+    data` when a target repository configures `parallel = true` without `branch = true` and
+    tests spawn child `coverage run` subprocesses inheriting `COVERAGE_FILE`.
+    """
+    import configparser
+
+    from coverage.config import read_coverage_config
+
+    existing = None
+    for name in (".coveragerc", "setup.cfg", "tox.ini", "pyproject.toml"):
+        cand = workspace / name
+        if cand.is_file():
+            try:
+                existing = read_coverage_config(config_file=str(cand), warn=lambda *a, **k: None)
+            except Exception:
+                existing = None
+            break
+
+    parser = configparser.ConfigParser(interpolation=None)
+    run_cfg: dict[str, str] = {"branch": "True", "parallel": "True"}
+    if existing is not None and existing.config_files_read:
+        if existing.run_omit:
+            run_cfg["omit"] = "\n" + "\n".join(existing.run_omit)
+        if existing.run_include:
+            run_cfg["include"] = "\n" + "\n".join(existing.run_include)
+        if existing.source:
+            run_cfg["source"] = "\n" + "\n".join(existing.source)
+        if existing.relative_files:
+            run_cfg["relative_files"] = "True"
+        if existing.plugins:
+            run_cfg["plugins"] = "\n" + "\n".join(existing.plugins)
+        if existing.concurrency:
+            run_cfg["concurrency"] = "\n" + "\n".join(existing.concurrency)
+    parser["run"] = run_cfg
+
+    if existing is not None and existing.config_files_read:
+        report_cfg: dict[str, str] = {}
+        if existing.report_omit:
+            report_cfg["omit"] = "\n" + "\n".join(existing.report_omit)
+        if existing.exclude_list:
+            report_cfg["exclude_lines"] = "\n" + "\n".join(existing.exclude_list)
+        if report_cfg:
+            parser["report"] = report_cfg
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cov_rc = run_dir / ".coveragerc"
+    with cov_rc.open("w", encoding="utf-8") as fh:
+        parser.write(fh)
+    return cov_rc
+
+
 def _build_pytest_args(
     workspace: Path,
     junit_path: str,
@@ -308,6 +362,7 @@ def _build_pytest_args(
     basetemp_arg: str | None = None,
     probed_plugins: dict[str, bool] | None = None,
     cov_context: bool = True,
+    cov_config_arg: str | None = None,
 ) -> tuple[list[str], bool]:
     args: list[str] = [
         f"--junitxml={junit_path}",
@@ -334,6 +389,8 @@ def _build_pytest_args(
     if collect_coverage:
         target = cov_target if (workspace / cov_target).exists() else "."
         args.extend([f"--cov={target}", "--cov-branch"])
+        if cov_config_arg is not None:
+            args.append(f"--cov-config={cov_config_arg}")
         if cov_context:
             args.append("--cov-context=test")
         if not any(
@@ -917,6 +974,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 configured_python=self.config.target_python,
                 require_coverage=collect_coverage,
             )
+            cov_rc = prepare_isolated_coveragerc(wt_dir, run_dir) if collect_coverage else None
             probed = probe_target_pytest_plugins(target_py)
             combined_extra = [*self.config.sandbox_pytest_args, *(extra_pytest_args or [])]
             pytest_args, used_targets_file = _build_pytest_args(
@@ -932,6 +990,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 cache_dir_arg=str(run_cache),
                 basetemp_arg=str(run_basetemp),
                 probed_plugins=probed,
+                cov_config_arg=str(cov_rc) if cov_rc is not None else None,
             )
             pytest_cmd = _build_pytest_cmd(
                 target_py,
@@ -940,6 +999,8 @@ class LocalSandboxRunner(BaseSandboxRunner):
             )
             env = dict(os.environ)
             env["COVERAGE_FILE"] = str(cov_file)
+            if cov_rc is not None:
+                env["COVERAGE_RCFILE"] = str(cov_rc)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["TMP"] = str(run_tmp)
             env["TEMP"] = str(run_tmp)
@@ -1074,6 +1135,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 configured_python=self.config.target_python,
                 require_coverage=collect_coverage,
             )
+            cov_rc = prepare_isolated_coveragerc(workspace, run_dir) if collect_coverage else None
             probed_plugins = probe_target_pytest_plugins(target_py)
             combined_extra = [*self.config.sandbox_pytest_args, *(extra_pytest_args or [])]
             pytest_args, used_targets_file = _build_pytest_args(
@@ -1089,6 +1151,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 cache_dir_arg=str(run_cache),
                 basetemp_arg=str(run_basetemp),
                 probed_plugins=probed_plugins,
+                cov_config_arg=str(cov_rc) if cov_rc is not None else None,
             )
             pytest_cmd = _build_pytest_cmd(
                 target_py,
@@ -1098,6 +1161,8 @@ class LocalSandboxRunner(BaseSandboxRunner):
 
             env = dict(os.environ)
             env["COVERAGE_FILE"] = str(cov_file)
+            if cov_rc is not None:
+                env["COVERAGE_RCFILE"] = str(cov_rc)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["TMP"] = str(run_tmp)
             env["TEMP"] = str(run_tmp)
@@ -1310,6 +1375,11 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 configured_python=self.config.target_python,
                 require_coverage=collect_coverage,
             )
+            cov_rc = (
+                await asyncio.to_thread(prepare_isolated_coveragerc, wt_dir, run_dir)
+                if collect_coverage
+                else None
+            )
             probed = await asyncio.to_thread(probe_target_pytest_plugins, target_py)
             combined_extra = [*self.config.sandbox_pytest_args, *(extra_pytest_args or [])]
             pytest_args, used_targets_file = _build_pytest_args(
@@ -1325,6 +1395,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 cache_dir_arg=str(run_cache),
                 basetemp_arg=str(run_basetemp),
                 probed_plugins=probed,
+                cov_config_arg=str(cov_rc) if cov_rc is not None else None,
             )
             pytest_cmd = _build_pytest_cmd(
                 target_py,
@@ -1333,6 +1404,8 @@ class LocalSandboxRunner(BaseSandboxRunner):
             )
             env = dict(os.environ)
             env["COVERAGE_FILE"] = str(cov_file)
+            if cov_rc is not None:
+                env["COVERAGE_RCFILE"] = str(cov_rc)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["TMP"] = str(run_tmp)
             env["TEMP"] = str(run_tmp)
@@ -1471,6 +1544,11 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 configured_python=self.config.target_python,
                 require_coverage=collect_coverage,
             )
+            cov_rc = (
+                await asyncio.to_thread(prepare_isolated_coveragerc, workspace, run_dir)
+                if collect_coverage
+                else None
+            )
             probed_plugins = await asyncio.to_thread(probe_target_pytest_plugins, target_py)
             combined_extra = [*self.config.sandbox_pytest_args, *(extra_pytest_args or [])]
             pytest_args, used_targets_file = _build_pytest_args(
@@ -1486,6 +1564,7 @@ class LocalSandboxRunner(BaseSandboxRunner):
                 cache_dir_arg=str(run_cache),
                 basetemp_arg=str(run_basetemp),
                 probed_plugins=probed_plugins,
+                cov_config_arg=str(cov_rc) if cov_rc is not None else None,
             )
             pytest_cmd = _build_pytest_cmd(
                 target_py,
@@ -1495,6 +1574,8 @@ class LocalSandboxRunner(BaseSandboxRunner):
 
             env = dict(os.environ)
             env["COVERAGE_FILE"] = str(cov_file)
+            if cov_rc is not None:
+                env["COVERAGE_RCFILE"] = str(cov_rc)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["TMP"] = str(run_tmp)
             env["TEMP"] = str(run_tmp)
