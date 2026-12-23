@@ -59,3 +59,4 @@ class GateVerdict(BaseModel):
     mutation_summary: MutationSummary | None = None
     suspected_bugs: list[FailureDiagnosis] = Field(default_factory=list)
     summary_reasons: list[str] = Field(default_factory=list)
+    repair_context: str | None = None

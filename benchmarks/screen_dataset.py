@@ -258,6 +258,69 @@ def _test_file_exists_and_is_pytest(rel_path: str) -> bool:
     return name.startswith("test_") and name.endswith(".py")
 
 
+def _is_test_asset_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    return (
+        norm.startswith("tests/")
+        or norm.startswith("test/")
+        or "/tests/" in norm
+        or "/test/" in norm
+    )
+
+
+def _revert_commit_test_assets(
+    work_dir: Path,
+    sha: str,
+    extra_test_files: list[str] | None = None,
+) -> None:
+    """Revert ALL test files and test assets touched by `sha` back to `<sha>~1`."""
+    res = _run(["git", "diff", "--name-status", f"{sha}~1", sha], cwd=work_dir, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(f"git diff --name-status failed: {res.stderr.strip()}")
+    to_checkout: set[str] = {p.replace("\\", "/") for p in (extra_test_files or ())}
+    to_remove: set[str] = set()
+    for raw_line in res.stdout.splitlines():
+        parts = raw_line.split("\t")
+        if len(parts) < 2:
+            continue
+        status = parts[0].strip()
+        if status.startswith(("R", "C")) and len(parts) >= 3:
+            old_p = parts[1].replace("\\", "/")
+            new_p = parts[2].replace("\\", "/")
+            if _is_test_asset_path(new_p):
+                to_remove.add(new_p)
+            if status.startswith("R") and _is_test_asset_path(old_p):
+                to_checkout.add(old_p)
+        else:
+            p = parts[1].replace("\\", "/")
+            if not _is_test_asset_path(p):
+                continue
+            if status.startswith("A"):
+                to_remove.add(p)
+            else:
+                to_checkout.add(p)
+
+    for rel in sorted(to_remove):
+        target = work_dir / rel
+        if target.is_file() or target.is_symlink():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+        cur = target.parent
+        while cur != work_dir and cur.is_dir():
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+            cur = cur.parent
+
+    for rel in sorted(to_checkout):
+        if _file_exists_at(work_dir, f"{sha}~1", rel):
+            co = _run(["git", "checkout", f"{sha}~1", "--", rel], cwd=work_dir, timeout=30)
+            if co.returncode != 0:
+                raise RuntimeError(f"git checkout parent test asset failed for {rel}: {co.stderr}")
+
+
 def _cleanup_worktree(repo_path: Path, wt_path: Path) -> None:
     if wt_path.exists():
         _run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo_path, timeout=30)
@@ -316,11 +379,10 @@ def _verify_candidate(
         if rc_parent != 1:
             return False, f"parent_gt_exit_{rc_parent}", tail_parent
 
-        # 3. Clean baseline: restore source files to C, revert test files to C~1
+        # 3. Clean baseline: restore source files to C, revert ALL test assets to C~1
         for sf in src_files:
             _run(["git", "checkout", sha, "--", sf], cwd=wt_path, timeout=30)
-        for tf in test_files:
-            _run(["git", "checkout", f"{sha}~1", "--", tf], cwd=wt_path, timeout=30)
+        _revert_commit_test_assets(wt_path, sha, extra_test_files=test_files)
 
         rc_base, tail_base = _run_pytest_in_worktree(
             wt_path, spec, test_files, tmp_root, f"{spec.name}_{sha[:8]}_base"

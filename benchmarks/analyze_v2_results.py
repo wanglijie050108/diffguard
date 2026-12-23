@@ -105,6 +105,11 @@ def _summarize_arm(records: list[dict[str, Any]]) -> dict[str, Any]:
     costs = [float(r.get("cost_usd", 0.0)) for r in records]
     caught = sum(1 for r in records if r.get("bug_caught"))
     fixed_ok = sum(1 for r in records if r.get("fixed_passed"))
+    gt_cats: dict[str, int] = defaultdict(int)
+    for r in records:
+        cat = str(r.get("gt_failure_category") or "").strip()
+        if cat:
+            gt_cats[cat] += 1
     n = len(records)
     return {
         "runs": n,
@@ -125,6 +130,7 @@ def _summarize_arm(records: list[dict[str, Any]]) -> dict[str, Any]:
         "total_tokens": sum(tokens),
         "mean_cost_usd": sum(costs) / n,
         "total_cost_usd": sum(costs),
+        "gt_failure_categories": dict(sorted(gt_cats.items())),
     }
 
 
@@ -252,6 +258,9 @@ def write_outputs(
         "fixed_passed",
         "buggy_exit_code",
         "fixed_exit_code",
+        "gt_failure_category",
+        "added_nodeids_count",
+        "caught_nodeids_count",
         "turns_used",
         "turns_completed",
         "timed_out",
@@ -264,6 +273,8 @@ def write_outputs(
         "completion_tokens",
         "total_tokens",
         "cost_usd",
+        "retried",
+        "attempts_count",
         "error",
     ]
     results_csv.parent.mkdir(parents=True, exist_ok=True)

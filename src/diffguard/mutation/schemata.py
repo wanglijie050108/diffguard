@@ -192,21 +192,63 @@ def _extract_body_lines(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     *,
     skip_docstring: bool,
+    lines: list[str] | None = None,
 ) -> tuple[int, int, str, list[str]]:
     """Return `(start_0idx, end_0idx_excl, body_indent, body_lines)` for a function body."""
-    lines = source_text.splitlines(keepends=True)
+    src_lines = lines if lines is not None else source_text.splitlines(keepends=True)
     first_stmt = fn.body[1] if (skip_docstring and len(fn.body) > 1) else fn.body[0]
     start_idx = first_stmt.lineno - 1
     end_idx = int(fn.end_lineno or first_stmt.lineno)
     body_indent = ""
-    for ln in lines[start_idx:end_idx]:
+    for ln in src_lines[start_idx:end_idx]:
         if ln.strip():
             body_indent = ln[: len(ln) - len(ln.lstrip(" "))]
             break
-    body_lines = list(lines[start_idx:end_idx])
+    body_lines = list(src_lines[start_idx:end_idx])
     if body_lines and not body_lines[-1].endswith("\n"):
         body_lines[-1] += "\n"
     return start_idx, end_idx, body_indent, body_lines
+
+
+def _extract_mutated_fn_via_slice(
+    orig_fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    orig_len: int,
+    mut_lines: list[str],
+    *,
+    keep_doc: bool,
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, list[str]] | None:
+    """Fast path: parse only the enclosing function slice instead of the whole file."""
+    delta = len(mut_lines) - orig_len
+    s_start = orig_fn.lineno - 1
+    s_end = int(orig_fn.end_lineno or orig_fn.lineno) + delta
+    if not (0 <= s_start < s_end <= len(mut_lines)):
+        return None
+    slice_lines = mut_lines[s_start:s_end]
+    header_offset = 1 if orig_fn.col_offset > 0 else 0
+    wrapped = ("class _DG:\n" if header_offset else "") + "".join(slice_lines)
+    try:
+        slice_tree = ast.parse(wrapped)
+    except SyntaxError:
+        return None
+    container: list[ast.stmt] = slice_tree.body
+    if header_offset:
+        if not container or not isinstance(container[0], ast.ClassDef):
+            return None
+        container = container[0].body
+    if len(container) != 1 or not isinstance(container[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    mut_fn = container[0]
+    if mut_fn.name != orig_fn.name or not mut_fn.body:
+        return None
+    if keep_doc and (len(mut_fn.body) <= 1 or not _is_docstring_stmt(mut_fn.body[0])):
+        return mut_fn, []
+    first_stmt = mut_fn.body[1] if (keep_doc and len(mut_fn.body) > 1) else mut_fn.body[0]
+    b_start = first_stmt.lineno - 1 - header_offset
+    b_end = int(mut_fn.end_lineno or first_stmt.lineno) - header_offset
+    mut_body_lines = list(slice_lines[b_start:b_end])
+    if mut_body_lines and not mut_body_lines[-1].endswith("\n"):
+        mut_body_lines[-1] += "\n"
+    return mut_fn, mut_body_lines
 
 
 def _indent_lines(lines: list[str], prefix: str = "    ") -> list[str]:
@@ -234,6 +276,11 @@ def _compile_file_schemata(
     ] = {}
     rejected: dict[str, str] = {}
 
+    orig_lines = orig_source.splitlines(keepends=True)
+    if orig_lines and not orig_lines[-1].endswith("\n"):
+        orig_lines[-1] += "\n"
+    orig_len = len(orig_lines)
+
     for gm in file_mutants:
         m = gm.mutant
         end_ln = m.end_line if m.end_line and m.end_line >= m.line_no else m.line_no
@@ -253,43 +300,49 @@ def _compile_file_schemata(
             rejected[m.mutant_id] = "empty_function_body"
             continue
 
-        try:
-            mut_tree = ast.parse(gm.mutated_source)
-        except SyntaxError:
-            rejected[m.mutant_id] = "syntax_error"
-            continue
-        mut_funcs = _iter_eligible_functions(mut_tree)
-        mut_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-        for m_key, m_node in mut_funcs:
-            if m_key[0] == key[0] and m_key[1] == key[1] and m_key[2] == key[2]:
-                mut_fn = m_node
-                break
-        if mut_fn is None:
-            rejected[m.mutant_id] = "mutated_function_not_found"
-            continue
+        keep_doc = _is_docstring_stmt(orig_fn.body[0]) and len(orig_fn.body) > 1
+        mut_lines = gm.mutated_source.splitlines(keepends=True)
+        if mut_lines and not mut_lines[-1].endswith("\n"):
+            mut_lines[-1] += "\n"
+        sliced = _extract_mutated_fn_via_slice(orig_fn, orig_len, mut_lines, keep_doc=keep_doc)
+        if sliced is not None:
+            mut_fn, mut_body_lines = sliced
+        else:
+            try:
+                mut_tree = ast.parse(gm.mutated_source)
+            except SyntaxError:
+                rejected[m.mutant_id] = "syntax_error"
+                continue
+            mut_funcs = _iter_eligible_functions(mut_tree)
+            mut_fn_opt: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+            for m_key, m_node in mut_funcs:
+                if m_key[0] == key[0] and m_key[1] == key[1] and m_key[2] == key[2]:
+                    mut_fn_opt = m_node
+                    break
+            if mut_fn_opt is None:
+                rejected[m.mutant_id] = "mutated_function_not_found"
+                continue
+            mut_fn = mut_fn_opt
+            mut_body_lines = []
 
         if _analyze_function_scope(orig_fn) != _analyze_function_scope(mut_fn):
             rejected[m.mutant_id] = "scope_or_generator_change"
             continue
 
-        keep_doc = _is_docstring_stmt(orig_fn.body[0]) and len(orig_fn.body) > 1
         if keep_doc and (len(mut_fn.body) <= 1 or not _is_docstring_stmt(mut_fn.body[0])):
             rejected[m.mutant_id] = "docstring_changed"
             continue
 
-        _, _, _, mut_body_lines = _extract_body_lines(
-            gm.mutated_source, mut_fn, skip_docstring=keep_doc
-        )
+        if not mut_body_lines:
+            _, _, _, mut_body_lines = _extract_body_lines(
+                gm.mutated_source, mut_fn, skip_docstring=keep_doc, lines=mut_lines
+            )
         if key not in grouped:
             grouped[key] = (orig_fn, [])
         grouped[key][1].append((gm, mut_body_lines))
 
     if not grouped:
         return None, {}, [], rejected
-
-    orig_lines = orig_source.splitlines(keepends=True)
-    if orig_lines and not orig_lines[-1].endswith("\n"):
-        orig_lines[-1] += "\n"
 
     ordered_keys = sorted(grouped.keys(), key=lambda k: k[2])
     out_lines: list[str] = []
@@ -302,7 +355,7 @@ def _compile_file_schemata(
         orig_fn, mut_items = grouped[key]
         keep_doc = _is_docstring_stmt(orig_fn.body[0]) and len(orig_fn.body) > 1
         start_idx, end_idx, body_indent, orig_body = _extract_body_lines(
-            orig_source, orig_fn, skip_docstring=keep_doc
+            orig_source, orig_fn, skip_docstring=keep_doc, lines=orig_lines
         )
         if start_idx < cursor:
             for gm, _ in mut_items:

@@ -92,17 +92,24 @@ class _SingleSessionPlugin:
             typename = call.excinfo.typename
             if typename in ("Skipped", "XFailed"):
                 return
+            is_base = self.state_mod.current == 0
+            msg = ""
+            tb = ""
+            if is_base:
+                msg = str(call.excinfo.value)[:500]
+                tb = str(call.excinfo.getrepr(style="short"))[-1500:]
             if not self._phase_failed:
                 self._phase_failed = True
                 self._fail_exc = typename
                 self._fail_nodeid = item.nodeid
-                self._fail_msg = str(call.excinfo.value)[:500]
-                self._fail_tb = str(call.excinfo.getrepr(style="short"))[-1500:]
-            if self.state_mod.current == 0:
+                if is_base:
+                    self._fail_msg = msg
+                    self._fail_tb = tb
+            if is_base:
                 self.baseline_failures.append({
                     "test_name": item.nodeid,
-                    "message": str(call.excinfo.value)[:500],
-                    "traceback": str(call.excinfo.getrepr(style="short"))[-1500:],
+                    "message": msg,
+                    "traceback": tb,
                 })
         elif call.when == "call" and self.state_mod.current == 0:
             self.passed_count += 1

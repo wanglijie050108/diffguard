@@ -515,7 +515,7 @@ Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、T
 | 全轮次回滚总次数 | `23` | `30` | `26` |
 
 - **\*异常披露**：`packaging_0efe21aa__C__r1` 在 Turn 1 发生 1 次 DeepSeek API `ReadTimeout`（`turns=1, cost=$0.0, fixed=False, caught=False`）；按有效完成题口径为 `11/19`。
-- **离群题披露**：`packaging_cd91074b` 在 Arm A 与 Arm B 各消耗 `ctok=24,576` / `$0.0370`（`tool=0.0s`，3 轮未闭合代码块），Arm C 消耗 `ctok=3,645` / `$0.0108`。上表已同时列出全量 20 题与剔除该单题后的 19 题对照，不以离群值夸大成本优势。
+- **离群题与成本诚实披露**：`packaging_cd91074b` 在 Arm A 与 Arm B 各消耗 `ctok=24,576` / `$0.0370`（`tool=0.0s`，3 轮未闭合代码块），Arm C 消耗 `ctok=3,645` / `$0.0108`，**单一离群题即贡献了 A vs C 约 81% 的费用差（`$0.0262 / $0.0325`）**。剔除该单题后，其余 19 题估算费用基本持平（Arm A `$0.0805` vs Arm C `$0.0742`）；因此不应将结果表述为“跨任务普遍大幅省钱”，“输出 Token 下降趋势”仅作为当前单模型小样本下的观察项，尚待多模型与更大样本继续验证。
 - **统计显著性边界**：全部配对双侧精确 McNemar 检验均满足 **`p >= 0.3750`**，**未达 `p < 0.05` 统计显著**。
 - **本地工具性能演进（v2.1 → v2.3 Arm C）**：
   - 累计 `tool_elapsed_sec`：P50 **`13.14s → 8.24s (-37.3%)`**、P95 **`109.03s → 31.72s (-70.9%)`**、均值 **`24.25s → 10.82s (-55.4%)`**（剔除 `packaging_0efe21aa` 后单题最大工具耗时亦由 `108.93s` 降至 `33.37s`）。
@@ -539,3 +539,40 @@ Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、T
 - **工程结论**：
   1. 无条件在 Turn 1 前置注入 `test_exemplars` 虽打破了 Catch-22（`hints_exemplars_chars` 覆盖 `20/20` 题、均值 `626.5` 字符，且 `cov_context_used=False` 升至 `12/22=54.5%`、跨轮缓存命中增至 `20`），但**并未提升捕获率**（5 道原 `3/3` 回滚题 `0/5` 翻盘），反而引入旧断言锚定噪音（`rich_73ee8232` 等 2 题退化）并拉高 `prompt_tokens +15.4%` 抵消 19 题成本优势。
   2. 因此 **v2.3 正式版拒绝 Turn 1 无条件注入**：保留 `target_test_files` 与纯静态符号发现 `_discover_static_test_files` 能力，但将 `diffguard_mutation_hints` 的范例输出收敛为 **`include_exemplars: bool = False` 按需开关**，基准脚本恢复 v2.3 干净对照协议（仅保留 `turn_logs` 观测与单次瞬时 `ReadTimeout` 重试保护），守住确定性验证内核的最小上下文边界。
+
+---
+
+## 12. DiffGuard v2.4 正确性修复、亚秒级快路径与评测校准（0-LLM 实测）
+
+本节记录 `v2.4` Phase 1–3 的 0-LLM 确定性工程改进与实测验证（**0 次 LLM API 调用**；未改动 `src/diffguard/mutation/operators.py`）。
+
+### 12.1 Phase 1（`d4ebeb9`）：P0 门禁正确性与入口预算收口
+1. **废除暖缓存免跑放行权**：取消历史 `mutant_kill_cache` 命中即跳过执行判 `KILLED` 的行为（`cached_killed_total=0`），每次 `KILLED` / `PASS` 均须来自本轮真实执行；`conftest.py` 或共享依赖变化时显式保留局部范围降级原因。
+2. **解耦历史路由与当轮覆盖率**：`IndexStore` 历史覆盖仅用于已执行行的测试排序，严禁回填当轮 `line_coverage` / `uncovered_lines_by_file` 或将 `NO_COVERAGE` 洗白为 `SURVIVED`。
+3. **无分支诚实返回 `N/A`**：变更行可测分支总数 `total_branches == 0` 时，`branch_coverage` 返回 `None`（Markdown 渲染为 `N/A`，门禁不误报）。
+4. **入口 `deadline` 全流程约束**：将请求级 `deadline` 前移至管道入口并移除越界下限，剩余预算不足时提前收口返回 `PARTIAL` / `truncated=True`。
+
+### 12.2 Phase 2 & 2.5（`50271e0` + 微修）：快路径引擎与 0-LLM 实测
+- **核心机制**：`FAST_ADDED_NODEIDS` 精确新增测试快路径（绕过冷建 `CallGraph`，存在未跑原有测试时诚实降级为 `PARTIAL_FAST_NODEID_SCOPE`）、预热一次性空白温进程池（`warm_worker.py`，仅预导入 `pytest` + 标准库、用完即 `os._exit(0)`）、PEP 669 `sys.monitoring` 增量行命中、函数体 `Mutant Schemata`（`schemata.py`，含基线行号映射与 6 条安全回退红线）。
+- **Phase 2.5 打点与两处纯浪费微修**（`click_7e2545f4`，温探针缓存命中）：
+  1. `warm_worker.py` 在 `current != 0` 变异体失败时不再调用 `call.excinfo.getrepr(style="short")`，同时 `orchestrator.py` 在快路径 `pytest_args` 附加 `--tb=no`（基线失败仍由插件直接提取完整 traceback）：变异环总耗时 **`1,302.00ms → 26.00ms`（`-98.0%`）**；
+  2. `schemata.py` 由整文件 `ast.parse`（8× 全解析 130KB `core.py` 约 `123ms`）改为仅切片解析目标函数体（含自动回退全文件解析）：`build_schemata_plan` **`230.18ms → 102.05ms`（`-55.7%`）**。
+
+**0-LLM 5 次重复实测表（`DiffGuardMCPServer.diffguard_check_diff`，温进程就绪前台）**：
+
+| 真实 OSS 题目 | Phase 2 初版 P50 / P95 | Phase 2.5 微修后 P50 / P95 | 变异环 P50 | `sys.monitoring` 行覆盖 | 逐变异体等价率（状态+异常类型） | 门禁作用域 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `click_7e2545f4`（8 变异体） | `2,998.34ms` / `3,338.09ms` | **`1,651.09ms` / `1,904.28ms`** (`-44.9%`) | `1,302ms → 26ms` | `100%` 一致（`1.0`） | **`8/8 (100%)`** | `PARTIAL` (`FAST_ADDED_NODEIDS`) |
+| `packaging_5a7d3386`（4 变异体） | `1,036.35ms` / `1,103.87ms` | **`817.92ms` / `915.07ms`** (`-21.1%`) | `199ms → 4ms` | `100%` 一致（`1.0`） | **`4/4 (100%)`** | `WARN` (`FAST_ADDED_NODEIDS`) |
+
+> 注：`packaging_5a7d3386` 的 Phase 1 基线（禁用快路径/温进程/Schemata）P50 为 `12,586.00ms`（Phase 2.5 提速约 **`15.4×`**）。`click_7e2545f4` 其余开销主要来自 130KB 大文件固有成本（`MutantGenerator` ~`393ms`、`detect_deleted_logic_alerts` ~`260ms`、`DiffContext` ~`161ms`、pytest 启动收集 ~`560ms`），按实测剪枝原则不做过度工程化。
+
+### 12.3 Phase 3：报错驱动修复上下文、Benchmark 校准与隔离边界收紧
+1. **失败态最小修复上下文（`src/diffguard/sandbox/error_context.py`）**：纯 AST/stdlib，仅在基线测试失败时触发（成功路径与首轮 `hints` 绝不注入，总计 `<=800` 字符，严禁附带任何旧测试断言）：覆盖 `TypeError`（真实函数/方法签名与默认值）、`ImportError`/`AttributeError`（模块 `__all__`/公开导出与类公开方法）、`fixture '...' not found`（父目录链 `conftest.py` fixture 与 `scope`）。
+2. **Benchmark 脚本与真值计分 5 项校准**（`benchmarks/screen_dataset.py`、`benchmarks/run_v2_benchmark.py`、`benchmarks/analyze_v2_results.py`）：
+   - 全量回退修复提交触及的**全部**测试文件及测试资产（0-LLM 核验：`click_71f2bafa` 无 `test_style.py` 差异、`typer_dfb21ad0` 已清除 `tests/assets/type_error_rich.py`）；
+   - 协议已指定唯一目标测试文件时，不在 hints 提示中输出冲突的 `TARGET_TEST_FILES`（产品侧亦标注为可选建议路径）；
+   - 格式化器完整透传 `mutation_status`、`semantic_blind_spot_hint`、`truncated`、`execution_scope`、`unrun_scope_note` 与 `repair_context`，0 变异体且 0 删除告警时显式输出“未验证行为差异（盲区）”，绝不折叠为 `score=None`；
+   - 真值计分改为轻量 pytest 节点级插件：仅当同一新增 `nodeid`（排除同名函数遮蔽）在修复版通过且在旧版 **`call` 阶段**稳定失败才计 `caught=True`（空 `pass` + 旧版 `setup` `TypeError` 最小反例实测判定 `caught=False` / `setup_error`）；
+   - 重试时累计保留每次尝试的 Token、估算费用与墙钟/工具/LLM 耗时（含 `attempts` 明细）。
+3. **本地 `audit-ro` 隔离边界澄清**：明确将其定位为**面向可信仓库的防误写保护与导入时代码替换**；Python 官方 `sys.addaudithook` 不适合作为安全沙箱，普通无替换基线不挂载该钩子，不可信代码应运行在独立受限环境中。

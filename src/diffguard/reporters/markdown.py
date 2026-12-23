@@ -112,6 +112,18 @@ def render_markdown_report(verdict: GateVerdict) -> str:
             )
         lines.append("")
 
+    if verdict.repair_context:
+        lines.extend(
+            [
+                "### 🔧 Minimal Repair Context",
+                "",
+                "```text",
+                verdict.repair_context,
+                "```",
+                "",
+            ]
+        )
+
     if verdict.mutation_summary and verdict.mutation_summary.no_coverage_mutants:
         lines.extend(
             [

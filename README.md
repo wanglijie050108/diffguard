@@ -19,9 +19,9 @@ DiffGuard v2.x 移除了内置的 LLM 自愈框架与 Docker 沙箱（详见 [AD
    - `.diffguard/index.db`（SQLite WAL 内容寻址缓存，CRLF/LF 归一化，单写防冲突）存储文件覆盖率、耗时与 `call_graph_files` 调用图。
    - 跨轮复用内存 `CallGraphEngine`（源码 diff 哈希未变时命中耗时 `<1ms`）。
    - MCP `diffguard_check_diff` 默认采用 `ON_DEMAND_LOCAL` 局部覆盖率采集（优先运行改动测试文件，严禁在无缓存时静默回退全仓；无任何关联测试时显式返回 `NO_COVERAGE` / `PARTIAL`）；v2.2 起该模式下 `IndexStore` 仅落盘变更源码文件的 diff 变更行，避免整文件宽表写放大（实测 `click_7e2545f4`：`file_coverage` `486,001 → 4,554` 行、`index.db` `272.5 MB → 4.84 MB`、入库耗时 `5.09s/6.47s → 0.55s/0.67s`）。
-3. **字节偏移等换行 AST 变异 + `audit-ro` 只读沙箱**：
+3. **字节偏移等换行 AST 变异 + 本地防误写保护（`audit-ro`）**：
    - 基于 `tree-sitter` 字节偏移补丁，保持行号零漂移并通过 `compile()` 预检，支持 4 档分层采样（CLI 默认 `max_mutants=20`，MCP 默认 `12`）与 `-x --tb=no -q` 受控并行（1–4 workers）。
-   - 通过 `sitecustomize.py` 链式加载与 `sys.addaudithook` 侧信道审计实现零拷贝本地只读隔离；受限环境下若 `%TEMP%` 不可写或静默回落至仓库内，自动改用 `<repo>/.diffguard/tmp` 并在结束后清理。
+   - `audit-ro` 模式通过 `sitecustomize.py` 链式加载实现导入时代码替换，并挂载 `sys.addaudithook` 作为**面向可信仓库的防误写保护**（普通无替换基线不挂载该钩子）。Python 官方文档明确指出 `sys.addaudithook` 不适合作为安全沙箱；**不可信代码应运行在独立受限环境中**。受限环境下若 `%TEMP%` 不可写或静默回落至仓库内，自动改用 `<repo>/.diffguard/tmp` 并在结束后清理。
    - 严格 7 级裁决：`UNSAFE_LOCAL > TIMEOUT > INVALID > NO_TESTS > HOOK_MISSED > KILLED > SURVIVED`，**绝不将收集错误（含 `-x` 返回 `exit_code=1`）或超时计入 `KILLED`**。
    - 当 `.py` 变更命中 0 个候选变异体（如仅改 kwargs、保序容器重构等）时，显式返回 `NO_APPLICABLE_MUTANTS` 与 `semantic_blind_spot_hint`，提示补充行为级边界断言。
 4. **懒加载官方 MCP Server**：基于 `mcp` SDK 的异步低级 `Server` + `stdio_server`，支持进度上报；`diffguard_mutation_hints` 与 `diffguard_check_diff` 响应暴露 `diffguard_version` 与 `package_path` 便于识别运行包版本。CLI 导入阶段不加载 `mcp` / `starlette` / `importlib.metadata`（版本信息按需惰性读取并缓存）。
@@ -93,7 +93,11 @@ jobs:
 | **私有匿名业务模块**（6 题，`rep=1`，v2.0 历史） | `83.3%` (`5/6`) / P50 `8.1s` | `83.3%` (`5/6`) / P50 `7.3s` | `83.3%` (`5/6`) / P50 `24.2s` | `C vs A`: `p=1.0000`（零分歧）; `C vs B`: `p=1.0000` |
 
 - **v2.3 本地工具性能演进（v2.1 → v2.3 Arm C）**：通过自适应 `cov_context` 与跨轮 `KILLED` 变异体缓存，累计工具耗时 **P50 `13.14s → 8.24s (-37.3%)`**、**P95 `109.03s → 31.72s (-70.9%)`**、**均值 `24.25s → 10.82s (-55.4%)`**；`cov_context=False` 触发 `40.0%`（`8/20` 评估轮），`click_07c909f2` Turn 2 命中 `12` 个缓存变异体（`6.40s → 2.41s`）。
-- **Token 成本与离群值诚实披露（OSS 20 题，`rep=1`）**：v2.3 全量 `completion_tokens` 较 Arm A 降低 **54.2%**（`24,556` vs `53,627`）、总费用降低 **27.7%**（`$0.0850` vs `$0.1175`）。其中 `packaging_cd91074b` 为离群题（Arm A/B 各消耗 `$0.0370` 未闭合代码块，Arm C `$0.0108`）；剔除该单题后 19 题对照为 `ctok -28.0%`、费用 `$0.0742` vs Arm A `$0.0805`（`-7.9%`）。\*Arm C 在 `packaging_0efe21aa` 遇 1 次 API `ReadTimeout`（有效完成 `11/19`）。
+- **Token 成本与离群值诚实披露（OSS 20 题，`rep=1`）**：v2.3 全量 20 题估算费用 Arm C 为 `$0.0850` vs Arm A `$0.1175`（差额 `$0.0325`），`completion_tokens` 为 `24,556` vs `53,627`。**但其中单一离群题 `packaging_cd91074b`（Arm A/B 各消耗 `$0.0370` 未闭合代码块，Arm C `$0.0108`）贡献了约 81% 的费用差（`$0.0262 / $0.0325`）**；剔除该单题后，其余 19 题估算费用基本持平（`$0.0805` vs `$0.0742`），不应表述为“跨任务普遍大幅省钱”。“输出 Token 下降趋势”仅作为当前单模型小样本下的观察项，尚待多模型/大样本继续验证。\*Arm C 在 `packaging_0efe21aa` 遇 1 次 API `ReadTimeout`（有效完成 `11/19`）。
+- **v2.4 确定性引擎与评测校准进展（0-LLM 实测）**：
+  - **Phase 1（P0 门禁正确性）**：废除暖缓存免跑放行权（`cached_killed_total=0`，每次 `KILLED`/`PASS` 须来自本轮真实执行）、彻底解耦历史 `IndexStore` 选测路由与当轮实测覆盖率、无分支变更诚实返回 `branch_coverage=None`（`N/A`），并将请求级 `deadline` 前移至入口且取消越界下限。
+  - **Phase 2 / 2.5（亚秒级快路径）**：新增 `FAST_ADDED_NODEIDS` 精确新增测试快路径（绕过冷建 `CallGraph`，未跑完原有测试时诚实标注 `PARTIAL_FAST_NODEID_SCOPE`）、预热一次性空白温进程池、PEP 669 `sys.monitoring` 增量行命中、函数体 `Mutant Schemata`（含基线行号对齐、6 条安全回退红线、`--tb=no` 与仅切片解析目标函数 AST）。5 次 0-LLM 实测（温进程就绪前台）：`packaging_5a7d3386` P50 **`817.92ms`** / P95 `915.07ms`（Phase 1 基线 `12,586ms`），`click_7e2545f4` P50 **`1,651.09ms`** / P95 `1,904.28ms`（Phase 2 初版 `2,998.34ms` → Phase 2.5 `-44.9%`，变异环 `1,302ms → 26ms`），逐变异体裁决 **100% 等价**。
+  - **Phase 3（修复上下文与基准校准）**：新增仅在基线失败时触发的 `repair_context`（纯 AST、`<=800` 字符、严禁附带旧断言）；修复基准脚本 5 处评测缺陷（全量回退测试文件与测试资产、消除路径指令冲突、透传盲区/作用域字段、节点级 `call` 阶段真值计分、累计重试 Token/费用/耗时）。详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 12 节。
 - **受控负结果消融（v2.3.1）**：尝试在 Turn 1 `diffguard_mutation_hints` 无条件前置注入 `test_exemplars` 后，5 道原 `3/3` 回滚题转化率为 `0/5`，反而导致 `prompt_tokens +15.4%` 并出现 2 题退化（`10/20`）。因此已将 hints 范例收敛为 `include_exemplars=False` 按需开关，详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11.3 节。
 - **不夸大胜率**：在当前 20 道 OSS 题与 6 道私有题规模下，所有配对检验 **`p >= 0.3750`**，**未达到统计显著性**，不应宣称 DiffGuard 已显著超越原生 `pytest` 或 `pytest --cov`。
 

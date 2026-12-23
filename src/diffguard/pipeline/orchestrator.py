@@ -319,6 +319,7 @@ async def _run_fast_single_session(
             f"cache_dir={cache_dir}",
             "-W",
             "ignore::pytest.PytestDeprecationWarning",
+            "--tb=no",
             "-q",
         ]
         if plugins.get("pytest_randomly"):
@@ -1054,6 +1055,16 @@ class PipelineOrchestrator:
                     truncation_reason=fast_res["truncation_reason"],
                     fast_scope_reason=fast_scope_reason,
                 )
+                fast_repair_context: str | None = None
+                if not bool(fast_res["baseline_passed"]) and fast_bugs:
+                    from diffguard.sandbox.error_context import build_repair_context
+
+                    fast_repair_context = build_repair_context(
+                        repo_path,
+                        fast_bugs,
+                        changed_source_files=changed_source_files,
+                        src_dir=ctx.src_dir,
+                    )
                 fast_verdict = GateVerdict(
                     run_id=run_id,
                     status=fast_status,
@@ -1073,6 +1084,7 @@ class PipelineOrchestrator:
                     mutation_summary=fast_mut_summary,
                     suspected_bugs=fast_bugs,
                     summary_reasons=fast_reasons,
+                    repair_context=fast_repair_context,
                 )
                 if run_config.report_out_path is not None:
                     md = render_markdown_report(fast_verdict)
@@ -1646,6 +1658,16 @@ class PipelineOrchestrator:
             fast_scope_reason=fast_scope_reason_fallback,
         )
 
+        repair_context: str | None = None
+        if not baseline_passed and suspected_bugs:
+            from diffguard.sandbox.error_context import build_repair_context
+
+            repair_context = build_repair_context(
+                repo_path,
+                suspected_bugs,
+                changed_source_files=changed_source_files,
+                src_dir=ctx.src_dir,
+            )
         verdict = GateVerdict(
             run_id=run_id,
             status=gate_status,
@@ -1670,6 +1692,7 @@ class PipelineOrchestrator:
             mutation_summary=mutation_summary,
             suspected_bugs=suspected_bugs,
             summary_reasons=gate_reasons,
+            repair_context=repair_context,
         )
 
         if run_config.report_out_path is not None:

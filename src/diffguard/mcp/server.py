@@ -49,8 +49,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "diffguard_mutation_hints",
             "description": (
                 "Fast (<150ms, no pytest execution) static tree-sitter inspection of git changes. "
-                "Returns changed symbols, target existing test files to edit, and Diff-level "
-                "AST boundary mutation points with actionable `kill_hint` assertions."
+                "Returns changed symbols, optional suggested existing test file paths (advisory "
+                "only, not a hard constraint), and Diff-level AST boundary mutation points with "
+                "actionable `kill_hint` assertions."
             ),
             "inputSchema": {
                 "type": "object",
@@ -806,6 +807,10 @@ class DiffGuardMCPServer:
             "diffguard_version": get_diffguard_version(),
             "package_path": _get_package_path(),
             "repo_path": str(repo),
+            "target_test_files_note": (
+                "Optional suggested paths based on naming/history; follow the caller's or "
+                "repository's chosen test file if already specified."
+            ),
             "changed_source_files": [
                 {
                     "file_path": fd.file_path,
@@ -1110,6 +1115,7 @@ class DiffGuardMCPServer:
                 }
                 for b in verdict.suspected_bugs
             ],
+            "repair_context": verdict.repair_context,
         }
         if test_exemplars:
             payload["test_exemplars_note"] = TEST_EXEMPLARS_NOTE
