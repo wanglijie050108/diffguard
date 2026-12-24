@@ -115,10 +115,111 @@ def _collect_test_func_spans(
     return spans, len(spans)
 
 
+def _fixture_name_alias(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        is_fix = (isinstance(target, ast.Name) and target.id == "fixture") or (
+            isinstance(target, ast.Attribute) and target.attr == "fixture"
+        )
+        if is_fix and isinstance(dec, ast.Call):
+            for kw in dec.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    return kw.value.value
+    return None
+
+
+def _extract_safe_added_import_lines(
+    source_text: str,
+    added_lines: list[int],
+) -> tuple[set[int], bool]:
+    """Return `(safe_import_lines, ok)` allowing pure added non-wildcard test imports.
+
+    Rejects wildcard imports (`from x import *`), partially added/modified import statements,
+    and imports that shadow existing top-level symbols, fixtures, or different import targets.
+    """
+    added_set = set(added_lines)
+    if not added_set:
+        return set(), True
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return set(), False
+
+    lines = source_text.splitlines()
+    non_import_bindings: set[str] = set()
+    existing_imports: dict[str, set[tuple[str, str, int, str]]] = {}
+    touched_imports: list[ast.Import | ast.ImportFrom] = []
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            end_ln = int(stmt.end_lineno or stmt.lineno)
+            stmt_range = set(range(stmt.lineno, end_ln + 1))
+            if stmt_range & added_set:
+                touched_imports.append(stmt)
+            else:
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    if isinstance(stmt, ast.Import):
+                        bound = alias.asname or alias.name.split(".", 1)[0]
+                        sig = ("import", alias.name, 0, alias.name)
+                    else:
+                        bound = alias.asname or alias.name
+                        sig = ("from", stmt.module or "", stmt.level, alias.name)
+                    existing_imports.setdefault(bound, set()).add(sig)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            non_import_bindings.add(stmt.name)
+            alias_name = _fixture_name_alias(stmt)
+            if alias_name:
+                non_import_bindings.add(alias_name)
+        elif isinstance(stmt, ast.ClassDef):
+            non_import_bindings.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                for node in ast.walk(tgt):
+                    if isinstance(node, ast.Name):
+                        non_import_bindings.add(node.id)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            for node in ast.walk(stmt.target):
+                if isinstance(node, ast.Name):
+                    non_import_bindings.add(node.id)
+
+    safe_lines: set[int] = set()
+    for stmt in touched_imports:
+        end_ln = int(stmt.end_lineno or stmt.lineno)
+        for ln in range(stmt.lineno, end_ln + 1):
+            if 1 <= ln <= len(lines):
+                stripped = lines[ln - 1].strip()
+                if stripped and not stripped.startswith("#") and ln not in added_set:
+                    return set(), False
+        for alias in stmt.names:
+            if alias.name == "*":
+                return set(), False
+            if isinstance(stmt, ast.Import):
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                sig = ("import", alias.name, 0, alias.name)
+            else:
+                bound = alias.asname or alias.name
+                sig = ("from", stmt.module or "", stmt.level, alias.name)
+            if bound in non_import_bindings:
+                return set(), False
+            prev_sigs = existing_imports.get(bound)
+            if prev_sigs is not None and sig not in prev_sigs:
+                return set(), False
+        safe_lines.update(range(stmt.lineno, end_ln + 1))
+
+    return safe_lines, True
+
+
 def _lines_strictly_inside_spans(
     source_text: str,
     line_nos: list[int],
     spans: list[tuple[int, int, str]],
+    allowed_extra_lines: set[int] | None = None,
 ) -> tuple[bool, set[str]]:
     lines = source_text.splitlines()
     hit_nodeids: set[str] = set()
@@ -127,6 +228,8 @@ def _lines_strictly_inside_spans(
             return False, set()
         stripped = lines[ln - 1].strip()
         if not stripped or stripped.startswith("#"):
+            continue
+        if allowed_extra_lines and ln in allowed_extra_lines:
             continue
         matched = [nid for start, end, nid in spans if start <= ln <= end]
         if not matched:
@@ -179,7 +282,17 @@ def _analyze_fast_added_nodeids(
         total_funcs += file_total
 
         if fd.added_lines:
-            ok_add, hit_add = _lines_strictly_inside_spans(curr_text, fd.added_lines, spans)
+            safe_import_lines, imports_ok = _extract_safe_added_import_lines(
+                curr_text, fd.added_lines
+            )
+            if not imports_ok:
+                return _FastNodeidAnalysis()
+            ok_add, hit_add = _lines_strictly_inside_spans(
+                curr_text,
+                fd.added_lines,
+                spans,
+                allowed_extra_lines=safe_import_lines,
+            )
             if not ok_add:
                 return _FastNodeidAnalysis()
             for nid in sorted(hit_add):

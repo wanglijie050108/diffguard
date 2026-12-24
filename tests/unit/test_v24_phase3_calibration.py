@@ -709,3 +709,154 @@ async def test_fast_added_nodeids_traceback_strips_pluggy_frames(
     assert "pluggy" not in tb
     assert "_execution.py" not in tb
     assert "Invalid specifier: '2'" in tb or "Invalid specifier: '2'" in summary
+
+
+def test_repair_context_ignores_showlocals_raised_in_repr_attribute_error(
+    tmp_path: Path,
+) -> None:
+    """Pytest `--showlocals` repr AttributeError noise must never inject unrelated classes."""
+    _init_repo(
+        tmp_path,
+        {
+            "src/packaging/specifiers.py": (
+                "class SpecifierSet:\n"
+                "    def contains(self) -> bool:\n"
+                "        return True\n"
+                "class Specifier:\n"
+                "    def filter(self) -> list[str]:\n"
+                "        return []\n"
+            ),
+            "src/foo.py": (
+                "class Foo:\n"
+                "    def alpha(self) -> int:\n"
+                "        return 1\n"
+                "    def beta(self) -> int:\n"
+                "        return 2\n"
+            ),
+            "tests/test_spec.py": "def test_x() -> None:\n    assert True\n",
+        },
+    )
+    noise_tb = (
+        "src/packaging/specifiers.py:887: in __init__\n"
+        "        self = <[AttributeError(\"'SpecifierSet' object has no attribute "
+        "'_prereleases'\") raised in repr()] SpecifierSet object at 0x1b5e>\n"
+        "E   packaging.requirements.InvalidRequirement: Invalid specifier: '2'\n"
+        "        self = <[AttributeError(\"'Specifier' object has no attribute "
+        "'_prereleases'\") raised in repr()] Specifier object at 0x1b5f>\n"
+    )
+    noise_fail = FailureDiagnosis(
+        category=FailureCategory.ASSERTION_MISMATCH,
+        failed_test_name="tests/test_spec.py::test_x",
+        error_summary="Invalid specifier: '2'",
+        traceback_tail=noise_tb,
+        repairable=True,
+        reason="invalid requirement",
+    )
+    assert (
+        build_repair_context(
+            tmp_path, [noise_fail], changed_source_files=["src/packaging/specifiers.py"]
+        )
+        is None
+    )
+
+    real_fail = FailureDiagnosis(
+        category=FailureCategory.SYNTAX_OR_IMPORT,
+        failed_test_name="tests/test_spec.py::test_y",
+        error_summary="AttributeError: 'Foo' object has no attribute 'bar'",
+        traceback_tail=(
+            "src/foo.py:1: in Foo\nE   AttributeError: 'Foo' object has no attribute 'bar'"
+        ),
+        repairable=True,
+        reason="missing attr",
+    )
+    ctx = build_repair_context(tmp_path, [real_fail], changed_source_files=["src/foo.py"])
+    assert ctx is not None
+    assert "CLASS_METHODS (src/foo.py::Foo): alpha, beta" in ctx
+
+
+def test_fast_added_nodeids_allows_pure_added_test_imports(tmp_path: Path) -> None:
+    """Pure added non-wildcard test imports plus new test functions qualify for fast path."""
+    from diffguard.diff_engine.context import DiffContext
+    from diffguard.pipeline.orchestrator import _analyze_fast_added_nodeids
+
+    _init_repo(
+        tmp_path,
+        {
+            "src/app.py": "def inc(x: int) -> int:\n    return x + 1\n",
+            "tests/test_app.py": (
+                "import pytest\n"
+                "from app import inc\n\n"
+                "def test_old() -> None:\n"
+                "    assert inc(1) == 2\n"
+            ),
+        },
+    )
+    (tmp_path / "src" / "app.py").write_text(
+        "def inc(x: int) -> int:\n    return x + 2\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_app.py").write_text(
+        "import pytest\n"
+        "from app import inc\n\n"
+        "def test_old() -> None:\n"
+        "    assert inc(1) == 2\n\n"
+        "import json\n"
+        "import pytest\n"
+        "from pathlib import Path\n\n"
+        "def test_new() -> None:\n"
+        "    assert json.loads('1') == 1 and Path('.').exists() and inc(0) == 2\n",
+        encoding="utf-8",
+    )
+    ctx = DiffContext.build(tmp_path, working_tree=True)
+    fa = _analyze_fast_added_nodeids(tmp_path, ctx, "HEAD")
+    assert fa.eligible is True
+    assert fa.nodeids == ["tests/test_app.py::test_new"]
+    assert fa.has_unrun_tests is True
+
+
+def test_fast_added_nodeids_rejects_wildcard_shadowing_and_modified_imports(
+    tmp_path: Path,
+) -> None:
+    """Wildcard imports, top-level assignments, modified imports, and shadowing stay rejected."""
+    from diffguard.diff_engine.context import DiffContext
+    from diffguard.pipeline.orchestrator import _analyze_fast_added_nodeids
+
+    base_test = (
+        "from app import helper\n"
+        "from pkg_a import foo\n\n"
+        "def existing_helper() -> int:\n"
+        "    return 1\n\n"
+        "def test_old() -> None:\n"
+        "    assert helper() == 1 and foo() == 1 and existing_helper() == 1\n"
+    )
+    _init_repo(
+        tmp_path,
+        {
+            "src/app.py": "def helper() -> int:\n    return 1\n",
+            "src/pkg_a.py": "def foo() -> int:\n    return 1\n",
+            "src/pkg_b.py": "def foo() -> int:\n    return 2\n",
+            "tests/test_app.py": base_test,
+        },
+    )
+    (tmp_path / "src" / "app.py").write_text(
+        "def helper() -> int:\n    return 2\n", encoding="utf-8"
+    )
+
+    cases = [
+        # (i) wildcard import
+        base_test + "\nfrom os import *\n\ndef test_new() -> None:\n    assert True\n",
+        # (ii) top-level variable assignment
+        base_test + "\nEXTRA = 1\n\ndef test_new() -> None:\n    assert EXTRA == 1\n",
+        # (iii) modifying an existing import line
+        base_test.replace("from pkg_a import foo", "from pkg_a import foo  # edited")
+        + "\ndef test_new() -> None:\n    assert True\n",
+        # (iv-a) shadowing an existing helper function name
+        base_test
+        + "\nimport math as existing_helper\n\ndef test_new() -> None:\n    assert True\n",
+        # (iv-b) rebinding an existing import name to a different module
+        base_test + "\nfrom pkg_b import foo\n\ndef test_new() -> None:\n    assert True\n",
+    ]
+    for idx, content in enumerate(cases):
+        (tmp_path / "tests" / "test_app.py").write_text(content, encoding="utf-8")
+        ctx = DiffContext.build(tmp_path, working_tree=True)
+        fa = _analyze_fast_added_nodeids(tmp_path, ctx, "HEAD")
+        assert fa.eligible is False, f"Case {idx} unexpectedly allowed fast path"

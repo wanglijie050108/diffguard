@@ -576,3 +576,46 @@ Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、T
    - 真值计分改为轻量 pytest 节点级插件：仅当同一新增 `nodeid`（排除同名函数遮蔽）在修复版通过且在旧版 **`call` 阶段**稳定失败才计 `caught=True`（空 `pass` + 旧版 `setup` `TypeError` 最小反例实测判定 `caught=False` / `setup_error`）；
    - 重试时累计保留每次尝试的 Token、估算费用与墙钟/工具/LLM 耗时（含 `attempts` 明细）。
 3. **本地 `audit-ro` 隔离边界澄清**：明确将其定位为**面向可信仓库的防误写保护与导入时代码替换**；Python 官方 `sys.addaudithook` 不适合作为安全沙箱，普通无替换基线不挂载该钩子，不可信代码应运行在独立受限环境中。
+
+---
+
+## 13. v2.4 Calibrated 3-Arm OSS Benchmark (`5d47e13`, 20 Tasks)
+
+本节记录 `v2.4` 校准后的同批次三臂盲测实测结果（提交 `5d47e13`，`model=deepseek-chat`、`temperature=0.0`、`max_turns=3`、`rep=1`，20 道 OSS 真实修复任务共 `60/60` 零异常、`0` `DataError`、`0` `pluggy` 帧、`0` 截断、`0` API 超时）。原始 JSON 按 `.gitignore` 规则保存在本地 `benchmarks/results/v2.4_calibrated/`（未修改历史 `v2_summary.json` / `v2_results.csv`）。
+
+### 13.1 与历史 v2.3 评测协议的关键差异
+
+为消除 v2.3 中已审计出的评测偏差，本轮采用以下更严格的协议（**两代数值不可直接混为一谈**）：
+1. **彻底回退测试资产**：修复提交新增/修改的全部测试文件及辅助资源（如 `click_71f2bafa` 额外测试文件、`typer_dfb21ad0` `tests/assets/`）均回退至父提交。
+2. **消除路径冲突与透传盲区**：协议指定唯一目标测试文件时不再在 `hints` 中输出冲突的 `TARGET_TEST_FILES`；格式化器完整透传 `mutation_status`、`execution_scope`、`unrun_scope_note`、`truncated`、`semantic_blind_spot_hint` 与 `repair_context`。
+3. **严格节点级真值计分**：仅当同一新增 `nodeid`（排除同名函数遮蔽）在修复版通过、且在父提交旧源码的 **`call` 阶段**稳定失败，才计入 `caught=True`（`setup_error`/`collection_error`/`timeout` 单独归类）。
+4. **隔离 `.coveragerc` 对齐**：在 `LocalSandboxRunner` 与 Arm B 中统一对齐 `branch=True` 与 `parallel=True`（根治 `typer_dfb21ad0` 子进程 `coverage run` 导致的 `DataError`）。
+5. **执行范围差异披露**：Arm A / B 运行 `TARGET_TEST_FILES`（整目标测试文件）；Arm C 直连 `diffguard_check_diff`（无预检整文件跑测），命中白名单的 10 题走 `FAST_ADDED_NODEIDS`（仅跑新增 `nodeid`），其余 10 题走 `ON_DEMAND_LOCAL`。
+
+### 13.2 主表（全量 20 题、去离群 19 题与共同完成 7 题）
+
+| 样本 / 臂 | 严格 `call` 捕获数 (率) | 工具耗时 P50 / P95 | 总墙钟 P50 / P95 | 输入 Token | 输出 Token | 总估算费用 (USD) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **全量 20 题 — Arm A**（原生 `pytest`） | **10/20 (50.0%)** | `2.74s` / `13.11s` | `15.18s` / `69.35s` | 226,823 | 58,354 | `$0.1254` |
+| **全量 20 题 — Arm B**（`pytest --cov --cov-fail-under=0`） | **10/20 (50.0%)** | `8.69s` / `30.45s` | `16.40s` / `48.30s` | 184,847 | 24,134 | `$0.0765` |
+| **全量 20 题 — Arm C**（v2.4 `diffguard_check_diff`） | **8/20 (40.0%)** | `7.22s` / `18.35s` | `20.35s` / `38.07s` | 242,940 | 31,961 | `$0.1008` |
+| *剔除 `packaging_cd91074b`（19 题）— Arm A* | `10/19 (52.6%)` | — | — | 189,911 | 33,778 | `$0.0884` |
+| *剔除 `packaging_cd91074b`（19 题）— Arm B* | `10/19 (52.6%)` | — | — | 165,354 | 19,316 | `$0.0659` |
+| *剔除 `packaging_cd91074b`（19 题）— Arm C* | `7/19 (36.8%)` | — | — | 216,608 | 27,446 | `$0.0887` |
+| *三臂共同完成 7 题¹ — Arm A* | `5/7 (71.4%)` | `1.34s` / `4.89s` | `8.61s` / `18.95s` | 41,545 | 5,471 | `$0.0172` |
+| *三臂共同完成 7 题¹ — Arm B* | `7/7 (100.0%)` | `3.37s` / `11.53s` | `9.67s` / `24.84s` | 40,094 | 4,139 | `$0.0154` |
+| *三臂共同完成 7 题¹ — Arm C* | `6/7 (85.7%)` | `7.82s` / `16.86s` | `18.04s` / `33.09s` | 61,698 | 7,387 | `$0.0248` |
+
+¹ 共同完成题（三臂均无报错、无超时、`fixed_passed=True` 且 `added_nodeids_count > 0`）：`click_07c909f2`、`click_71f2bafa`、`click_f58ca3e8`、`packaging_0efe21aa`、`rich_39ee57df`、`typer_4e70e62d`、`typer_8e75bc35`。
+
+- **精确双侧 McNemar 检验**：`C vs A`: `p = 0.6875`（`n01=2, n10=4`）；`C vs B`: `p = 0.6875`（`n01=2, n10=4`）；`B vs A`: `p = 1.0000`（`n01=4, n10=4`）。**未达到统计显著差异**。
+- **Arm C 分作用域单轮工具耗时**：`FAST_ADDED_NODEIDS` 命中 `10/20` 题（`26/48` 轮次），单轮工具 P50 **`1.308s`**、P95 `2.151s`、max `2.328s`；`ON_DEMAND_LOCAL` 命中 `10/20` 题（`22/48` 轮次），单轮工具 P50 `5.157s`、P95 `9.562s`、max `10.965s`。
+- **真值分类分布**：三臂均 `0` 例 `setup_error` 与 `0` 例 `collection_error`。`caught_call_failure` / `no_added_nodeids` / `passed_on_buggy` / `timeout` 分别为：Arm A `10/6/3/1`、Arm B `10/8/2/0`、Arm C `8/10/2/0`。
+
+### 13.3 三项核心诚实结论
+
+1. **成本与离群值**：全量 20 题中单一离群题 `packaging_cd91074b` 占 Arm A 总费用的 **29.5%**（`$0.0370 / $0.1254`），占 `C - A` 费用差（`-$0.0247`）的 **101.0%**（`-$0.0249`）。剔除该题后，其余 19 题 Arm C（`$0.0887`）与 Arm A（`$0.0884`）成本基本持平，**均高于 Arm B（`$0.0659`）**。共同完成 7 题中 Arm C 多出的 `+20,153`（vs A，+48.5%）/ `+21,604`（vs B，+53.9%）输入 Token 主要源于 3 题多跑 1 轮迭代（占约 67%–72%）及单题 `click_07c909f2` 的 Turn 1 长 `mutation_hints`（占约 20%–25%）。
+2. **最大瓶颈是盲写可运行率而非变异算子**：在无代码搜索能力的盲写场景下，Arm C 有 `10/20` 题全轮回滚导致 `no_added_nodeids`（`33/48` 轮次 `SKIPPED_BASELINE_FAILED`），而 Arm A / B 分别为 `6/20` 与 `8/20`。在通过基线验证的题目中，Arm C 捕获 **`8/10`**，与 Arm A（`10/13`）及 Arm B（`10/12`）处于同一区间；`FAST_ADDED_NODEIDS` 失败轮次已核验保留了完整文件路径、精确行号与 `E   ...` 异常行，无 `--tb=no` 丢栈问题。
+3. **校准后发现并已在 `v2.4.0` 修复的 2 处 0-LLM 缺陷（未重跑旧 20 题以防过拟合）**：
+   - **`error_context.py` `--showlocals` 误匹配**：`packaging_5a7d3386` 3 轮的 `InvalidRequirement` 报错因 pytest `--showlocals` 打印 `<[AttributeError(...) raised in repr()]>` 被 `_CLS_ATTR_RE` 误触发（258c 无关类方法），而 `typer_b9b2fb21` 唯一有效的 1 次 `TypeError` 触发确实在下一轮修好了签名。`v2.4.0` 已过滤 `raised in repr()` 行并收窄 `_CLS_ATTR_RE` 匹配范围。
+   - **测试文件纯新增 `import` 拦截**：诊断显示 10 道 `ON_DEMAND_LOCAL` 回退题中有 **6/10** 仅因测试文件顶部纯新增 `import` 被 `_lines_strictly_inside_spans` 误杀（其余 3 题改了 `pyproject.toml` 命中 `is_critical_config`，1 题改了源码模块级常量）。`v2.4.0` 已放行纯新增、非通配符、不遮蔽已有符号的测试 `import` 语句，经 0-LLM 静态探针核验 6/6 全部转为 `eligible=True`（20 题理论快路径覆盖率由 `10/20` 升至 **`16/20`**）。**为避免针对同一 20 题过拟合调参，本轮未对旧 20 题重跑付费基准。**

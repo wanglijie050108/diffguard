@@ -248,6 +248,13 @@ def _class_members(repo_root: Path, cls_name: str, candidates: list[Path]) -> li
     return []
 
 
+def _strip_repr_error_lines(text: str) -> str:
+    """Drop pytest `--showlocals` `<[... raised in repr()]>` diagnostic noise lines."""
+    if "raised in repr()" not in text:
+        return text
+    return "\n".join(ln for ln in text.splitlines() if "raised in repr()" not in ln)
+
+
 def build_repair_context(
     repo_path: Path,
     failures: list[FailureDiagnosis],
@@ -262,7 +269,9 @@ def build_repair_context(
     repo_root = repo_path.resolve()
     entries: list[str] = []
     for fail in failures[:5]:
-        text = f"{fail.error_summary}\n{fail.traceback_tail}"
+        clean_summary = _strip_repr_error_lines(fail.error_summary)
+        clean_tb = _strip_repr_error_lines(fail.traceback_tail)
+        text = f"{clean_summary}\n{clean_tb}"
         cands = _source_candidates(repo_root, text, changed_source_files or [], src_dir)
         if _FIXTURE_NOT_FOUND_RE.search(text):
             entries.extend(_conftest_fixtures(repo_root, fail.failed_test_name))
@@ -275,7 +284,13 @@ def build_repair_context(
                 mod = m.group(2) if pat is _IMPORT_FROM_RE else m.group(1)
                 if exp := _module_exports(repo_root, mod, src_dir):
                     entries.append(exp)
-        for m in _CLS_ATTR_RE.finditer(text):
+        attr_lines = [ln for ln in clean_summary.splitlines() if ln.strip()] + [
+            ln
+            for ln in clean_tb.splitlines()
+            if ln.lstrip().startswith(("E ", "E\t")) or "AttributeError" in ln
+        ]
+        attr_text = "\n".join(attr_lines)
+        for m in _CLS_ATTR_RE.finditer(attr_text):
             if m.group(1) not in ("module", "NoneType"):
                 entries.extend(_class_members(repo_root, m.group(1), cands))
     dedup = list(dict.fromkeys(e.strip() for e in entries if e.strip()))

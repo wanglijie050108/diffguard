@@ -14,6 +14,29 @@ app = typer.Typer(
 )
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        from diffguard import get_diffguard_version
+
+        typer.echo(f"diffguard {get_diffguard_version()}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main_callback(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        help="Show DiffGuard version and exit.",
+        callback=_version_callback,
+        is_eager=True,
+    ),
+) -> None:
+    """DiffGuard CLI root callback."""
+    _ = version
+
+
 def _fmt_pct(val: float | None) -> str:
     return f"{val:.1%}" if val is not None else "N/A"
 

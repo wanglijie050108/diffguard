@@ -85,21 +85,25 @@ jobs:
 
 完整数据、排错记录、负结果消融与排除日志见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 8–11 节与 [`benchmarks/exclusion_log.csv`](benchmarks/exclusion_log.csv)（241 条公开排除记录）。
 
-在统一等预算约束下（`deepseek-chat`、`temperature=0.0`、`max_turns=3`、单次 `180s` 上限、`append_only_ast_validated` 补丁策略）：
+在统一等预算约束下（`deepseek-chat`、`temperature=0.0`、`max_turns=3`、`rep=1`、`append_only_ast_validated` 补丁策略）：
 
-| 基准集合 | Arm A（原生 `pytest`） | Arm B（修复版 `pytest --cov --cov-fail-under=0`） | Arm C（v2.3 MCP） | 双侧精确 McNemar 检验 |
+| 基准集合 | Arm A（原生 `pytest`） | Arm B（`pytest --cov --cov-fail-under=0`） | Arm C（DiffGuard MCP） | 双侧精确 McNemar 检验 |
 | :--- | :---: | :---: | :---: | :--- |
-| **OSS 2026 真实修复**（20 题，`rep=1`） | `55.0%` (`11/20`) / `$0.1175` / 工具 P50 `2.52s` | `40.0%` (`8/20`) / `$0.1116` / 工具 P50 `5.16s` | `55.0%` (`11/20`\* ) / **`$0.0850`** / 工具 P50 `8.24s` | `C vs A`: `p=1.0000`; `C vs B`: `p=0.4531`（**未达统计显著**） |
+| **v2.4 校准 OSS 2026**（`5d47e13`，20 题，`rep=1`） | `50.0%` (`10/20`) / `$0.1254` / 工具 P50 `2.74s` | `50.0%` (`10/20`) / **`$0.0765`** / 工具 P50 `8.69s` | `40.0%` (`8/20`) / `$0.1008` / 工具 P50 `7.22s` | `C vs A`: `p=0.6875`; `C vs B`: `p=0.6875`（**未达统计显著**） |
+| **v2.3 历史 OSS 2026**（20 题，`rep=1`，旧协议） | `55.0%` (`11/20`) / `$0.1175` / 工具 P50 `2.52s` | `40.0%` (`8/20`) / `$0.1116` / 工具 P50 `5.16s` | `55.0%` (`11/20`\* ) / `$0.0850` / 工具 P50 `8.24s` | `C vs A`: `p=1.0000`; `C vs B`: `p=0.4531`（**未达统计显著**） |
 | **私有匿名业务模块**（6 题，`rep=1`，v2.0 历史） | `83.3%` (`5/6`) / P50 `8.1s` | `83.3%` (`5/6`) / P50 `7.3s` | `83.3%` (`5/6`) / P50 `24.2s` | `C vs A`: `p=1.0000`（零分歧）; `C vs B`: `p=1.0000` |
 
-- **v2.3 本地工具性能演进（v2.1 → v2.3 Arm C）**：通过自适应 `cov_context` 与跨轮 `KILLED` 变异体缓存，累计工具耗时 **P50 `13.14s → 8.24s (-37.3%)`**、**P95 `109.03s → 31.72s (-70.9%)`**、**均值 `24.25s → 10.82s (-55.4%)`**；`cov_context=False` 触发 `40.0%`（`8/20` 评估轮），`click_07c909f2` Turn 2 命中 `12` 个缓存变异体（`6.40s → 2.41s`）。
-- **Token 成本与离群值诚实披露（OSS 20 题，`rep=1`）**：v2.3 全量 20 题估算费用 Arm C 为 `$0.0850` vs Arm A `$0.1175`（差额 `$0.0325`），`completion_tokens` 为 `24,556` vs `53,627`。**但其中单一离群题 `packaging_cd91074b`（Arm A/B 各消耗 `$0.0370` 未闭合代码块，Arm C `$0.0108`）贡献了约 81% 的费用差（`$0.0262 / $0.0325`）**；剔除该单题后，其余 19 题估算费用基本持平（`$0.0805` vs `$0.0742`），不应表述为“跨任务普遍大幅省钱”。“输出 Token 下降趋势”仅作为当前单模型小样本下的观察项，尚待多模型/大样本继续验证。\*Arm C 在 `packaging_0efe21aa` 遇 1 次 API `ReadTimeout`（有效完成 `11/19`）。
-- **v2.4 确定性引擎与评测校准进展（0-LLM 实测）**：
-  - **Phase 1（P0 门禁正确性）**：废除暖缓存免跑放行权（`cached_killed_total=0`，每次 `KILLED`/`PASS` 须来自本轮真实执行）、彻底解耦历史 `IndexStore` 选测路由与当轮实测覆盖率、无分支变更诚实返回 `branch_coverage=None`（`N/A`），并将请求级 `deadline` 前移至入口且取消越界下限。
-  - **Phase 2 / 2.5（亚秒级快路径）**：新增 `FAST_ADDED_NODEIDS` 精确新增测试快路径（绕过冷建 `CallGraph`，未跑完原有测试时诚实标注 `PARTIAL_FAST_NODEID_SCOPE`）、预热一次性空白温进程池、PEP 669 `sys.monitoring` 增量行命中、函数体 `Mutant Schemata`（含基线行号对齐、6 条安全回退红线、`--tb=no` 与仅切片解析目标函数 AST）。5 次 0-LLM 实测（温进程就绪前台）：`packaging_5a7d3386` P50 **`817.92ms`** / P95 `915.07ms`（Phase 1 基线 `12,586ms`），`click_7e2545f4` P50 **`1,651.09ms`** / P95 `1,904.28ms`（Phase 2 初版 `2,998.34ms` → Phase 2.5 `-44.9%`，变异环 `1,302ms → 26ms`），逐变异体裁决 **100% 等价**。
-  - **Phase 3（修复上下文与基准校准）**：新增仅在基线失败时触发的 `repair_context`（纯 AST、`<=800` 字符、严禁附带旧断言）；修复基准脚本 5 处评测缺陷（全量回退测试文件与测试资产、消除路径指令冲突、透传盲区/作用域字段、节点级 `call` 阶段真值计分、累计重试 Token/费用/耗时）。详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 12 节。
+- **v2.4.0 确定性引擎与核心亮点（0-LLM 实测）**：
+  - **P0 门禁正确性**：废除暖缓存免跑放行权（`cached_killed_total=0`，每次 `KILLED`/`PASS` 均须来自本轮真实执行）、彻底解耦历史 `IndexStore` 选测路由与当轮实测覆盖率、无分支变更诚实返回 `branch_coverage=None`（`N/A`），并将请求级 `deadline` 前移至入口且取消越界下限；隔离 `.coveragerc` 对齐 `branch=True`/`parallel=True`，根治子进程 `coverage run` 的 `DataError`。
+  - **亚秒级快路径**：`FAST_ADDED_NODEIDS` 精确新增测试快路径（绕过冷建 `CallGraph`，未跑完原有测试时诚实降级为 `PARTIAL_FAST_NODEID_SCOPE`）、预热一次性空白温进程池、PEP 669 `sys.monitoring` 增量行命中、函数体 `Mutant Schemata`（含基线行号映射与 6 条安全回退红线）。5 次 0-LLM 前台实测：`packaging_5a7d3386` P50 **`817.92ms`** / P95 `915.07ms`（Phase 1 基线 `12,586ms`），`click_7e2545f4` P50 **`1,651.09ms`** / P95 `1,904.28ms`（逐变异体裁决 **100% 等价**）。在 `v2.4` 校准基准中，`FAST_ADDED_NODEIDS` 单轮工具 P50 为 **`1.308s`**（`26/48` 轮），显著快于 `ON_DEMAND_LOCAL` 的 `5.157s` 与 Arm B 的整跑 P50 `8.69s`。
+  - **失败态最小修复上下文**：新增仅在基线失败时触发的 `repair_context`（纯 AST、`<=800` 字符、严禁附带旧断言）；`v2.4.0` 已修复 `--showlocals` `raised in repr()` 误匹配，并允许测试文件纯新增、非通配符且不遮蔽已有符号的 `import` 语句（0-LLM 静态探针将 20 题快路径覆盖率从 `10/20` 提升至 `16/20`）。
+- **v2.4 校准基准诚实结论（`5d47e13`，`60/60` 零异常）**：
+  - **执行范围差异**：Arm A/B 运行目标测试文件；Arm C 直连 `diffguard_check_diff`（10 题走 `FAST_ADDED_NODEIDS`，10 题走 `ON_DEMAND_LOCAL`）。
+  - **成本与离群值**：`packaging_cd91074b` 单题占 Arm A 总费用 **29.5%**（`$0.0370 / $0.1254`），占 `C - A` 费用差（`-$0.0247`）的 **101.0%**；剔除该单题后，其余 19 题 Arm C（`$0.0887`）与 Arm A（`$0.0884`）基本持平，**均高于 Arm B（`$0.0659`）**。共同完成 7 题中 Arm C 输入 Token 较高主要源于 3 题多跑 1 轮迭代与单题 `click_07c909f2` 首轮长 `mutation_hints`。
+  - **瓶颈归因**：盲写无搜索场景下的最大瓶颈仍是新增测试可运行率（Arm C `10/20` 题全轮回滚 `no_added_nodeids`；通过基线的 10 题中捕获 `8/10`，与 A `10/13`、B `10/12` 处于同一区间）。校准后修复的两处 0-LLM 缺陷未对旧 20 题重跑付费基准以防过拟合。
+- **历史 v2.3 背景**：全量估算费用差额同样高度受单题离群项 `packaging_cd91074b` 影响（贡献约 81% 费用差），剔除后 19 题基本持平（`$0.0805` vs `$0.0742`）。\*Arm C 在 `packaging_0efe21aa` 遇 1 次 API `ReadTimeout`（有效完成 `11/19`）。完整演进与两代协议差异见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11–13 节。
 - **受控负结果消融（v2.3.1）**：尝试在 Turn 1 `diffguard_mutation_hints` 无条件前置注入 `test_exemplars` 后，5 道原 `3/3` 回滚题转化率为 `0/5`，反而导致 `prompt_tokens +15.4%` 并出现 2 题退化（`10/20`）。因此已将 hints 范例收敛为 `include_exemplars=False` 按需开关，详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11.3 节。
-- **不夸大胜率**：在当前 20 道 OSS 题与 6 道私有题规模下，所有配对检验 **`p >= 0.3750`**，**未达到统计显著性**，不应宣称 DiffGuard 已显著超越原生 `pytest` 或 `pytest --cov`。
+- **不夸大胜率**：在当前 20 道 OSS 题与 6 道私有题规模下，所有配对检验均未达到统计显著性（v2.4 `p >= 0.6875`，v2.3 `p >= 0.3750`），不应宣称 DiffGuard 已显著超越原生 `pytest` 或 `pytest --cov`。
 
 ### 适用边界与已知局限
 - **样本范围**：外部真值基准限定于 2026 年 CLI/打包/终端渲染类 Python 修复（`click`、`packaging`、`typer`、`rich`）与 6 个私有匿名业务模块；`httpx` 无符合条件的 2026 源码修复，`pydantic` 因 `pydantic-core` 版本强锁未纳入。
