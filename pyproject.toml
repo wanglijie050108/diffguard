@@ -38,6 +38,12 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
 
+[tool.ruff.lint.per-file-ignores]
+# Archived v1/v2 benchmark scripts import removed v1/v2 submodules (kept frozen for reproducibility).
+"benchmarks/ablation_tracker.py" = ["I001"]
+"benchmarks/run_ablation.py" = ["I001"]
+"benchmarks/run_v2_benchmark.py" = ["I001"]
+
 [tool.mypy]
 python_version = "3.12"
 ignore_missing_imports = true
