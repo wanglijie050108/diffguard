@@ -8,31 +8,16 @@ on:
         required: false
         type: string
         default: ""
-      head_ref:
-        description: "Head commit/branch for diff comparison"
+      timeout_sec:
+        description: "Per-run watchdog timeout in seconds"
         required: false
         type: string
-        default: "HEAD"
-      src_dir:
-        description: "Source directory for coverage and test-path mapping"
-        required: false
-        type: string
-        default: "src"
-      sandbox_timeout_sec:
-        description: "Sandbox pytest timeout in seconds"
-        required: false
-        type: string
-        default: "120"
+        default: "60"
       max_mutants:
-        description: "Maximum stratified mutants per run (0 = unlimited)"
+        description: "Maximum Tier-1 boundary mutants per run"
         required: false
         type: string
-        default: "20"
-      refresh_index:
-        description: "Rebuild and persist RTS coverage index (enable on main branch push)"
-        required: false
-        type: boolean
-        default: false
+        default: "3"
       install_from_local:
         description: "Install DiffGuard from the checked-out repository via uv sync"
         required: false
@@ -43,11 +28,6 @@ on:
         required: false
         type: string
         default: "git+https://github.com/wanglijie050108/diffguard.git"
-      critical_path_patterns:
-        description: "Optional JSON array of glob patterns for stricter critical-module gates"
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -76,10 +56,10 @@ jobs:
           else
             if [ -f "pyproject.toml" ]; then
               uv sync --dev || (uv venv .venv && uv pip install --python .venv/bin/python -e .)
-              uv pip install --python .venv/bin/python pytest pytest-cov pytest-randomly coverage
+              uv pip install --python .venv/bin/python pytest
             elif [ -f "requirements.txt" ]; then
               uv venv .venv
-              uv pip install --python .venv/bin/python -r requirements.txt pytest pytest-cov pytest-randomly coverage
+              uv pip install --python .venv/bin/python -r requirements.txt pytest
               for extra_req in requirements-dev.txt requirements-test.txt; do
                 if [ -f "$extra_req" ]; then
                   uv pip install --python .venv/bin/python -r "$extra_req"
@@ -90,39 +70,30 @@ jobs:
             echo "DG_CMD=diffguard" >> "$GITHUB_ENV"
           fi
 
-      - name: Restore cached RTS baseline index from base branch
-        uses: actions/cache@v4
-        with:
-          path: .diffguard
-          key: diffguard-rts-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            diffguard-rts-${{ runner.os }}-${{ github.event.pull_request.base.ref || github.ref_name }}-
-            diffguard-rts-${{ runner.os }}-main-
-            diffguard-rts-${{ runner.os }}-
-
-      - name: Refresh RTS baseline index (main push or explicit refresh only)
-        if: inputs.refresh_index == true || github.event_name == 'push'
-        run: $DG_CMD index --repo . --src-dir "${{ inputs.src_dir }}" --test-cmd "pytest"
-
-      - name: Run DiffGuard quality gate
-        if: github.event_name != 'push' || inputs.refresh_index == false
-        env:
-          DIFFGUARD_SANDBOX_TIMEOUT_SEC: ${{ inputs.sandbox_timeout_sec }}
-          DIFFGUARD_SRC_DIR: ${{ inputs.src_dir }}
-          DIFFGUARD_MAX_MUTANTS_PER_RUN: ${{ inputs.max_mutants }}
+      - name: Run DiffGuard v3.0 verification gate
+        shell: bash
         run: |
           BASE_SHA="${{ inputs.base_ref }}"
           if [ -z "$BASE_SHA" ]; then
             BASE_SHA="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
           fi
-          if [ -n "${{ inputs.critical_path_patterns }}" ]; then
-            export DIFFGUARD_CRITICAL_PATH_PATTERNS='${{ inputs.critical_path_patterns }}'
-          fi
-          $DG_CMD run \
+          set +e
+          DELTA=$($DG_CMD verify \
             --repo . \
             --base "$BASE_SHA" \
-            --head "${{ inputs.head_ref }}" \
-            --report-out diffguard_report.md
+            --max-mutants "${{ inputs.max_mutants }}" \
+            --timeout "${{ inputs.timeout_sec }}")
+          RC=$?
+          set -e
+          echo "$DELTA"
+          {
+            echo "### DiffGuard v3.0 Verification"
+            echo ""
+            echo '```text'
+            echo "$DELTA"
+            echo '```'
+          } > diffguard_report.md
+          exit $RC
 
       - name: Upload report artifact
         if: always() && github.event_name == 'pull_request'

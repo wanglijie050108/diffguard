@@ -27,22 +27,14 @@ jobs:
       - name: Run ruff format check
         run: uv run ruff format --check .
 
-      - name: Run mypy typecheck
-        run: uv run mypy src/diffguard
+      - name: Run mypy strict typecheck
+        run: uv run mypy --strict src/diffguard
 
       - name: Run pytest suite
         run: uv run pytest -v --cov=src/diffguard
 
-      - name: Build & cache main-branch RTS index on push
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: uv run --no-sync diffguard index --repo . --src-dir src/diffguard --test-cmd "pytest"
-
-      - name: Save main-branch RTS cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: .diffguard
-          key: diffguard-rts-${{ runner.os }}-main-${{ github.sha }}
+      - name: Verify CLI cold help
+        run: uv run --no-sync diffguard --help
 
   diffguard-pr-review:
     if: github.event_name == 'pull_request'
@@ -53,6 +45,5 @@ jobs:
     uses: ./.github/workflows/reusable-diffguard.yml
     with:
       install_from_local: true
-      src_dir: "src/diffguard"
-      sandbox_timeout_sec: "120"
-      max_mutants: "20"
+      timeout_sec: "60"
+      max_mutants: "3"
