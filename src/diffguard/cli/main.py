@@ -1,665 +1,219 @@
-"""Fast, lazy-loading Typer CLI for DiffGuard (check, init, select, index, mcp, run)."""
+"""Ultra-fast stdlib argparse CLI for DiffGuard v3.0 (verify, slice, mcp, init)."""
 
-import asyncio
+from __future__ import annotations
+
+import argparse
 import json
+import sys
 from pathlib import Path
-from typing import Literal
-
-import typer
-
-app = typer.Typer(
-    name="diffguard",
-    help="DiffGuard: Deterministic Diff-Aware Testing, AST Mutation Verifier & MCP Server",
-    no_args_is_help=True,
-)
 
 
-def _version_callback(value: bool) -> None:
-    if value:
-        from diffguard import get_diffguard_version
-
-        typer.echo(f"diffguard {get_diffguard_version()}")
-        raise typer.Exit()
-
-
-@app.callback()
-def _main_callback(
-    version: bool = typer.Option(
-        False,
-        "--version",
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="diffguard",
+        description="DiffGuard v3.0: Ultra-fast deterministic diff-verification kernel (CLI + MCP)",
+    )
+    parser.add_argument(
         "-V",
+        "--version",
+        action="store_true",
         help="Show DiffGuard version and exit.",
-        callback=_version_callback,
-        is_eager=True,
-    ),
-) -> None:
-    """DiffGuard CLI root callback."""
-    _ = version
-
-
-def _fmt_pct(val: float | None) -> str:
-    return f"{val:.1%}" if val is not None else "N/A"
-
-
-def _format_agent_brief(verdict: object, target_files: dict[str, str]) -> str:
-    """Render a compact, token-efficient diagnostic briefing for Coding Agents & scripts."""
-    from diffguard.models.pipeline import GateVerdict
-
-    assert isinstance(verdict, GateVerdict)
-    ms = verdict.mutation_summary
-    lines = [
-        f"DIFFGUARD_STATUS: {verdict.status.value}",
-        f"RECALL_CONFIDENCE: {verdict.recall_confidence}",
-        f"TRUNCATED: {str(verdict.truncated).lower()}",
-        (
-            f"RTS_SELECTED: {len(verdict.impact.selected_tests)}/"
-            f"{verdict.impact.total_tests_in_repo} "
-            f"(reduction={verdict.impact.reduction_ratio:.1%}, "
-            f"fallback={verdict.impact.fallback_full_run})"
-        ),
-        (
-            f"INCREMENTAL_COVERAGE: line={_fmt_pct(verdict.incremental_line_coverage)}, "
-            f"branch={_fmt_pct(verdict.incremental_branch_coverage)}"
-        ),
-    ]
-    if ms is not None:
-        cov_mut_str = _fmt_pct(ms.covered_mutation_score)
-        lines.append(
-            f"MUTATION_SCORE: {_fmt_pct(ms.mutation_score)} "
-            f"(covered_only={cov_mut_str}, killed={ms.killed}, "
-            f"survived={ms.survived}, no_coverage={ms.no_coverage}, "
-            f"no_tests={ms.no_tests}, invalid={ms.invalid}, "
-            f"unsafe_local={ms.unsafe_local}, unsafe_skipped={ms.unsafe_skipped}, "
-            f"hook_missed={ms.hook_missed}, timeout={ms.timeout_count}, "
-            f"hook_fallbacks={verdict.hook_fallback_count}, "
-            f"evaluated={ms.total_generated}/{ms.total_candidates})"
-        )
-    if verdict.deletion_audit_warnings:
-        lines.append("DELETION_AUDIT_WARNINGS:")
-        for warn in verdict.deletion_audit_warnings:
-            lines.append(f"- {warn}")
-    if verdict.untracked_non_py_files:
-        lines.append("UNTRACKED_NON_PY_CHANGES:")
-        for nfp in verdict.untracked_non_py_files:
-            lines.append(f"- {nfp}")
-    if ms is not None and ms.unsafe_warnings:
-        lines.append("UNSAFE_LOCAL_WARNINGS:")
-        for warn in ms.unsafe_warnings:
-            lines.append(f"- {warn}")
-    if verdict.suspected_bugs:
-        lines.append("BASELINE_FAILURES:")
-        for b in verdict.suspected_bugs:
-            lines.append(f"- {b.failed_test_name} [{b.category.value}]: {b.error_summary}")
-    if verdict.uncovered_lines_by_file:
-        lines.append("UNCOVERED_CHANGED_LINES:")
-        for fp, ln_list in sorted(verdict.uncovered_lines_by_file.items()):
-            tgt = target_files.get(fp, "")
-            tgt_hint = f" -> add tests in `{tgt}`" if tgt else ""
-            lines.append(f"- {fp}: {', '.join(str(x) for x in ln_list)}{tgt_hint}")
-    if ms is not None and ms.no_coverage_mutants:
-        lines.append("NO_COVERAGE_MUTANTS:")
-        for m in ms.no_coverage_mutants:
-            tgt = target_files.get(m.file_path, "")
-            tgt_part = f" (edit `{tgt}`)" if tgt else ""
-            lines.append(
-                f"- {m.file_path}:{m.line_no} [{m.operator_name}]{tgt_part}: "
-                f"`{m.original_code}` -> `{m.mutated_code}`"
-            )
-            if m.kill_hint:
-                lines.append(f"  KILL_HINT: {m.kill_hint}")
-    if ms is not None and ms.survived_mutants:
-        lines.append("SURVIVED_MUTANTS:")
-        for m in ms.survived_mutants:
-            tgt = target_files.get(m.file_path, "")
-            tgt_part = f" (edit `{tgt}`)" if tgt else ""
-            lines.append(
-                f"- {m.file_path}:{m.line_no} [{m.operator_name}]{tgt_part}: "
-                f"`{m.original_code}` -> `{m.mutated_code}`"
-            )
-            if m.kill_hint:
-                lines.append(f"  KILL_HINT: {m.kill_hint}")
-    return "\n".join(lines)
-
-
-@app.command()
-def init(
-    repo: Path = typer.Option(Path("."), "--repo", help="Path to target Git repository"),
-    claude: bool = typer.Option(
-        True,
-        "--claude/--no-claude",
-        help="Configure `.mcp.json` for Claude Code",
-    ),
-    cursor: bool = typer.Option(
-        True,
-        "--cursor/--no-cursor",
-        help="Configure `.cursor/mcp.json` and `.cursor/rules/diffguard.mdc` for Cursor",
-    ),
-    antigravity: bool = typer.Option(
-        True,
-        "--antigravity/--no-antigravity",
-        help="Configure `.agents/rules/diffguard.md` for Antigravity self-review",
-    ),
-    pre_push: bool = typer.Option(
-        False,
-        "--pre-push/--no-pre-push",
-        help="Install fast local `.git/hooks/pre-push` check (skippable via DIFFGUARD_SKIP=1)",
-    ),
-) -> None:
-    """One-command setup for Claude Code, Cursor, Antigravity, and Git hooks."""
-    from rich.console import Console
-    from rich.panel import Panel
-
-    from diffguard.cli.init_setup import initialize_repository
-
-    resolved = repo.resolve()
-    configured = initialize_repository(
-        resolved,
-        enable_claude_mcp=claude,
-        enable_cursor=cursor,
-        enable_antigravity=antigravity,
-        enable_pre_push=pre_push,
     )
-    console = Console()
-    items = "\n".join(f"• {item}" for item in configured) or "• Already up to date"
-    console.print(
-        Panel.fit(
-            f"[bold green]DiffGuard initialized in:[/bold green] {resolved}\n{items}\n\n"
-            "Try your first deterministic local verification:\n"
-            "  [cyan]diffguard check[/cyan]",
-            title="DiffGuard Init",
-            border_style="green",
-        )
+    sub = parser.add_subparsers(dest="command")
+
+    p_verify = sub.add_parser("verify", help="Verify diff tests against HEAD counterfactual.")
+    p_verify.add_argument("--repo", default=".", help="Path to target Git repository.")
+    p_verify.add_argument("--base", default="HEAD", help="Base git ref (default: HEAD).")
+    p_verify.add_argument("--staged", action="store_true", help="Verify staged index changes.")
+    p_verify.add_argument(
+        "--refactor",
+        action="store_true",
+        help="Behavior-preserving refactor mode (expects NEW=PASS & OLD=PASS).",
     )
-
-
-@app.command()
-def check(
-    repo: Path = typer.Option(Path("."), "--repo", help="Path to target Git repository"),
-    base: str = typer.Option("HEAD", "--base", help="Base ref to compare against (HEAD, main)"),
-    head: str = typer.Option("HEAD", "--head", help="Head ref when --committed or --ci is used"),
-    working_tree: bool = typer.Option(
-        True,
-        "--working-tree/--committed",
-        help="Verify live uncommitted working-tree changes (default) or committed base..head",
-    ),
-    ci: bool = typer.Option(
-        False,
-        "--ci",
-        help="CI mode: verify committed `base..head` diff (equivalent to `--committed`).",
-    ),
-    staged: bool = typer.Option(
-        False,
-        "--staged",
-        help="Verify staged index changes (`git diff --cached`)",
-    ),
-    static_only: bool = typer.Option(
-        False,
-        "--static-only",
-        "--fast",
-        help=(
-            "Static-only RTS check when no dynamic coverage cache exists "
-            "(returns PARTIAL and recall_confidence=LOW_STATIC_ONLY)"
-        ),
-    ),
-    policy: Literal["audit-ro", "worktree", "off"] = typer.Option(
-        "audit-ro",
-        "--policy",
-        help="Local sandbox isolation policy: audit-ro (default), worktree, or off",
-    ),
-    fallback_worktree: bool = typer.Option(
-        False,
-        "--fallback-worktree/--no-fallback-worktree",
-        help="Retry UNSAFE_LOCAL or HOOK_MISSED mutants in an isolated git worktree",
-    ),
-    src_dir: str = typer.Option(
-        "", "--src-dir", help="Override source dir (auto-detected if empty)"
-    ),
-    max_mutants: int = typer.Option(20, "--max-mutants", help="Max stratified mutants (0 = all)"),
-    skip_unsafe_local: bool = typer.Option(
-        True,
-        "--skip-unsafe-local/--no-skip-unsafe-local",
-        help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
-    ),
-    target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),
-    output_format: Literal["rich", "agent", "json", "markdown"] = typer.Option(
-        "rich",
-        "--format",
-        "-f",
-        help="Output format: rich (terminal UI), agent (compact prompt), json, or markdown",
-    ),
-    as_json: bool = typer.Option(
-        False,
-        "--json",
-        help="Shorthand for `--format json`",
-    ),
-    fail_on_warn: bool = typer.Option(
-        False,
-        "--fail-on-warn",
-        help="Exit 1 on WARN or PARTIAL as well",
-    ),
-) -> None:
-    """Fast zero-LLM deterministic check (RTS + incremental coverage + AST mutation)."""
-    from diffguard.config import DiffGuardConfig
-    from diffguard.diff_engine.context import DiffContext
-    from diffguard.models.diff import ChangeType
-    from diffguard.models.pipeline import GateStatus, RunConfig
-    from diffguard.pipeline.orchestrator import PipelineOrchestrator
-    from diffguard.reporters.markdown import render_markdown_report
-    from diffguard.utils import resolve_target_test_path
-
-    resolved = repo.resolve()
-    base_cfg = DiffGuardConfig()
-    eff_working_tree = False if (staged or ci) else working_tree
-    ctx = DiffContext.build(
-        resolved,
-        base_ref=base,
-        head_ref=head,
-        working_tree=eff_working_tree,
-        staged=staged,
-        configured_src_dir=(src_dir.strip() or base_cfg.src_dir),
-        critical_file_globs=base_cfg.critical_file_globs,
+    p_verify.add_argument(
+        "--max-mutants",
+        type=int,
+        default=3,
+        help="Maximum Tier-1 boundary mutants (default: 3).",
     )
-    updates: dict[str, object] = {
-        "src_dir": ctx.src_dir,
-        "max_mutants_per_run": max(0, max_mutants),
-        "skip_unsafe_local": skip_unsafe_local,
-        "sandbox_policy": policy,
-        "fallback_worktree": fallback_worktree,
-    }
-    if target_python.strip():
-        updates["target_python"] = target_python.strip()
-    cfg = base_cfg.model_copy(update=updates)
-
-    run_cfg = RunConfig(
-        repo_path=resolved,
-        base_ref=ctx.base_ref,
-        head_ref=ctx.head_ref,
-        working_tree=ctx.working_tree,
-        staged=ctx.staged,
-        static_only=static_only,
+    p_verify.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Per-run watchdog timeout in seconds (default: 15.0).",
     )
-    verdict = asyncio.run(PipelineOrchestrator(config=cfg).run(run_cfg, diff_context=ctx))
-    fmt = "json" if as_json else output_format
-
-    if fmt == "json":
-        typer.echo(json.dumps(verdict.model_dump(mode="json"), indent=2, ensure_ascii=False))
-    elif fmt == "markdown":
-        typer.echo(render_markdown_report(verdict))
-    elif fmt == "agent":
-        target_files = {
-            fd.file_path: resolve_target_test_path(
-                resolved,
-                fd.file_path,
-                ctx.src_dir,
-                selected_tests=verdict.impact.selected_tests,
-            )
-            for fd in ctx.file_diffs
-            if not fd.is_test_file
-            and fd.change_type != ChangeType.DELETED
-            and fd.file_path.endswith(".py")
-        }
-        typer.echo(_format_agent_brief(verdict, target_files))
-    else:
-        from rich.console import Console
-        from rich.panel import Panel
-        from rich.table import Table
-
-        console = Console()
-        color = {
-            GateStatus.PASS: "green",
-            GateStatus.WARN: "yellow",
-            GateStatus.PARTIAL: "yellow",
-            GateStatus.FAIL: "red",
-        }[verdict.status]
-        ms = verdict.mutation_summary
-        if ms is not None and ms.mutation_score is not None:
-            killed_total = ms.killed
-            valid_total = killed_total + ms.survived + ms.no_coverage
-            mut_str = (
-                f"{ms.mutation_score:.1%} ({killed_total}/{valid_total}, "
-                f"covered-only={_fmt_pct(ms.covered_mutation_score)})"
-            )
-        else:
-            mut_str = "N/A"
-        sel_cnt = len(verdict.impact.selected_tests)
-        tot_cnt = verdict.impact.total_tests_in_repo
-        extra_notes: list[str] = [f"Recall Confidence: {verdict.recall_confidence}"]
-        if verdict.truncated:
-            extra_notes.append("[yellow]TRUNCATED:[/yellow] time budget reached")
-        if verdict.deletion_audit_warnings:
-            extra_notes.append(
-                "[yellow]DELETION_AUDIT:[/yellow] " + "; ".join(verdict.deletion_audit_warnings)
-            )
-        if verdict.untracked_non_py_files:
-            extra_notes.append(
-                "[yellow]UNTRACKED_NON_PY_CHANGES:[/yellow] "
-                + ", ".join(verdict.untracked_non_py_files)
-            )
-        if verdict.hook_fallback_count:
-            extra_notes.append(f"[yellow]Hook Fallbacks:[/yellow] {verdict.hook_fallback_count}")
-        if ms is not None and ms.unsafe_skipped:
-            extra_notes.append(f"[yellow]Unsafe Mutants Skipped:[/yellow] {ms.unsafe_skipped}")
-        if ms is not None and (
-            ms.invalid or ms.unsafe_local or ms.hook_missed or ms.no_tests or ms.timeout_count
-        ):
-            extra_notes.append(
-                f"[yellow]Excluded:[/yellow] invalid={ms.invalid}, unsafe_local={ms.unsafe_local}, "
-                f"hook_missed={ms.hook_missed}, no_tests={ms.no_tests}, timeout={ms.timeout_count}"
-            )
-        extra_block = "\n" + "\n".join(extra_notes)
-        console.print(
-            Panel.fit(
-                f"[bold {color}]Gate Status: {verdict.status.value}[/bold {color}]\n"
-                f"RTS Selected: {sel_cnt}/{tot_cnt} "
-                f"(Reduction {verdict.impact.reduction_ratio:.1%})\n"
-                f"Incremental Line Cov: {_fmt_pct(verdict.incremental_line_coverage)} | "
-                f"Branch Cov: {_fmt_pct(verdict.incremental_branch_coverage)}\n"
-                f"Mutation Score: {mut_str}{extra_block}",
-                title="DiffGuard Check",
-                border_style=color,
-            )
-        )
-        if ms is not None and ms.unsafe_warnings:
-            for warn_line in ms.unsafe_warnings:
-                console.print(f"[yellow]WARNING:[/yellow] {warn_line}")
-
-        if verdict.uncovered_lines_by_file:
-            cov_table = Table(title="Uncovered Changed Lines")
-            cov_table.add_column("File", style="cyan")
-            cov_table.add_column("Uncovered Lines", style="yellow")
-            for fp, ln_list in sorted(verdict.uncovered_lines_by_file.items()):
-                cov_table.add_row(fp, ", ".join(str(x) for x in ln_list))
-            console.print(cov_table)
-
-        if ms is not None and ms.no_coverage_mutants:
-            nc_table = Table(title="No-Coverage Mutants (Add Reaching Test First)")
-            nc_table.add_column("Location", style="cyan")
-            nc_table.add_column("Mutation", style="yellow")
-            nc_table.add_column("Action", style="white")
-            for m in ms.no_coverage_mutants:
-                nc_table.add_row(
-                    f"{m.file_path}:{m.line_no}",
-                    f"{m.original_code} -> {m.mutated_code}",
-                    m.kill_hint or m.operator_name,
-                )
-            console.print(nc_table)
-
-        if ms is not None and ms.survived_mutants:
-            mut_table = Table(title="Survived Mutants (Actionable Blind Spots)")
-            mut_table.add_column("Location", style="cyan")
-            mut_table.add_column("Mutation", style="red")
-            mut_table.add_column("How to Kill", style="white")
-            for m in ms.survived_mutants:
-                mut_table.add_row(
-                    f"{m.file_path}:{m.line_no}",
-                    f"{m.original_code} -> {m.mutated_code}",
-                    m.kill_hint or m.operator_name,
-                )
-            console.print(mut_table)
-
-    if verdict.status == GateStatus.FAIL or (
-        fail_on_warn and verdict.status in (GateStatus.WARN, GateStatus.PARTIAL)
-    ):
-        raise typer.Exit(code=1)
-
-
-@app.command()
-def select(
-    repo: Path = typer.Option(Path("."), "--repo", help="Path to target Git repository"),
-    base: str = typer.Option("HEAD~1", "--base", help="Base commit/branch"),
-    head: str = typer.Option("HEAD", "--head", help="Head commit/branch"),
-    working_tree: bool = typer.Option(
-        False,
-        "--working-tree",
-        help="Select tests for live uncommitted working-tree changes (+ untracked .py files)",
-    ),
-    staged: bool = typer.Option(
-        False,
-        "--staged",
-        help="Select tests for staged index (`git diff --cached`)",
-    ),
-    static_only: bool = typer.Option(
-        False,
-        "--static-only",
-        "--fast",
-        help=(
-            "Use static call-graph + filename convention when coverage index is missing "
-            "(recall_confidence=LOW_STATIC_ONLY)"
-        ),
-    ),
-    raw: bool = typer.Option(
-        False,
-        "--raw",
-        help="Print selected pytest node IDs one per line for direct piping to `pytest`",
-    ),
-    output: Path | None = typer.Option(None, "--output", help="Optional JSON output file"),
-) -> None:
-    """Run hybrid Dynamic+Static Regression Test Selection (RTS) on a Git diff."""
-    from diffguard.config import DiffGuardConfig
-    from diffguard.diff_engine.context import DiffContext
-    from diffguard.impact.call_graph import CallGraphEngine
-    from diffguard.impact.coverage_map import CoverageMapIndex
-    from diffguard.impact.selector import ImpactSelector
-
-    resolved = repo.resolve()
-    cfg = DiffGuardConfig()
-    eff_base = "HEAD" if ((working_tree or staged) and base == "HEAD~1") else base
-    ctx = DiffContext.build(
-        resolved,
-        base_ref=eff_base,
-        head_ref=head,
-        working_tree=working_tree,
-        staged=staged,
-        configured_src_dir=cfg.src_dir,
-        critical_file_globs=cfg.critical_file_globs,
-    )
-
-    cg = CallGraphEngine()
-    cg.build(resolved)
-
-    cov_cache = CoverageMapIndex.default_cache_path(resolved)
-    cov_idx = CoverageMapIndex.load(cov_cache) if cov_cache.is_file() else None
-
-    selector = ImpactSelector(
-        call_graph=cg,
-        coverage_index=cov_idx,
-        max_bfs_depth=cfg.max_bfs_depth,
-        max_index_commit_lag=cfg.max_index_commit_lag,
-    )
-    result = selector.select(
-        resolved,
-        ctx.file_diffs,
-        head_ref=ctx.head_ref,
-        working_tree=ctx.working_tree,
-        staged=ctx.staged,
-        allow_static_cold_start=static_only,
-    )
-
-    if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-
-    if raw:
-        for tid in result.selected_tests:
-            typer.echo(tid)
-        return
-
-    from rich.console import Console
-    from rich.table import Table
-
-    console = Console()
-    if output is not None:
-        console.print(f"[green]Saved selection result to[/green] {output}")
-    table = Table(title="DiffGuard Precision Test Selection")
-    table.add_column("Metric", style="bold")
-    table.add_column("Value")
-    table.add_row(
-        "Selected / Total",
-        f"{len(result.selected_tests)} / {result.total_tests_in_repo}",
-    )
-    table.add_row("Reduction Ratio", f"{result.reduction_ratio:.1%}")
-    table.add_row("Recall Confidence", result.recall_confidence)
-    table.add_row("Fallback Full Run", str(result.fallback_full_run))
-    if result.fallback_reason:
-        table.add_row("Fallback Reason", result.fallback_reason)
-    console.print(table)
-
-
-@app.command()
-def index(
-    repo: Path = typer.Option(Path("."), "--repo", help="Path to target Git repository"),
-    test_cmd: str = typer.Option("pytest", "--test-cmd", help="Test command for coverage map"),
-    src_dir: str = typer.Option("", "--src-dir", help="Source directory (auto-detected if empty)"),
-    target_python: str = typer.Option(
-        "",
+    p_verify.add_argument(
         "--target-python",
-        help="Optional Python interpreter for target repository (.venv auto-detected if empty)",
-    ),
-) -> None:
-    """Build SQLite call graph and dynamic coverage-to-test index for the repository."""
-    from rich.console import Console
+        default="",
+        help="Override target Python interpreter path.",
+    )
+    p_verify.add_argument("--json", action="store_true", help="Emit raw JSON result.")
 
-    from diffguard.config import DiffGuardConfig
-    from diffguard.impact.call_graph import CallGraphEngine
-    from diffguard.impact.coverage_map import CoverageMapIndex
-    from diffguard.utils import detect_repo_src_dir
+    p_slice = sub.add_parser("slice", help="Extract compact static AST micro-slice for diff.")
+    p_slice.add_argument("--repo", default=".", help="Path to target Git repository.")
+    p_slice.add_argument("--base", default="HEAD", help="Base git ref (default: HEAD).")
+    p_slice.add_argument("--target-ref", default=None, help="Optional target git ref.")
+    p_slice.add_argument("--test-file", default="", help="Target test file path.")
+    p_slice.add_argument(
+        "--src-file",
+        action="append",
+        default=[],
+        help="Explicit source file path (repeatable).",
+    )
+    p_slice.add_argument(
+        "--target-python",
+        default="",
+        help="Override target Python interpreter for static site-packages lookup.",
+    )
+    p_slice.add_argument("--json", action="store_true", help="Emit JSON payload.")
 
-    console = Console()
-    resolved = repo.resolve()
-    cfg = DiffGuardConfig()
-    eff_src = src_dir.strip() or detect_repo_src_dir(resolved, cfg.src_dir)
-    eff_python = target_python or cfg.target_python
-    console.print(f"[cyan]Indexing repository:[/cyan] {resolved} (src_dir={eff_src})")
-
-    cg = CallGraphEngine()
-    cg.build(resolved)
-    console.print(
-        f"[green]Static Call Graph built:[/green] {cg.graph.number_of_nodes()} nodes, "
-        f"{cg.graph.number_of_edges()} edges"
+    p_mcp = sub.add_parser("mcp", help="Run stdio MCP server (single tool by default).")
+    p_mcp.add_argument("--repo", default=".", help="Default target Git repository.")
+    p_mcp.add_argument(
+        "--with-context",
+        action="store_true",
+        help="Mount opt-in `diffguard_context` AST micro-slicer tool.",
+    )
+    p_mcp.add_argument(
+        "--target-python",
+        default="",
+        help="Override target Python interpreter path.",
     )
 
-    cov_idx = CoverageMapIndex.run_and_build(
-        repo_root=resolved,
-        src_dir=eff_src,
-        test_cmd=test_cmd,
-        python_exe=eff_python,
-    )
-    console.print(
-        f"[green]Dynamic Coverage Map built:[/green] {len(cov_idx.all_tests)} tests, "
-        f"{len(cov_idx.line_to_tests)} measured files"
-    )
+    p_init = sub.add_parser("init", help="Configure MCP & agent rules for a Git repository.")
+    p_init.add_argument("--repo", default=".", help="Path to target Git repository.")
+    p_init.add_argument("--no-claude", action="store_true", help="Skip `.mcp.json`.")
+    p_init.add_argument("--no-cursor", action="store_true", help="Skip Cursor config/rules.")
+    p_init.add_argument("--no-antigravity", action="store_true", help="Skip Antigravity rules.")
+    p_init.add_argument("--pre-push", action="store_true", help="Install `.git/hooks/pre-push`.")
+    return parser
 
 
-@app.command()
-def run(
-    repo: Path = typer.Option(Path("."), "--repo", help="Path to target Git repository"),
-    base: str = typer.Option("HEAD~1", "--base", help="Base commit/branch"),
-    head: str = typer.Option("HEAD", "--head", help="Head commit/branch"),
-    working_tree: bool = typer.Option(
-        False,
-        "--working-tree",
-        help="Run pipeline against live uncommitted working-tree edits (+ untracked .py files)",
-    ),
-    staged: bool = typer.Option(
-        False,
-        "--staged",
-        help="Run pipeline against staged index (`git diff --cached`)",
-    ),
-    static_only: bool = typer.Option(
-        False,
-        "--static-only",
-        "--fast",
-        help="Skip full-suite cold fallback when coverage cache is missing (PARTIAL verdict)",
-    ),
-    report_out: Path | None = typer.Option(
-        None, "--report-out", help="Output path for Markdown report"
-    ),
-    skip_unsafe_local: bool = typer.Option(
-        True,
-        "--skip-unsafe-local/--no-skip-unsafe-local",
-        help="Skip mutating functions with high-risk destructive calls (`rmtree`/`os.system`/SQL)",
-    ),
-    target_python: str = typer.Option("", "--target-python", help="Target repo Python executable"),
-    json_out: Path | None = typer.Option(None, "--json-out", help="Optional GateVerdict JSON path"),
-) -> None:
-    """Execute deterministic CI / PR quality gate pipeline."""
-    from rich.console import Console
-    from rich.panel import Panel
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from diffguard.daemon_pool import DaemonPool
+    from diffguard.diff_ast import analyze_repo_diff
+    from diffguard.utils import resolve_target_python
+    from diffguard.verify_dsl import format_delta_dsl
 
-    from diffguard.config import DiffGuardConfig
-    from diffguard.models.pipeline import GateStatus, RunConfig
-    from diffguard.pipeline.orchestrator import PipelineOrchestrator
-
-    console = Console()
-    cfg = DiffGuardConfig()
-    cfg_updates: dict[str, object] = {"skip_unsafe_local": skip_unsafe_local}
-    if target_python.strip():
-        cfg_updates["target_python"] = target_python.strip()
-    cfg = cfg.model_copy(update=cfg_updates)
-    eff_base = "HEAD" if ((working_tree or staged) and base == "HEAD~1") else base
-    run_cfg = RunConfig(
-        repo_path=repo.resolve(),
-        base_ref=eff_base,
-        head_ref=head,
-        working_tree=working_tree,
-        staged=staged,
-        static_only=static_only,
-        report_out_path=report_out,
-    )
-    verdict = asyncio.run(PipelineOrchestrator(config=cfg).run(run_cfg))
-
-    if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps(verdict.model_dump(mode="json"), indent=2), encoding="utf-8")
-
-    color = {
-        GateStatus.PASS: "green",
-        GateStatus.WARN: "yellow",
-        GateStatus.PARTIAL: "yellow",
-        GateStatus.FAIL: "red",
-    }[verdict.status]
-    mut_str = _fmt_pct(
-        verdict.mutation_summary.mutation_score if verdict.mutation_summary is not None else None
-    )
-    console.print(
-        Panel.fit(
-            f"[bold {color}]Gate Status: {verdict.status.value}[/bold {color}]\n"
-            f"Run ID: {verdict.run_id} | Recall: {verdict.recall_confidence}\n"
-            f"RTS Selected: {len(verdict.impact.selected_tests)}"
-            f"/{verdict.impact.total_tests_in_repo} "
-            f"(Reduction {verdict.impact.reduction_ratio:.1%})\n"
-            f"Incremental Line Cov: {_fmt_pct(verdict.incremental_line_coverage)} | "
-            f"Branch Cov: {_fmt_pct(verdict.incremental_branch_coverage)}\n"
-            f"Mutation Score: {mut_str}",
-            title="DiffGuard Result",
-            border_style=color,
+    repo = Path(args.repo).resolve()
+    analysis = analyze_repo_diff(repo, base_ref=str(args.base), staged=bool(args.staged))
+    py_exe = resolve_target_python(repo, str(args.target_python))
+    pool = DaemonPool(py_exe)
+    try:
+        res = pool.verify(
+            analysis,
+            max_mutants=int(args.max_mutants),
+            timeout_sec=float(args.timeout),
+            refactor=bool(args.refactor),
         )
+    finally:
+        pool.close()
+
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(format_delta_dsl(res))
+
+    verdict = str(res.get("verdict") or "")
+    if verdict in ("FAIL", "TIMEOUT"):
+        return 1
+    if verdict == "WEAK_ORACLE":
+        return 2
+    return 0
+
+
+def _cmd_slice(args: argparse.Namespace) -> int:
+    from diffguard.diff_ast import analyze_repo_diff
+    from diffguard.slicer import build_micro_slice
+    from diffguard.utils import (
+        detect_repo_src_dir,
+        resolve_target_python,
+        resolve_target_test_path,
     )
 
-    if verdict.status == GateStatus.FAIL:
-        raise typer.Exit(code=1)
+    repo = Path(args.repo).resolve()
+    src_files = list(args.src_file or [])
+    target_tf = str(args.test_file or "")
+    if not src_files or not target_tf:
+        analysis = analyze_repo_diff(repo, base_ref=str(args.base))
+        if not src_files:
+            src_files = analysis.changed_src_files
+        if not target_tf and analysis.changed_test_files:
+            target_tf = analysis.changed_test_files[0]
+        elif not target_tf and src_files:
+            target_tf = resolve_target_test_path(
+                repo, src_files[0], src_dir=detect_repo_src_dir(repo)
+            )
+
+    py_exe = resolve_target_python(repo, str(args.target_python))
+    res = build_micro_slice(
+        repo,
+        src_files,
+        target_tf,
+        base_ref=str(args.base),
+        target_ref=args.target_ref,
+        target_python=py_exe,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(str(res["text"]))
+    return 0
 
 
-@app.command()
-def mcp(
-    repo: Path = typer.Option(Path("."), "--repo", help="Default Git repo path for MCP tools"),
-    src_dir: str = typer.Option("", "--src-dir", help="Optional default source directory"),
-    target_python: str = typer.Option("", "--target-python", help="Optional target Python path"),
-) -> None:
-    """Start official async DiffGuard MCP Server over stdio."""
-    from diffguard.config import DiffGuardConfig
+def _cmd_mcp(args: argparse.Namespace) -> int:
     from diffguard.mcp.server import run_mcp_stdio_server
 
-    cfg = DiffGuardConfig()
-    updates: dict[str, object] = {}
-    if src_dir.strip():
-        updates["src_dir"] = src_dir.strip()
-    if target_python.strip():
-        updates["target_python"] = target_python.strip()
-    if updates:
-        cfg = cfg.model_copy(update=updates)
-    run_mcp_stdio_server(repo_path=repo.resolve(), config=cfg)
+    run_mcp_stdio_server(
+        repo_path=Path(args.repo).resolve(),
+        with_context=bool(args.with_context),
+        target_python=str(args.target_python),
+    )
+    return 0
 
 
-if __name__ == "__main__":
-    app()
+def _cmd_init(args: argparse.Namespace) -> int:
+    from diffguard.cli.init_setup import initialize_repository
+
+    resolved = Path(args.repo).resolve()
+    items = initialize_repository(
+        resolved,
+        enable_claude_mcp=not bool(args.no_claude),
+        enable_cursor=not bool(args.no_cursor),
+        enable_antigravity=not bool(args.no_antigravity),
+        enable_pre_push=bool(args.pre_push),
+    )
+    print(f"DiffGuard v3.0 initialized in: {resolved}")
+    for item in items:
+        print(f"  - {item}")
+    return 0
+
+
+def app(argv: list[str] | None = None) -> None:
+    """Console-script entrypoint (`diffguard`)."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        from diffguard import get_diffguard_version
+
+        print(f"diffguard {get_diffguard_version()}")
+        raise SystemExit(0)
+    if args.command is None:
+        parser.print_help()
+        raise SystemExit(0)
+
+    if args.command == "verify":
+        code = _cmd_verify(args)
+    elif args.command == "slice":
+        code = _cmd_slice(args)
+    elif args.command == "mcp":
+        code = _cmd_mcp(args)
+    elif args.command == "init":
+        code = _cmd_init(args)
+    else:
+        parser.print_help(sys.stderr)
+        code = 2
+    raise SystemExit(code)
+
+
+main = app

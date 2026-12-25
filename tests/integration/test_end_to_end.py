@@ -1,152 +1,165 @@
-"""End-to-end deterministic integration tests for the DiffGuard v2.0 verification kernel."""
+"""End-to-end integration tests for DiffGuard v3.0 MCP tool surface & CLI cold start."""
 
+from __future__ import annotations
+
+import asyncio
+import json
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from diffguard.config import DiffGuardConfig
-from diffguard.impact import CallGraphEngine, CoverageMapIndex
-from diffguard.models.pipeline import GateStatus, RunConfig
-from diffguard.pipeline import PipelineOrchestrator
+from diffguard.mcp.server import DiffGuardMCPServer, build_official_mcp_server
+from diffguard.verify_dsl import V3_VERIFY_TOOL, compact_schema_json
 
 
-def _init_git_repo(repo: Path) -> None:
-    def _git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
-
-    _git("init")
-    _git("config", "user.email", "ci@diffguard.dev")
-    _git("config", "user.name", "DiffGuard CI")
-
-
-@pytest.mark.asyncio
-async def test_e2e_deterministic_rts_coverage_and_mutation_pass(tmp_path: Path) -> None:
-    _init_git_repo(tmp_path)
-    (tmp_path / "src").mkdir()
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "src" / "__init__.py").write_text("", encoding="utf-8")
-
-    pricing = tmp_path / "src" / "pricing.py"
-    pricing.write_text(
-        "def helper_tax(x: int) -> int:\n"
-        "    return x + 1\n\n"
-        "def unrelated_calc(x: int) -> int:\n"
-        "    return x * 2\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "tests" / "test_pricing.py").write_text(
-        "from src.pricing import helper_tax, unrelated_calc\n\n"
-        "def test_helper_tax():\n"
-        "    assert helper_tax(5) == 6\n\n"
-        "def test_unrelated_calc():\n"
-        "    assert unrelated_calc(4) == 8\n",
-        encoding="utf-8",
-    )
-
-    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
-
-    cg = CallGraphEngine()
-    cg.build(tmp_path)
-    CoverageMapIndex.run_and_build(tmp_path, src_dir="src")
-
-    pricing.write_text(
-        "def helper_tax(x: int) -> int:\n"
-        "    return x + 1\n\n"
-        "def unrelated_calc(x: int) -> int:\n"
-        "    return x * 2\n\n"
-        "def calculate_discount(amount: int) -> int:\n"
-        "    if amount > 100:\n"
-        "        return amount - 20\n"
-        "    return amount\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "tests" / "test_pricing.py").write_text(
-        "from src.pricing import calculate_discount, helper_tax, unrelated_calc\n\n"
-        "def test_helper_tax():\n"
-        "    assert helper_tax(5) == 6\n\n"
-        "def test_unrelated_calc():\n"
-        "    assert unrelated_calc(4) == 8\n\n"
-        "def test_discount_boundaries():\n"
-        "    assert calculate_discount(150) == 130\n"
-        "    assert calculate_discount(100) == 100\n"
-        "    assert calculate_discount(50) == 50\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+def _git(cwd: Path, *args: str) -> None:
     subprocess.run(
-        ["git", "commit", "-m", "feat: add calculate_discount"],
-        cwd=tmp_path,
+        ["git", *args],
+        cwd=str(cwd),
         check=True,
         capture_output=True,
+        text=True,
+        encoding="utf-8",
     )
 
-    cfg = DiffGuardConfig(mutation_include_v15=False, mutation_workers=2)
-    report_out = tmp_path / "diffguard_report.md"
-    verdict = await PipelineOrchestrator(config=cfg).run(
-        RunConfig(
-            repo_path=tmp_path,
-            base_ref="HEAD~1",
-            head_ref="HEAD",
-            report_out_path=report_out,
-        )
-    )
 
-    assert verdict.status == GateStatus.PASS
-    assert verdict.recall_confidence == "HIGH_DYNAMIC"
-    assert verdict.incremental_line_coverage == 1.0
-    assert verdict.mutation_summary is not None
-    assert verdict.mutation_summary.survived == 0
-    assert verdict.mutation_summary.mutation_score == 1.0
-    assert verdict.suspected_bugs == []
-    assert report_out.is_file()
-    assert "HIGH_DYNAMIC" in report_out.read_text(encoding="utf-8")
-
-
-@pytest.mark.asyncio
-async def test_e2e_pure_deletion_triggers_deletion_audit_warn_and_routes_tests(
-    tmp_path: Path,
-) -> None:
-    _init_git_repo(tmp_path)
-    (tmp_path / "src").mkdir()
+def _create_sample_repo(tmp_path: Path) -> Path:
+    (tmp_path / "pkg").mkdir()
     (tmp_path / "tests").mkdir()
-    (tmp_path / "src" / "__init__.py").write_text("", encoding="utf-8")
-    mod = tmp_path / "src" / "guard.py"
-    mod.write_text(
-        "def allow(x: int) -> bool:\n    if x == -999:\n        return False\n    return x >= 0\n",
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
         encoding="utf-8",
     )
-    (tmp_path / "tests" / "test_guard.py").write_text(
-        "from src.guard import allow\n\n"
-        "def test_allow_normal():\n"
-        "    assert allow(1) is True\n"
-        "    assert allow(-1) is False\n",
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from pkg.calc import add\n\ndef test_base() -> None:\n    assert add(1, 2) == 3\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "t@dg.local")
+    _git(tmp_path, "config", "user.name", "DG")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "base")
 
-    cg = CallGraphEngine()
-    cg.build(tmp_path)
-    CoverageMapIndex.run_and_build(tmp_path, src_dir="src")
-
-    # Warm IndexStore baseline on clean HEAD
-    await PipelineOrchestrator(config=DiffGuardConfig()).run(
-        RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True)
-    )
-
-    # Pure deletion: remove lines 2-3 (zero added lines), existing test still passes!
-    mod.write_text(
-        "def allow(x: int) -> bool:\n    return x >= 0\n",
+    (tmp_path / "pkg" / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 1\n",
         encoding="utf-8",
     )
-    verdict = await PipelineOrchestrator(config=DiffGuardConfig()).run(
-        RunConfig(repo_path=tmp_path, base_ref="HEAD", working_tree=True)
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from pkg.calc import add\n\n"
+        "def test_base() -> None:\n    assert add(1, 2) == 4\n\n"
+        "def test_added() -> None:\n    assert add(5, 5) == 11\n",
+        encoding="utf-8",
     )
+    return tmp_path
 
-    assert verdict.status == GateStatus.WARN
-    assert len(verdict.deletion_audit_warnings) == 1
-    assert "DeletionAudit" in verdict.deletion_audit_warnings[0]
-    assert "src/guard.py" in verdict.deletion_audit_warnings[0]
-    assert "tests/test_guard.py::test_allow_normal" in verdict.impact.selected_tests
+
+def test_mcp_default_1_tool_vs_with_context_2_tools(tmp_path: Path) -> None:
+    schema_raw = compact_schema_json(V3_VERIFY_TOOL)
+    assert len(schema_raw) < 300
+    assert "diffguard_verify" in schema_raw
+
+    repo = _create_sample_repo(tmp_path)
+
+    # Default MCP server exposes ONLY 1 tool: diffguard_verify
+    default_srv = DiffGuardMCPServer(repo, with_context=False, target_python=sys.executable)
+    try:
+        names = [t["name"] for t in default_srv.list_tool_definitions()]
+        assert names == ["diffguard_verify"]
+        out = default_srv.call_tool_text("diffguard_verify", {"repo_path": str(repo)})
+        assert "\n" not in out
+        assert out.startswith("PASS | scope=FAST_ADDED_NODEIDS(2) |")
+        with pytest.raises(ValueError, match="Unknown tool: diffguard_context"):
+            default_srv.call_tool_text("diffguard_context", {"repo_path": str(repo)})
+    finally:
+        default_srv.close()
+
+    # Opt-in --with-context exposes 2 tools: diffguard_verify + diffguard_context
+    ctx_srv = DiffGuardMCPServer(repo, with_context=True, target_python=sys.executable)
+    try:
+        names = [t["name"] for t in ctx_srv.list_tool_definitions()]
+        assert names == ["diffguard_verify", "diffguard_context"]
+        slice_out = ctx_srv.call_tool_text("diffguard_context", {"repo_path": str(repo)})
+        assert "pkg/calc.py::add" in slice_out
+    finally:
+        ctx_srv.close()
+
+    # Official MCP SDK server builder registers exact tool counts
+    async def _check_sdk() -> None:
+        s1, d1 = build_official_mcp_server(repo, with_context=False, target_python=sys.executable)
+        try:
+            res1 = await s1._request_handlers["tools/list"].handler(None, None)
+            assert [t.name for t in res1.tools] == ["diffguard_verify"]
+        finally:
+            d1.close()
+
+        s2, d2 = build_official_mcp_server(repo, with_context=True, target_python=sys.executable)
+        try:
+            res2 = await s2._request_handlers["tools/list"].handler(None, None)
+            assert [t.name for t in res2.tools] == ["diffguard_verify", "diffguard_context"]
+        finally:
+            d2.close()
+
+    asyncio.run(_check_sdk())
+
+
+def test_cli_help_cold_start_under_250ms_and_subcommands(tmp_path: Path) -> None:
+    exe = Path(sys.executable).with_name(
+        "diffguard.exe" if sys.platform == "win32" else "diffguard"
+    )
+    cmd = (
+        [str(exe), "--help"]
+        if exe.is_file()
+        else [sys.executable, "-m", "diffguard.cli.main", "--help"]
+    )
+    # Warm OS filesystem cache once, then measure median of 5 cold-process invocations
+    subprocess.run(cmd, check=True, capture_output=True)
+    times_ms: list[float] = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8")
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert "verify" in proc.stdout
+        assert "slice" in proc.stdout
+        assert "mcp" in proc.stdout
+    median_ms = sorted(times_ms)[len(times_ms) // 2]
+    assert median_ms < 250.0, f"diffguard --help median {median_ms:.1f}ms >= 250ms ({times_ms})"
+
+    repo = _create_sample_repo(tmp_path)
+    base_cmd = [str(exe)] if exe.is_file() else [sys.executable, "-m", "diffguard.cli.main"]
+
+    v_proc = subprocess.run(
+        [*base_cmd, "verify", "--repo", str(repo), "--target-python", sys.executable],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert v_proc.returncode == 0, v_proc.stderr
+    assert v_proc.stdout.strip().startswith("PASS | scope=FAST_ADDED_NODEIDS(2) |")
+
+    s_proc = subprocess.run(
+        [*base_cmd, "slice", "--repo", str(repo), "--target-python", sys.executable, "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert s_proc.returncode == 0, s_proc.stderr
+    payload = json.loads(s_proc.stdout)
+    assert "pkg/calc.py::add" in payload["text"]
+
+    i_proc = subprocess.run(
+        [*base_cmd, "init", "--repo", str(repo)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert i_proc.returncode == 0, i_proc.stderr
+    assert "diffguard_verify" in (repo / ".agents" / "rules" / "diffguard.md").read_text(
+        encoding="utf-8"
+    )

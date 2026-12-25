@@ -1,5 +1,9 @@
-"""Model Context Protocol (MCP) stdio server empowering local Coding Agents."""
+"""DiffGuard v3.0 MCP Server package."""
 
-from diffguard.mcp.server import DiffGuardMCPServer, run_mcp_stdio_server
+__all__ = ["DiffGuardMCPServer", "build_official_mcp_server", "run_mcp_stdio_server"]
 
-__all__ = ["DiffGuardMCPServer", "run_mcp_stdio_server"]
+from diffguard.mcp.server import (
+    DiffGuardMCPServer,
+    build_official_mcp_server,
+    run_mcp_stdio_server,
+)

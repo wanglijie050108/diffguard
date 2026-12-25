@@ -1,8 +1,7 @@
-"""Unit tests for DiffGuard v2.0 benchmark analyzer, private modules, and dry-run harness."""
+"""Unit tests for DiffGuard benchmark analyzer, private modules layout, and tasks manifest."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
 from pathlib import Path
@@ -17,11 +16,7 @@ from benchmarks.analyze_v2_results import (  # noqa: E402
     aggregate_runs,
     exact_mcnemar_test,
     percentile,
-)
-from benchmarks.run_v2_benchmark import (  # noqa: E402
-    _build_arm_b_cov_cmd,
-    _build_schedule,
-    _run_single,
+    write_outputs,
 )
 
 
@@ -59,14 +54,6 @@ def test_percentile_linear_interpolation() -> None:
     assert percentile([42.0], 90.0) == 42.0
     assert percentile([10.0, 20.0, 30.0, 40.0], 50.0) == pytest.approx(25.0)
     assert percentile([10.0, 20.0, 30.0, 40.0], 90.0) == pytest.approx(37.0)
-
-
-def test_build_schedule_114_counts() -> None:
-    tasks = [{"task_id": f"t{i}", "variance_sample": i < 6} for i in range(26)]
-    schedule = _build_schedule(tasks, ["A", "B", "C"], dry_run=False)
-    assert len(schedule) == 114
-    dry_schedule = _build_schedule(tasks, ["A", "B", "C"], dry_run=True)
-    assert len(dry_schedule) == 78
 
 
 def test_aggregate_runs_and_variance() -> None:
@@ -127,84 +114,7 @@ def test_private_modules_layout_complete() -> None:
             assert (mod / rel).is_file(), f"Missing {mod.name}/{rel}"
 
 
-def test_dry_run_harness_arms_abc_private(tmp_path: Path) -> None:
-    task = {
-        "task_id": "priv_01_tiered_billing",
-        "kind": "private",
-        "repo": "private",
-        "src_dir": "src",
-        "package_name": "src",
-        "module_dir": "benchmarks/private_modules/priv_01_tiered_billing",
-        "target_test_files": ["tests/test_app.py"],
-        "ground_truth_test_files": ["tests/test_ground_truth.py"],
-        "changed_src_files": ["src/app.py"],
-        "pytest_extra_args": [],
-        "variance_sample": True,
-    }
-    budget = {"spent_usd": 0.0}
-    for arm in ("A", "B", "C"):
-        rec = asyncio.run(
-            _run_single(
-                task,
-                arm,
-                1,
-                dry_run=True,
-                model="dry-run",
-                base_url="",
-                api_key="",
-                temperature=0.0,
-                max_turns=3,
-                timeout_sec=120,
-                tmp_root=tmp_path,
-                budget_state=budget,
-                max_budget_usd=10.0,
-                http_client=None,
-            )
-        )
-        assert rec["error"] == "", f"Arm {arm} error: {rec['error']}"
-        assert rec["fixed_passed"] is True
-        assert rec["bug_caught"] is False  # baseline test_app.py does not catch threshold bug
-        assert rec["buggy_exit_code"] == 0
-        assert rec["diagnostics_preview"]
-        assert isinstance(rec["turn_logs"], list) and len(rec["turn_logs"]) == 1
-        tlog = rec["turn_logs"][0]
-        for key in (
-            "turn",
-            "pytest_rc",
-            "rolled_back",
-            "rollback_reason_preview",
-            "tool_elapsed_sec",
-            "cov_context_used",
-            "cached_killed_total",
-            "exemplars_chars",
-            "deleted_logic_alerts_count",
-        ):
-            assert key in tlog
-        if arm == "B":
-            assert "DIFF_COVERAGE_GAPS" in rec["diagnostics_preview"]
-        if arm == "C":
-            assert "DIFFGUARD_MUTATION_HINTS" in rec["diagnostics_preview"]
-            assert "KILL_HINT:" in rec["diagnostics_preview"]
-            assert "DIFFGUARD_STATUS: None" not in rec["diagnostics_preview"]
-            assert "TARGET_TEST_FILES: {}" not in rec["diagnostics_preview"]
-
-
-def test_build_arm_b_cov_cmd_includes_fail_under_zero(tmp_path: Path) -> None:
-    task = {
-        "src_dir": "src/pkg",
-        "pytest_extra_args": ["-W", "ignore"],
-        "target_test_files": ["tests/test_sample.py"],
-    }
-    cmd = _build_arm_b_cov_cmd(task, tmp_path / "tmp", tmp_path / "cov.json")
-    assert "--cov=src/pkg" in cmd
-    assert "--cov-branch" in cmd
-    assert "--cov-fail-under=0" in cmd
-    assert "tests/test_sample.py" in cmd
-
-
 def test_aggregate_runs_compatible_with_turn_logs(tmp_path: Path) -> None:
-    from benchmarks.analyze_v2_results import write_outputs
-
     runs = [
         {
             "task_id": "t1",

@@ -1,5 +1,7 @@
 """One-command setup for Claude Code, Cursor, Antigravity, and Git pre-push hooks."""
 
+from __future__ import annotations
+
 import json
 import os
 import shutil
@@ -10,49 +12,33 @@ from typing import Any
 
 _CURSOR_RULE_CONTENT = """\
 ---
-description: Verify Python changes with DiffGuard RTS and Diff-level AST mutation
+description: Verify Python changes with DiffGuard v3.0
 globs: "**/*.py"
 alwaysApply: false
 ---
 
 # DiffGuard Verification Workflow
 
-When creating or modifying Python source files:
-1. Call MCP tool `diffguard_mutation_hints` (or `diffguard_select_tests`) to inspect affected
-   tests and boundary mutation points.
-2. Add or update unit tests inside the repository's **existing** `tests/**/test_*.py` module
-   rather than creating throwaway test files.
-3. Call `diffguard_check_diff` (with `working_tree: true`) to verify:
-   - All impacted regression tests pass;
-   - Changed lines and branches are covered;
-   - Surviving Diff-level AST mutants are killed using their `kill_hint` guidance.
-4. **Test Oracle Rule**: If an assertion fails, inspect whether the source code has a bug
-   before changing any expectation. Never weaken assertions just to force green.
+After modifying Python source and test files:
+1. Call MCP tool `diffguard_verify` (returns a single-line Delta DSL verdict vs `HEAD`).
+2. On `FAIL`, inspect the returned file/line, assertion summary, and `repair=` context.
+3. On `WEAK_ORACLE`, strengthen behavioral assertions against the diff (never weaken assertions).
 """
 
 _ANTIGRAVITY_RULE_CONTENT = """\
 # DiffGuard Self-Review Workflow
 
-When creating or modifying Python source files in a Git repository with `pytest`:
-1. Call MCP tool `diffguard_mutation_hints` (`working_tree: true`) to inspect affected
-   tests and boundary mutation points.
-2. Add or strengthen unit tests inside the repository's **existing** `tests/**/test_*.py`
-   module rather than creating throwaway test files.
-3. Call `diffguard_check_diff` (`working_tree: true`, `static_only: true`) to verify:
-   - All impacted regression tests pass;
-   - Changed lines and branches are covered;
-   - Surviving Diff-level AST mutants are killed using their `kill_hint` guidance.
-4. **Test Oracle Rule**: Inspect whether source code has a bug before changing any test
-   expectation. Never weaken assertions just to force green.
+After modifying Python source and test files in a Git repository with `pytest`:
+1. Call MCP tool `diffguard_verify` to run the JiTTest `HEAD` counterfactual diff & boundary check.
+2. On `FAIL`, fix the root cause using the reported file/line, exception, and `repair=` hint.
+3. On `WEAK_ORACLE`, strengthen behavioral assertions inside the existing `tests/**/test_*.py` file.
 """
 
 _PRE_PUSH_HOOK_MARKER = "# managed-by: diffguard-pre-push"
 
 
 def _resolve_mcp_command_spec() -> tuple[str, list[str]]:
-    """Return a reliable `(command, args)` pair that works in global installs and local venvs."""
-    which_dg = shutil.which("diffguard")
-    if which_dg:
+    if shutil.which("diffguard"):
         return "diffguard", ["mcp", "--repo", "."]
     return sys.executable, ["-m", "diffguard.cli.main", "mcp", "--repo", "."]
 
@@ -72,10 +58,7 @@ def _upsert_mcp_json(target_path: Path, command: str, args: list[str]) -> None:
         servers = {}
         existing["mcpServers"] = servers
 
-    servers["diffguard"] = {
-        "command": command,
-        "args": args,
-    }
+    servers["diffguard"] = {"command": command, "args": args}
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(
         json.dumps(existing, indent=2, ensure_ascii=False) + "\n",
@@ -111,7 +94,6 @@ def _install_pre_push_hook(repo_root: Path) -> Path | None:
     if hook_path.is_file():
         existing = hook_path.read_text(encoding="utf-8", errors="replace")
         if _PRE_PUSH_HOOK_MARKER not in existing:
-            # Never overwrite a user's custom pre-push hook without our marker
             return None
 
     py_exe = Path(sys.executable).as_posix()
@@ -123,7 +105,7 @@ def _install_pre_push_hook(repo_root: Path) -> Path | None:
         "fi\n"
         "BASE_REF=$(git rev-parse --abbrev-ref --symbolic-full-name @{u} 2>/dev/null "
         '|| echo "HEAD~1")\n'
-        f'"{py_exe}" -m diffguard.cli.main check --committed --base "$BASE_REF" --static-only\n'
+        f'"{py_exe}" -m diffguard.cli.main verify --repo . --base "$BASE_REF"\n'
     )
     hook_path.write_text(script, encoding="utf-8", newline="\n")
     try:
@@ -148,13 +130,11 @@ def initialize_repository(
     configured: list[str] = []
 
     if enable_claude_mcp:
-        claude_mcp = resolved / ".mcp.json"
-        _upsert_mcp_json(claude_mcp, cmd, args)
+        _upsert_mcp_json(resolved / ".mcp.json", cmd, args)
         configured.append(".mcp.json (Claude Code MCP)")
 
     if enable_cursor:
-        cursor_mcp = resolved / ".cursor" / "mcp.json"
-        _upsert_mcp_json(cursor_mcp, cmd, args)
+        _upsert_mcp_json(resolved / ".cursor" / "mcp.json", cmd, args)
         configured.append(".cursor/mcp.json (Cursor MCP)")
 
         cursor_rule = resolved / ".cursor" / "rules" / "diffguard.mdc"
