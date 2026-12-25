@@ -1,7 +1,7 @@
-# DiffGuard
+# DiffGuard v3.0.0
 
-> **Deterministic Diff-Aware Test Selection & AST Mutation Verifier for Python Developers and Coding Agents**
-> 轻量、纯确定性的 Python Diff 验证内核（**CLI + 官方 MCP Server，0 内置 LLM、0 Docker 依赖**）
+> **Deterministic, Low-Token `HEAD` Counterfactual Test Verifier for Python Coding Agents**
+> 面向 Claude Code / Cursor / Antigravity 的极速、低 Token、纯确定性 Python Diff 验证内核（**0 内置 LLM、0 Docker 依赖、原生 Windows + Linux/macOS**）
 
 [![GitHub Actions](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
@@ -9,54 +9,64 @@
 
 ---
 
-## 定位与设计边界
+## 定位与核心架构
 
-DiffGuard v2.x 移除了内置的 LLM 自愈框架与 Docker 沙箱（详见 [ADR-001](docs/adr/001-remove-internal-healer.md)），专注做好一件事：**用零 API 成本、零全仓拷贝的确定性工具，帮开发者和本地 Coding Agent（Claude Code / Cursor / Antigravity）验证未提交 Diff 的测试有效性**。
+DiffGuard v3.0.0 采用 **JiTTest / Catching Tests（`HEAD` 反事实差分对拍）** 路线（区别于 Meta ACH 的 LLM 语义变异生成）：用工作区新增测试同时运行当前代码（`NEW`）与 `HEAD` 旧版代码（`OLD`），确认测试**在 `NEW` 通过且在 `OLD` 的 `call` 阶段真实失败**，并内置伪失败护栏与 Tier-1 边界变异兜底。
 
-核心机制：
-1. **统一 `DiffContext`**：同时服务 CLI、`PipelineOrchestrator` 与 MCP Server，支持未提交工作区、`--staged`、`--ci` 及 `git diff -M` 重命名感知，自动探测 `src/` 或扁平包布局与目标仓库 `.venv`。
-2. **混合 RTS 与 `ON_DEMAND_LOCAL` 局部覆盖率**：
-   - `.diffguard/index.db`（SQLite WAL 内容寻址缓存，CRLF/LF 归一化，单写防冲突）存储文件覆盖率、耗时与 `call_graph_files` 调用图。
-   - 跨轮复用内存 `CallGraphEngine`（源码 diff 哈希未变时命中耗时 `<1ms`）。
-   - MCP `diffguard_check_diff` 默认采用 `ON_DEMAND_LOCAL` 局部覆盖率采集（优先运行改动测试文件，严禁在无缓存时静默回退全仓；无任何关联测试时显式返回 `NO_COVERAGE` / `PARTIAL`）；v2.2 起该模式下 `IndexStore` 仅落盘变更源码文件的 diff 变更行，避免整文件宽表写放大（实测 `click_7e2545f4`：`file_coverage` `486,001 → 4,554` 行、`index.db` `272.5 MB → 4.84 MB`、入库耗时 `5.09s/6.47s → 0.55s/0.67s`）。
-3. **字节偏移等换行 AST 变异 + 本地防误写保护（`audit-ro`）**：
-   - 基于 `tree-sitter` 字节偏移补丁，保持行号零漂移并通过 `compile()` 预检，支持 4 档分层采样（CLI 默认 `max_mutants=20`，MCP 默认 `12`）与 `-x --tb=no -q` 受控并行（1–4 workers）。
-   - `audit-ro` 模式通过 `sitecustomize.py` 链式加载实现导入时代码替换，并挂载 `sys.addaudithook` 作为**面向可信仓库的防误写保护**（普通无替换基线不挂载该钩子）。Python 官方文档明确指出 `sys.addaudithook` 不适合作为安全沙箱；**不可信代码应运行在独立受限环境中**。受限环境下若 `%TEMP%` 不可写或静默回落至仓库内，自动改用 `<repo>/.diffguard/tmp` 并在结束后清理。
-   - 严格 7 级裁决：`UNSAFE_LOCAL > TIMEOUT > INVALID > NO_TESTS > HOOK_MISSED > KILLED > SURVIVED`，**绝不将收集错误（含 `-x` 返回 `exit_code=1`）或超时计入 `KILLED`**。
-   - 当 `.py` 变更命中 0 个候选变异体（如仅改 kwargs、保序容器重构等）时，显式返回 `NO_APPLICABLE_MUTANTS` 与 `semantic_blind_spot_hint`，提示补充行为级边界断言。
-4. **懒加载官方 MCP Server**：基于 `mcp` SDK 的异步低级 `Server` + `stdio_server`，支持进度上报；`diffguard_mutation_hints` 与 `diffguard_check_diff` 响应暴露 `diffguard_version` 与 `package_path` 便于识别运行包版本。CLI 导入阶段不加载 `mcp` / `starlette` / `importlib.metadata`（版本信息按需惰性读取并缓存）。
+### 单仓双层架构（Progressive Tool Exposure）
+
+1. **Layer 1（默认核心，`diffguard mcp`）**：仅暴露 **1 个工具 `diffguard_verify`**（紧凑 JSON Schema **`256` 字符**），返回单行 Delta DSL（`PASS` / `WARN` / `WEAK_ORACLE` / `FAIL`），避免拖累已具备读文件能力的 Coding Agent 上下文预算。
+   - **中性 Standby 热进程池 + 三层安全切换**（无 `os.fork()`，原生支持 Windows 与 POSIX）：
+     - **Tier A**：纯函数/方法体改动 → `fn.__code__` 原地热替换；
+     - **Tier B**：涉及新增方法、`@cached_property`、`super()`、默认参数或装饰器 → 局部切片编译 + `setattr` / `__class__` 闭包重绑 / 顶层函数原地替换；
+     - **Tier C（`COLD_ISOLATED`）**：模块顶层逻辑、元类/`__slots__`、带装饰器顶层函数等 → 临时影子目录 + `_ShadowMetaPathFinder`（`sys.meta_path[0]` 拦截 pytest `prepend` 模式），**零覆写用户工作区**。
+   - **防假放行护栏**：
+     - `NO_ASSERTION` 检查：无断言测试直接判 `WEAK_ORACLE`；
+     - `SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD` 伪失败拦截：新增符号/参数在 `HEAD` 触发 `AttributeError` / `NameError` / `ImportError` / 签名 `TypeError` 时，不误判为有效 `OLD=FAIL`，自动转交 Tier-1 AST 边界变异验证；
+     - 失败态精简 `repair_context`：`--tb=no` 下直接从 `call.excinfo` 提取异常类型、文件/行号、摘要与 1-hop 签名/fixture 提示。
+2. **Layer 2（按需启用，Opt-in）**：纯静态 AST Micro-Slicer，通过 `diffguard slice` CLI 或 `diffguard mcp --with-context`（追加 `diffguard_context`，`294` 字符 Schema）按需挂载，默认关闭。
+
+---
+
+## v2.4.0 → v3.0.0 工程瘦身指标
+
+| 指标 | v2.4.0 | **v3.0.0** | 变化 |
+| :--- | :---: | :---: | :---: |
+| 源码净行数（`src/diffguard/`） | `14,316` LOC | **`4,669` LOC**（13 模块） | **`-67.4%`** |
+| 运行时依赖（`pyproject.toml`） | `10` 个 | **`1` 个**（仅 `mcp>=1.9.0`） | **`-90.0%`**（纯 stdlib `argparse` CLI） |
+| CLI 冷启动（`diffguard --help`，5 次中位） | `545 ms` | **`124 ms`** | **`4.4×` 更快** |
+| MCP 默认工具面 | `4` 工具 | **`1` 工具**（`diffguard_verify`, `256c`） | 协议税大幅压缩 |
+| 热态单轮内核（`pool.verify`, `reused_worker=True`） | `1,308 ms` (`FAST_ADDED_NODEIDS` 工具 P50) | **`61–174 ms` P50**（vs 冷影子 `A_HEAD` `1,267–1,294 ms`） | **`7×–21×` 快于冷影子对拍**¹ |
+| 跨平台进程隔离 | 本地沙箱 / Docker | 原生 Windows（`taskkill /F /T`）+ POSIX（`os.killpg`） | 0 Docker、0 `fork` |
+
+¹ 端到端 `gate_ms`（`388–556 ms`）含每轮重复调用 `analyze_repo_diff`（`git diff` + AST 解析 ~`300–400 ms`），该项已列入 v3.1 缓存优化候选。
 
 ---
 
 ## 快速上手
 
 ```bash
-# 1. 一键初始化 Claude Code / Cursor / Antigravity 配置与可选 pre-push 钩子
+# 1. 初始化 Coding Agent 配置与可选 pre-push 钩子
 diffguard init --pre-push
 
-# 2. 对未提交改动执行零 LLM 确定性体检（RTS + 增量分支覆盖 + AST 变异校验）
-diffguard check
+# 2. 对未提交改动执行 JiTTest 差分对拍验证（输出单行 Delta DSL）
+diffguard verify --repo . --base HEAD
 
-# 3. 仅静态选测模式（无动态覆盖率缓存时跳过全仓回退，诚实返回 PARTIAL / LOW_STATIC_ONLY）
-diffguard check --static-only --format agent
+# 3. 按需提取纯静态 AST 微切片上下文（Layer 2 Opt-in）
+diffguard slice --repo . --test tests/test_target.py
+
+# 4. 启动官方 stdio MCP Server（默认仅暴露 diffguard_verify；加 --with-context 启用 diffguard_context）
+diffguard mcp
 ```
 
-### CLI 命令速查
+### CLI 命令一览
 
 | 命令 | 用途说明 |
 | :--- | :--- |
 | `diffguard init [--pre-push]` | 生成 `.mcp.json`、`.cursor/`、`.agents/rules/diffguard.md` 与可选 Git `pre-push` 钩子 |
-| `diffguard check [--static-only\|--fast] [--ci] [--policy audit-ro\|worktree\|off] [-f rich\|agent\|json\|markdown]` | **主力命令**：运行受影响测试、增量行/分支覆盖率与 Diff AST 变异裁决（`--fast` 为 `--static-only` 兼容别名） |
-| `diffguard select --working-tree [--static-only] [--raw]` | 仅输出受影响的 `pytest` 用例 ID（可管道传给 `pytest`） |
-| `diffguard index` | 构建或刷新 `.diffguard/index.db` 与动态覆盖率映射 |
-| `diffguard mcp` | 启动官方 `stdio` MCP Server（工具：`diffguard_mutation_hints`、`diffguard_select_tests`、`diffguard_check_diff`、`diffguard_index_repo`） |
-| `diffguard run` | CI 门禁流水线入口（输出 Markdown 报告与标准补丁） |
-
-### MCP 工具（本地 Coding Agent）
-- `diffguard_mutation_hints`（静态 `tree-sitter` 扫描，不跑 `pytest`）：返回变更符号、推荐编辑的既有测试文件、边界 `kill_hint` 与删除逻辑告警 `deleted_logic_alerts`（`include_exemplars=False` 默认关闭以控制上下文体积，按需传 `True` 返回 `<=1,200` 字符测试骨架）。
-- `diffguard_select_tests`：混合动态覆盖率 + 静态调用图反向 BFS 选测，返回 `recall_confidence` 与归一化 `exemplars`。
-- `diffguard_check_diff`：默认 `ON_DEMAND_LOCAL` 局部覆盖率 + 变异校验（可选 `allow_full_fallback`、`mutation_workers: 1..4`、`time_budget_sec`）。
-- `diffguard_index_repo`：预热 `.diffguard/index.db` 与动态覆盖率索引。
+| `diffguard verify` | 主力验证命令：执行 `NEW + HEAD` 差分对拍、伪失败护栏与 Tier-1 边界变异，输出单行 Delta DSL |
+| `diffguard slice` | Layer 2 按需 CLI：输出外层变更函数、1-hop 签名与目标测试相关骨架的纯静态 AST 微切片 |
+| `diffguard mcp [--with-context]` | 启动 `stdio` MCP Server（默认仅 `diffguard_verify`；`--with-context` 额外挂载 `diffguard_context`） |
 
 ### GitHub Actions 轻量门禁（0 LLM 依赖）
 
@@ -75,45 +85,51 @@ jobs:
   diffguard:
     uses: wanglijie050108/diffguard/.github/workflows/reusable-diffguard.yml@main
     with:
-      policy: "audit-ro"
-      max_mutants: "20"
+      max_mutants: "3"
+      timeout_sec: "60"
 ```
 
 ---
 
-## 实测基准结论（克制、诚实口径）
+## 客观生态定位对比
 
-完整数据、排错记录、负结果消融与排除日志见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 8–11 节与 [`benchmarks/exclusion_log.csv`](benchmarks/exclusion_log.csv)（241 条公开排除记录）。
+DiffGuard v3.0.0 **不试图替代**成熟的选测、覆盖率或全量变异框架，而是聚焦 Coding Agent 回合内的低延迟差分验证门禁：
 
-在统一等预算约束下（`deepseek-chat`、`temperature=0.0`、`max_turns=3`、`rep=1`、`append_only_ast_validated` 补丁策略）：
+| 工具 / 路线 | 核心职责 | 与 DiffGuard v3.0.0 的边界 |
+| :--- | :--- | :--- |
+| **`pytest-testmon`** | 基于覆盖率依赖的增量测试选择（RTS） | 解决“跑哪些已有测试”；DiffGuard 聚焦“**新写的测试是否真能区分 `NEW` 与 `HEAD` 行为差异**”，不替代 RTS |
+| **`diff-cover`** | 报告 diff 变更行的行/分支覆盖率 | 高覆盖不等于强断言（弱测试可 100% 覆盖仍通过 `HEAD`）；两者职责互补 |
+| **`mutmut` v3** | 全量/模块级深度变异测试框架（依赖 `fork`） | 适合 CI 深度断言审计；DiffGuard 避开 `os.fork()` 与全量变异，面向 **Windows+POSIX 原生回合内热态验证** |
+| **`rpytest`** | 常驻守护进程加速 `pytest` 执行 | 聚焦通用测试加速；DiffGuard 在热进程之上叠加 **Tier A/B/C 代码热替换、`HEAD` 对拍与伪失败拦截** |
+| **`mutaprobe`** | 面向 Diff 的变异测试探针 | 同样聚焦增量变异；DiffGuard v3.0 将 `HEAD` 反事实对拍作为主判据、Tier-1 变异作为新符号/纯功能兜底 |
+| **Meta JiTTest / ACH** | 论文级差分测试（JiTTest）与 LLM 语义故障生成（ACH） | DiffGuard 属 **0-LLM 工程化 JiTTest/Catching Tests** 路线（不做 ACH LLM 变异），主打单工具 **`256c` MCP** 低 Token 协议 |
 
-| 基准集合 | Arm A（原生 `pytest`） | Arm B（`pytest --cov --cov-fail-under=0`） | Arm C（DiffGuard MCP） | 双侧精确 McNemar 检验 |
-| :--- | :---: | :---: | :---: | :--- |
-| **v2.4 校准 OSS 2026**（`5d47e13`，20 题，`rep=1`） | `50.0%` (`10/20`) / `$0.1254` / 工具 P50 `2.74s` | `50.0%` (`10/20`) / **`$0.0765`** / 工具 P50 `8.69s` | `40.0%` (`8/20`) / `$0.1008` / 工具 P50 `7.22s` | `C vs A`: `p=0.6875`; `C vs B`: `p=0.6875`（**未达统计显著**） |
-| **v2.3 历史 OSS 2026**（20 题，`rep=1`，旧协议） | `55.0%` (`11/20`) / `$0.1175` / 工具 P50 `2.52s` | `40.0%` (`8/20`) / `$0.1116` / 工具 P50 `5.16s` | `55.0%` (`11/20`\* ) / `$0.0850` / 工具 P50 `8.24s` | `C vs A`: `p=1.0000`; `C vs B`: `p=0.4531`（**未达统计显著**） |
-| **私有匿名业务模块**（6 题，`rep=1`，v2.0 历史） | `83.3%` (`5/6`) / P50 `8.1s` | `83.3%` (`5/6`) / P50 `7.3s` | `83.3%` (`5/6`) / P50 `24.2s` | `C vs A`: `p=1.0000`（零分歧）; `C vs B`: `p=1.0000` |
+---
 
-- **v2.4.0 确定性引擎与核心亮点（0-LLM 实测）**：
-  - **P0 门禁正确性**：废除暖缓存免跑放行权（`cached_killed_total=0`，每次 `KILLED`/`PASS` 均须来自本轮真实执行）、彻底解耦历史 `IndexStore` 选测路由与当轮实测覆盖率、无分支变更诚实返回 `branch_coverage=None`（`N/A`），并将请求级 `deadline` 前移至入口且取消越界下限；隔离 `.coveragerc` 对齐 `branch=True`/`parallel=True`，根治子进程 `coverage run` 的 `DataError`。
-  - **亚秒级快路径**：`FAST_ADDED_NODEIDS` 精确新增测试快路径（绕过冷建 `CallGraph`，未跑完原有测试时诚实降级为 `PARTIAL_FAST_NODEID_SCOPE`）、预热一次性空白温进程池、PEP 669 `sys.monitoring` 增量行命中、函数体 `Mutant Schemata`（含基线行号映射与 6 条安全回退红线）。5 次 0-LLM 前台实测：`packaging_5a7d3386` P50 **`817.92ms`** / P95 `915.07ms`（Phase 1 基线 `12,586ms`），`click_7e2545f4` P50 **`1,651.09ms`** / P95 `1,904.28ms`（逐变异体裁决 **100% 等价**）。在 `v2.4` 校准基准中，`FAST_ADDED_NODEIDS` 单轮工具 P50 为 **`1.308s`**（`26/48` 轮），显著快于 `ON_DEMAND_LOCAL` 的 `5.157s` 与 Arm B 的整跑 P50 `8.69s`。
-  - **失败态最小修复上下文**：新增仅在基线失败时触发的 `repair_context`（纯 AST、`<=800` 字符、严禁附带旧断言）；`v2.4.0` 已修复 `--showlocals` `raised in repr()` 误匹配，并允许测试文件纯新增、非通配符且不遮蔽已有符号的 `import` 语句（0-LLM 静态探针将 20 题快路径覆盖率从 `10/20` 提升至 `16/20`）。
-- **v2.4 校准基准诚实结论（`5d47e13`，`60/60` 零异常）**：
-  - **执行范围差异**：Arm A/B 运行目标测试文件；Arm C 直连 `diffguard_check_diff`（10 题走 `FAST_ADDED_NODEIDS`，10 题走 `ON_DEMAND_LOCAL`）。
-  - **成本与离群值**：`packaging_cd91074b` 单题占 Arm A 总费用 **29.5%**（`$0.0370 / $0.1254`），占 `C - A` 费用差（`-$0.0247`）的 **101.0%**；剔除该单题后，其余 19 题 Arm C（`$0.0887`）与 Arm A（`$0.0884`）基本持平，**均高于 Arm B（`$0.0659`）**。共同完成 7 题中 Arm C 输入 Token 较高主要源于 3 题多跑 1 轮迭代与单题 `click_07c909f2` 首轮长 `mutation_hints`。
-  - **瓶颈归因**：盲写无搜索场景下的最大瓶颈仍是新增测试可运行率（Arm C `10/20` 题全轮回滚 `no_added_nodeids`；通过基线的 10 题中捕获 `8/10`，与 A `10/13`、B `10/12` 处于同一区间）。校准后修复的两处 0-LLM 缺陷未对旧 20 题重跑付费基准以防过拟合。
-- **历史 v2.3 背景**：全量估算费用差额同样高度受单题离群项 `packaging_cd91074b` 影响（贡献约 81% 费用差），剔除后 19 题基本持平（`$0.0805` vs `$0.0742`）。\*Arm C 在 `packaging_0efe21aa` 遇 1 次 API `ReadTimeout`（有效完成 `11/19`）。完整演进与两代协议差异见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11–13 节。
-- **受控负结果消融（v2.3.1）**：尝试在 Turn 1 `diffguard_mutation_hints` 无条件前置注入 `test_exemplars` 后，5 道原 `3/3` 回滚题转化率为 `0/5`，反而导致 `prompt_tokens +15.4%` 并出现 2 题退化（`10/20`）。因此已将 hints 范例收敛为 `include_exemplars=False` 按需开关，详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11.3 节。
-- **不夸大胜率**：在当前 20 道 OSS 题与 6 道私有题规模下，所有配对检验均未达到统计显著性（v2.4 `p >= 0.6875`，v2.3 `p >= 0.3750`），不应宣称 DiffGuard 已显著超越原生 `pytest` 或 `pytest --cov`。
+## 基准实测摘要（诚实口径）
 
-### 适用边界与已知局限
-- **样本范围**：外部真值基准限定于 2026 年 CLI/打包/终端渲染类 Python 修复（`click`、`packaging`、`typer`、`rich`）与 6 个私有匿名业务模块；`httpx` 无符合条件的 2026 源码修复，`pydantic` 因 `pydantic-core` 版本强锁未纳入。
-- **超大参数化测试文件**：如 `packaging/tests/test_requirements.py`（5,415 条用例），v2.3 通过冷/暖轮通用规模阈值跳过 `--cov-context=test` 并注入 diff 新增测试 `nodeid`；同时已为 Arm B 基准脚本补齐 `--cov-fail-under=0`，彻底消除 `packaging` 误回滚（历史 v2.1 `v2_runs/` 的 Arm B 公平性勘误见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 11.1 节）。
-- **诚实降级**：在冷启动无索引且无匹配关联测试时，返回 `NO_COVERAGE` / `PARTIAL` 而非静默绿灯 `PASS`；含纯删除 hunk 的改动会触发 `DeletionAudit` 告警并降级 `WARN`；0 候选变异体的 Python diff 会显式标注 `NO_APPLICABLE_MUTANTS` 而非静默空白。
+完整数据、统计检验、成因核查与逐题失败归因见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) 第 14 节（提交 `867d67e`，`deepseek-chat`、`temperature=0.0`、`max_turns=3`、`rep=1`，**128/128 零异常，总花费 `$0.1437`**）。
+
+| 数据集 | `A` (`pytest_only`) | `A_HEAD` (`pytest_plus_head`) | `C1` (`v3_pure_mutation`) | `C2` (`v3_full_bugfix`) | 双侧精确 McNemar `p` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`v3_oss20`**（旧 20 题） | `14/20 (70.0%)` | `14/20 (70.0%)` | `14/20 (70.0%)` | **`14/20 (70.0%)`** (`2,437` tok/题) | 全部 `p = 1.0` |
+| **`v3_holdout12`**（留出 12 题全集） | `7/12 (58.3%)` | `8/12 (66.7%)` | `8/12 (66.7%)` | **`8/12 (66.7%)`** (`2,021` tok/题) | 全部 `p = 1.0` |
+| **`v3_holdout_2026_only`**（前 9 道 2026） | `6/9 (66.7%)` | `7/9 (77.8%)` | `7/9 (77.8%)` | **`7/9 (77.8%)`** (`1,834` tok/题) | 全部 `p = 1.0` |
+
+**三项诚实结论**：
+1. **收益分层归因**：相比 `v2.4_calibrated`（`Arm A` `50%` / `14,259` tok，`Arm C` `40%` / `13,745` tok），`v3_oss20` 的 **`50% → 70%` 与 `-82.3%` Token 降幅（`13,745 → 2,437`）主要源于共享底座与 v3.0 整体重构**（AST Micro-Slicer + 函数级粒度保留 + 确定性零 Token 早退 + `256c` 单工具协议）。
+2. **内核真实净价值**：在严格对称的 `A_HEAD vs C2` 上，32 题合并捕获率完全一致（`22/32 = 68.75%`，`discordant=0`），`C2` 凭借热进程池将单轮纯验证内核压至 **`61–174 ms`**（对比 `A_HEAD` 冷影子 `1,267–1,294 ms` 快 **`7×–21×`**），且在关闭 `HEAD` 的新功能模式（`C1`）下亦保持 `22/32` 捕获率。
+3. **口径透明披露**：`v3_holdout12` / `v3_oss20` 中 `A` 轮次与 Token 高于 `C2` 主要源自 `PARTIAL_RETAINED` 停止条件不对称（4 题占 `holdout12` 差额的 `105.5%`，2 题占 `oss20` 差额的 `91.5%`）及 `rep=1` Turn-1 采样方差，**不应将其宣传为内核自身的 `-35%` / `-14.7%` Token 降幅**；所有 McNemar 检验均 `p = 1.0`（未达统计显著）。
+
+### 已知局限与 v3.1 路线图
+- **混合提交的收集期 `ImportError` 边界**（`typer_1edb5992`）：新增 helper 被测试文件顶层 `import` 时，`HEAD` 在收集期报 `ImportError`，回退 Tier-1 变异放行可能掩盖同提交旧逻辑行为回归。
+- **`analyze_repo_diff` 重复开销**：当前每轮重复执行 `git diff` + AST 解析占端到端 `gate_ms` 约 `300–400 ms`，v3.1 计划按 `(HEAD_sha, src_mtime/hash)` 缓存以逼近 `<150 ms` 端到端热态响应。
+- **盲写生成上限与 `rep=1` 方差**：详细归因见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §14.6。
 
 ---
 
 ## 文档索引
 
-- **基准评测与排查报告（含 v1 归档与 v2.0/v2.1 实测）**：[`docs/BENCHMARK.md`](docs/BENCHMARK.md)
-- **v2.0 冻结架构规格书**：[`docs/V2_RFC.md`](docs/V2_RFC.md)
+- **基准评测与消融报告（含 v1/v2 历史归档与 v3.0 公平四臂实测）**：[`docs/BENCHMARK.md`](docs/BENCHMARK.md)
+- **v2.0 历史架构规格书**：[`docs/V2_RFC.md`](docs/V2_RFC.md)
 - **架构决策记录（移除内置 LLM 自愈框架）**：[`docs/adr/001-remove-internal-healer.md`](docs/adr/001-remove-internal-healer.md)
