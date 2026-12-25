@@ -1,0 +1,337 @@
+{
+  "schema_version": "3.0-holdout",
+  "excluded_v2_oss_count": 20,
+  "task_count": 12,
+  "tier_counts": {
+    "B": 1,
+    "A": 9,
+    "C": 2
+  },
+  "tasks": [
+    {
+      "task_id": "click_93ba0075",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "93ba0075f4881b858b61f89a753c7c10e330027e",
+      "commit_date": "2026-06-30",
+      "subject": "Strip ANSI from `confirm()` and `prompt()` when the stream don't support them",
+      "target_test_files": [
+        "tests/test_termui.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_termui.py"
+      ],
+      "changed_src_files": [
+        "src/click/termui.py"
+      ],
+      "src_changed_lines": 14,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "B",
+      "gt_call_caught_count": 2,
+      "variance_sample": false
+    },
+    {
+      "task_id": "click_bec59289",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "bec59289d8cf9b9b4010642b2fee483e5f8eeefc",
+      "commit_date": "2026-06-11",
+      "subject": "Fix `package_name` resolution when top-level module differs from distribution name",
+      "target_test_files": [
+        "tests/test_basic.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_basic.py"
+      ],
+      "changed_src_files": [
+        "src/click/decorators.py"
+      ],
+      "src_changed_lines": 36,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 2,
+      "variance_sample": false
+    },
+    {
+      "task_id": "click_762c97ee",
+      "kind": "oss",
+      "repo": "click",
+      "src_dir": "src/click",
+      "package_name": "click",
+      "commit_sha": "762c97eef7c1b3779678992f26a553a2a8c80793",
+      "commit_date": "2026-06-10",
+      "subject": "Fix double-bracketing of choices in synopsis",
+      "target_test_files": [
+        "tests/test_basic.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_basic.py"
+      ],
+      "changed_src_files": [
+        "src/click/core.py"
+      ],
+      "src_changed_lines": 7,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 2,
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_8c37b047",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "8c37b0476f9406aa4578b853bbbcf7af1967d703",
+      "commit_date": "2026-11-11",
+      "subject": "fix(licenses): Reject non-ASCII LicenseRefs before normalization (#1481)",
+      "target_test_files": [
+        "tests/test_licenses.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_licenses.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/licenses/__init__.py"
+      ],
+      "src_changed_lines": 3,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 7,
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_b1c439b0",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "b1c439b0f1fb1a8c541a5f0770946983c5d38b8c",
+      "commit_date": "2026-11-10",
+      "subject": "fix: inherited metadata class field validation and serialization (#1454)",
+      "target_test_files": [
+        "tests/test_metadata.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_metadata.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/metadata.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 4,
+      "variance_sample": false
+    },
+    {
+      "task_id": "packaging_31b2d013",
+      "kind": "oss",
+      "repo": "packaging",
+      "src_dir": "src/packaging",
+      "package_name": "packaging",
+      "commit_sha": "31b2d0131910196c9ef494a6ce2d0b12354efad6",
+      "commit_date": "2026-11-10",
+      "subject": "fix(dependency-groups): collect includes from malformed groups (#1492)",
+      "target_test_files": [
+        "tests/test_dependency_groups.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_dependency_groups.py"
+      ],
+      "changed_src_files": [
+        "src/packaging/dependency_groups.py"
+      ],
+      "src_changed_lines": 16,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 2,
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_30288540",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "30288540dde2b68d820c450ea0452747be632a84",
+      "commit_date": "2026-05-26",
+      "subject": "🐛 Ensure that an envvar set for `typer.Option` works as expected (#1788)",
+      "target_test_files": [
+        "tests/test_others.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_others.py"
+      ],
+      "changed_src_files": [
+        "typer/core.py"
+      ],
+      "src_changed_lines": 1,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 1,
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_1edb5992",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "1edb5992937bd777bd8dddc0c72d9bb66534dada",
+      "commit_date": "2026-02-13",
+      "subject": "🐛 Fix `TYPER_USE_RICH` parsing to allow disabling Rich completely (#1539)",
+      "target_test_files": [
+        "tests/test_rich_markup_mode.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_rich_markup_mode.py"
+      ],
+      "changed_src_files": [
+        "typer/core.py",
+        "typer/utils.py"
+      ],
+      "src_changed_lines": 18,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "gt_call_caught_count": 4,
+      "variance_sample": false
+    },
+    {
+      "task_id": "typer_f35ae0da",
+      "kind": "oss",
+      "repo": "typer",
+      "src_dir": "typer",
+      "package_name": "typer",
+      "commit_sha": "f35ae0da5878059491acdcd85f89d366a670233f",
+      "commit_date": "2026-02-10",
+      "subject": "🐛 Fix `--help` text alignment when using `typer.style()` in option descriptions (#1356)",
+      "target_test_files": [
+        "tests/test_rich_utils.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_rich_utils.py"
+      ],
+      "changed_src_files": [
+        "typer/rich_utils.py"
+      ],
+      "src_changed_lines": 10,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "gt_call_caught_count": 3,
+      "variance_sample": false
+    },
+    {
+      "task_id": "rich_0c271d5b",
+      "kind": "oss",
+      "repo": "rich",
+      "src_dir": "rich",
+      "package_name": "rich",
+      "commit_sha": "0c271d5bb67292806b8fea1c2e08f9c5a7e7f928",
+      "commit_date": "2025-11-23",
+      "subject": "Handle unusual __qualname__ in inspect",
+      "target_test_files": [
+        "tests/test_inspect.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_inspect.py"
+      ],
+      "changed_src_files": [
+        "rich/_inspect.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 1,
+      "variance_sample": false
+    },
+    {
+      "task_id": "rich_95fe8ff5",
+      "kind": "oss",
+      "repo": "rich",
+      "src_dir": "rich",
+      "package_name": "rich",
+      "commit_sha": "95fe8ff59249d9ac0534a82af7c746826a5999f4",
+      "commit_date": "2025-11-13",
+      "subject": "Fix raw markup printed on prompt errors sometimes",
+      "target_test_files": [
+        "tests/test_prompt.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_prompt.py"
+      ],
+      "changed_src_files": [
+        "rich/prompt.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 1,
+      "variance_sample": false
+    },
+    {
+      "task_id": "rich_30e5ed61",
+      "kind": "oss",
+      "repo": "rich",
+      "src_dir": "rich",
+      "package_name": "rich",
+      "commit_sha": "30e5ed61a6064220fe2ff40f4713463488ee6d07",
+      "commit_date": "2025-05-01",
+      "subject": "fix(panel): fix title missing panel background",
+      "target_test_files": [
+        "tests/test_panel.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_panel.py"
+      ],
+      "changed_src_files": [
+        "rich/panel.py"
+      ],
+      "src_changed_lines": 7,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "gt_call_caught_count": 1,
+      "variance_sample": false
+    }
+  ]
+}
