@@ -35,12 +35,14 @@ class DiffGuardMCPServer:
         target_python: str = "",
         max_mutants: int = 3,
         timeout_sec: float = 15.0,
+        idle_timeout_sec: float | None = 600.0,
     ) -> None:
         self.default_repo_path = (default_repo_path or Path.cwd()).resolve()
         self.with_context = with_context
         self.target_python = target_python
         self.max_mutants = max_mutants
         self.timeout_sec = timeout_sec
+        self.idle_timeout_sec = idle_timeout_sec
         self._lock = threading.Lock()
         self._pools: dict[str, DaemonPool] = {}
 
@@ -59,7 +61,7 @@ class DiffGuardMCPServer:
         with self._lock:
             pool = self._pools.get(py_exe)
             if pool is None:
-                pool = DaemonPool(py_exe)
+                pool = DaemonPool(py_exe, idle_timeout_sec=self.idle_timeout_sec)
                 self._pools[py_exe] = pool
             return pool
 

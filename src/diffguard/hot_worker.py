@@ -19,18 +19,25 @@ import sys
 import time
 import traceback
 import types
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+if TYPE_CHECKING:
+    from diffguard import _kernel_shared as _ks
+elif __package__:
+    from diffguard import _kernel_shared as _ks
+else:
+    _ks_spec = importlib.util.spec_from_file_location(
+        "_dg_kernel_shared", Path(__file__).resolve().with_name("_kernel_shared.py")
+    )
+    assert _ks_spec is not None and _ks_spec.loader is not None
+    _ks = importlib.util.module_from_spec(_ks_spec)
+    _ks_spec.loader.exec_module(_ks)
+
 _MISSING = object()
-_ATTR_ERR_RE = re.compile(r"has no attribute '([^']+)'")
-_NAME_ERR_RE = re.compile(r"name '([^']+)' is not defined")
-_KW_ERR_RE = re.compile(r"unexpected keyword argument '([^']+)'")
-_POS_ERR_RE = re.compile(r"(takes .+ positional argument|missing \d+ required)")
-_MOD_ERR_RE = re.compile(r"No module named '([^']+)'")
-_IMP_ERR_RE = re.compile(r"cannot import name '([^']+)'")
 _COL_ERR_LOC_RE = re.compile(r"([^\s:]+\.py):(\d+)")
 _INTERNAL_MARKERS = ("pluggy", "_pytest")
 
@@ -109,32 +116,18 @@ def _parse_collection_error(report: pytest.CollectReport) -> dict[str, str]:
 class _FastReportPlugin:
     def __init__(self, repo_root: Path | None = None) -> None:
         self.repo_root = repo_root
-        self.record_tb = False
-        self.outcomes: dict[str, dict[str, Any]] = {}
-        self.phase_failed = False
-        self.first_fail_node: str | None = None
-        self.first_fail_exc: str | None = None
-        self.first_fail_msg: str = ""
-        self.first_fail_loc: str = ""
-        self.first_fail_stmt: str = ""
-        self.first_fail_tb: str = ""
-        self.first_fail_phase: str | None = None
-        self.collection_errors: list[str] = []
-        self.first_collect_error: dict[str, str] | None = None
+        self.reset(record_tb=False)
 
     def reset(self, *, record_tb: bool) -> None:
-        self.record_tb = record_tb
-        self.outcomes = {}
-        self.phase_failed = False
-        self.first_fail_node = None
-        self.first_fail_exc = None
-        self.first_fail_msg = ""
-        self.first_fail_loc = ""
-        self.first_fail_stmt = ""
-        self.first_fail_tb = ""
-        self.first_fail_phase = None
-        self.collection_errors = []
-        self.first_collect_error = None
+        self.record_tb, self.phase_failed = record_tb, False
+        self.outcomes: dict[str, dict[str, Any]] = {}
+        self.first_fail_node: str | None = None
+        self.first_fail_exc: str | None = None
+        self.first_fail_phase: str | None = None
+        self.first_fail_msg = self.first_fail_loc = self.first_fail_stmt = self.first_fail_tb = ""
+        self.collection_errors: list[str] = []
+        self.first_collect_error: dict[str, str] | None = None
+        self.failures: list[dict[str, str]] = []
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.outcome == "failed":
@@ -151,11 +144,15 @@ class _FastReportPlugin:
                 return
             ent[call.when] = "failed"
             ent[f"{call.when}_exc"] = typename
+            exc_msg = _one_line(str(call.excinfo.value), 200)
+            self.failures.append(
+                {"nodeid": item.nodeid, "phase": call.when, "exc": typename, "msg": exc_msg}
+            )
             if not self.phase_failed:
                 self.phase_failed = True
                 self.first_fail_node = item.nodeid
                 self.first_fail_exc = typename
-                self.first_fail_msg = _one_line(str(call.excinfo.value), 200)
+                self.first_fail_msg = exc_msg
                 self.first_fail_phase = call.when
                 if self.record_tb:
                     details = _extract_exc_details(call.excinfo, self.repo_root)
@@ -187,6 +184,34 @@ def _import_module_by_file(repo_root: Path, rel_path: str) -> types.ModuleType:
     if mod_name in sys.modules:
         return sys.modules[mod_name]
     return importlib.import_module(mod_name)
+
+
+def _mut_entry(
+    kind: str, orig: Any, mut: Any, ln: int, op: str, orig_s: str, mut_s: str, **extra: Any
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "orig": orig,
+        "mut": mut,
+        "line": ln,
+        "op": op,
+        "orig_src": orig_s,
+        "mut_src": mut_s,
+        **extra,
+    }
+
+
+def _timings(
+    tc: float, tcmp: float, tn: float, to: float, tm: float, ts: float
+) -> dict[str, float]:
+    return {
+        "collect": round(tc, 2),
+        "compile": round(tcmp, 2),
+        "new_run": round(tn, 2),
+        "old_run": round(to, 2),
+        "mut_run": round(tm, 2),
+        "total": round((time.perf_counter() - ts) * 1000.0, 2),
+    }
 
 
 def _extract_func_node(
@@ -371,158 +396,14 @@ def _generate_tier1_mutants(
     node = _extract_func_node(src_text, cls_name, fn_name, filename)
     if node is None:
         return []
-    target_set = set(changed_lines)
     lines = src_text.splitlines(keepends=True)
     start_ln = min((d.lineno for d in node.decorator_list), default=node.lineno)
     end_ln = int(node.end_lineno or node.lineno)
     seg = "".join(lines[start_ln - 1 : end_ln])
     wrapped = (f"class {cls_name}:\n" + seg) if cls_name else seg
-    offset = (start_ln - 2) if cls_name else (start_ln - 1)
     tree = ast.parse(wrapped, filename=filename)
-    ast.increment_lineno(tree, offset)
-    out: list[tuple[str, int, str, str, str]] = []
-
-    def _follow(root: ast.AST, path: list[tuple[str, int | None]]) -> Any:
-        cur: Any = root
-        for fn, idx in path:
-            cur = getattr(cur, fn)
-            if idx is not None:
-                cur = cur[idx]
-        return cur
-
-    def _add(mt: ast.AST, ln: int, op: str, orig_s: str, mut_s: str) -> None:
-        if len(out) < max_mutants:
-            out.append((ast.unparse(mt), ln, op, orig_s, mut_s))
-
-    def _walk(n: ast.AST, path: list[tuple[str, int | None]]) -> None:
-        if len(out) >= max_mutants:
-            return
-        ln = getattr(n, "lineno", None)
-        if isinstance(ln, int) and ln in target_set:
-            if isinstance(n, ast.Compare) and len(n.ops) == 1:
-                op = n.ops[0]
-                swap_map: list[tuple[type[ast.cmpop], ast.cmpop, str]] = [
-                    (ast.Gt, ast.GtE(), "GtToGtE"),
-                    (ast.GtE, ast.Gt(), "GtEToGt"),
-                    (ast.Lt, ast.LtE(), "LtToLtE"),
-                    (ast.LtE, ast.Lt(), "LtEToLt"),
-                    (ast.Eq, ast.NotEq(), "EqToNotEq"),
-                    (ast.NotEq, ast.Eq(), "NotEqToEq"),
-                    (ast.IsNot, ast.Is(), "IsNotToIs"),
-                    (ast.Is, ast.IsNot(), "IsToIsNot"),
-                ]
-                for cls_t, repl_op, tag in swap_map:
-                    if isinstance(op, cls_t):
-                        mt = copy.deepcopy(tree)
-                        tgt = _follow(mt, path)
-                        orig_s = ast.unparse(n)
-                        tgt.ops[0] = repl_op
-                        _add(mt, ln, f"Compare_{tag}", orig_s, ast.unparse(tgt))
-                        break
-            elif isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
-                mt = copy.deepcopy(tree)
-                tgt = _follow(mt, path)
-                tgt.op = ast.Or() if isinstance(n.op, ast.And) else ast.And()
-                tag = "AndToOr" if isinstance(n.op, ast.And) else "OrToAnd"
-                _add(mt, ln, f"BoolOp_{tag}", ast.unparse(n), ast.unparse(tgt))
-            elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
-                mt = copy.deepcopy(tree)
-                parent = _follow(mt, path[:-1])
-                fn_k, idx = path[-1]
-                repl = copy.deepcopy(n.operand)
-                if idx is None:
-                    setattr(parent, fn_k, repl)
-                else:
-                    getattr(parent, fn_k)[idx] = repl
-                _add(mt, ln, "UnaryNotDrop", ast.unparse(n), ast.unparse(repl))
-            elif (
-                isinstance(n, ast.Return)
-                and n.value is not None
-                and not (isinstance(n.value, ast.Constant) and n.value.value is None)
-            ):
-                mt = copy.deepcopy(tree)
-                tgt = _follow(mt, path)
-                tgt.value = ast.Constant(value=None)
-                _add(mt, ln, "ReturnNone", ast.unparse(n), ast.unparse(tgt))
-            elif isinstance(n, ast.If):
-                mt = copy.deepcopy(tree)
-                tgt = _follow(mt, path)
-                orig_s = ast.unparse(n.test)
-                tgt.test = ast.Constant(value=True)
-                _add(mt, ln, "BranchToTrue", orig_s, "True")
-
-        for field_name, val in ast.iter_fields(n):
-            if isinstance(val, list):
-                for i, item in enumerate(val):
-                    if isinstance(item, ast.AST):
-                        _walk(item, [*path, (field_name, i)])
-            elif isinstance(val, ast.AST):
-                _walk(val, [*path, (field_name, None)])
-
-    _walk(tree, [])
-    return out
-
-
-def _test_has_assertion(test_text: str, fn_name: str) -> tuple[bool, int]:
-    try:
-        tree = ast.parse(test_text)
-    except SyntaxError:
-        return True, 0
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == fn_name:
-            cnt = 0
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Assert):
-                    cnt += 1
-                elif isinstance(sub, ast.Call):
-                    fn = sub.func
-                    name = (
-                        fn.id
-                        if isinstance(fn, ast.Name)
-                        else (fn.attr if isinstance(fn, ast.Attribute) else "")
-                    )
-                    if name in ("raises", "warns", "fail") or name.startswith("assert"):
-                        cnt += 1
-            return cnt > 0, cnt
-    return False, 0
-
-
-def _is_absent_symbol_or_sig_error(
-    exc_type: str | None,
-    exc_msg: str,
-    added_symbols: set[str],
-    added_params: set[str],
-    added_modules: set[str] | None = None,
-) -> tuple[bool, str]:
-    if not exc_type:
-        return False, ""
-    if exc_type == "ModuleNotFoundError" and added_modules:
-        m = _MOD_ERR_RE.search(exc_msg)
-        if m:
-            mod_name = m.group(1)
-            leaf = mod_name.rsplit(".", 1)[-1]
-            top = mod_name.split(".", 1)[0]
-            if mod_name in added_modules or leaf in added_modules or top in added_modules:
-                return True, f"ModuleNotFoundError missing added module `{mod_name}` on HEAD"
-    if exc_type == "ImportError":
-        m = _IMP_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_symbols:
-            return True, f"ImportError missing added symbol `{m.group(1)}` on HEAD"
-    if exc_type == "AttributeError":
-        m = _ATTR_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_symbols:
-            return True, f"AttributeError missing added symbol `{m.group(1)}` on HEAD"
-    if exc_type == "NameError":
-        m = _NAME_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_symbols:
-            return True, f"NameError missing added symbol `{m.group(1)}` on HEAD"
-    if exc_type == "TypeError":
-        m = _KW_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_params:
-            return True, f"TypeError unexpected added kwarg `{m.group(1)}` on HEAD"
-        if _POS_ERR_RE.search(exc_msg) and added_params:
-            return True, f"TypeError signature mismatch on HEAD: {exc_msg[:80]}"
-    return False, ""
+    ast.increment_lineno(tree, (start_ln - 2) if cls_name else (start_ln - 1))
+    return _ks.generate_ast_tier1_mutants(tree, set(changed_lines), max_mutants)
 
 
 class _ShadowMetaPathFinder(importlib.abc.MetaPathFinder):
@@ -655,18 +536,32 @@ class HotPytestSession:
         self._compile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     def _run_items(
-        self, items: list[pytest.Item], *, short_circuit: bool, record_tb: bool
+        self,
+        items: list[pytest.Item],
+        *,
+        short_circuit: bool,
+        record_tb: bool,
+        fake_fail_pred: Callable[[str, str], bool] | None = None,
     ) -> _FastReportPlugin:
         self.plugin.reset(record_tb=record_tb)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             for idx, item in enumerate(items):
                 nextitem = items[idx + 1] if idx + 1 < len(items) else None
+                prev_len = len(self.plugin.failures)
                 item.ihook.pytest_runtest_protocol(item=item, nextitem=nextitem)
-                if self.plugin.phase_failed and short_circuit:
-                    if nextitem is not None:
-                        self.session._setupstate.teardown_exact(None)
-                    break
+                if short_circuit and self.plugin.phase_failed:
+                    if fake_fail_pred is None:
+                        should_stop = True
+                    else:
+                        should_stop = any(
+                            f["phase"] == "call" and not fake_fail_pred(f["exc"], f["msg"])
+                            for f in self.plugin.failures[prev_len:]
+                        )
+                    if should_stop:
+                        if nextitem is not None:
+                            self.session._setupstate.teardown_exact(None)
+                        break
             else:
                 self.session._setupstate.teardown_exact(None)
         return self.plugin
@@ -692,11 +587,16 @@ class HotPytestSession:
         return {
             "verdict": "FAIL",
             "reason": "COLLECTION_ERROR",
-            "nodeid": ce.get("nodeid", ""),
-            "loc": ce.get("loc", ""),
-            "exc": ce.get("exc", "CollectionError"),
-            "msg": ce.get("msg", "collection failed"),
-            "tb": ce.get("tb", ""),
+            **{
+                k: ce.get(k, d)
+                for k, d in (
+                    ("nodeid", ""),
+                    ("loc", ""),
+                    ("exc", "CollectionError"),
+                    ("msg", "collection failed"),
+                    ("tb", ""),
+                )
+            },
             "errors": self.plugin.collection_errors,
             "timings_ms": {
                 "collect": round(t_collect, 2),
@@ -736,23 +636,15 @@ class HotPytestSession:
             fn_name = nid.split("::")[-1].split("[", 1)[0]
             key_a = f"{tf_nid}::{fn_name}"
             if key_a not in assert_map:
-                ok_a, cnt = _test_has_assertion(tf_texts.get(tf_nid, ""), fn_name)
+                ok_a, cnt = _ks.test_has_assertion(tf_texts.get(tf_nid, ""), fn_name)
                 assert_map[key_a] = cnt
                 if ok_a:
                     has_assert = True
 
         t0 = time.perf_counter()
         swaps_a: list[tuple[types.FunctionType, types.CodeType, types.CodeType]] = []
-        patches_b: list[
-            tuple[
-                types.ModuleType,
-                str,
-                list[dict[str, Any]],
-                list[str],
-                dict[tuple[str | None, str], Any],
-            ]
-        ] = []
-        mutants: list[dict[str, Any]] = []
+        patches_b: list[Any] = []
+        patch_mut_candidates: list[tuple[bool, str, list[dict[str, Any]]]] = []
         cache_hits = 0
         eff_max_mutants = 0 if refactor else max_mutants
 
@@ -764,26 +656,20 @@ class HotPytestSession:
             new_src = str(ps["new_src"])
             n_sha = hashlib.sha256(new_src.encode("utf-8")).hexdigest()[:16]
             o_sha = hashlib.sha256(old_src.encode("utf-8")).hexdigest()[:16]
-            budget = max(0, eff_max_mutants - len(mutants))
+            budget = eff_max_mutants
             key = (rel_src, ps["tier"], n_sha, o_sha, budget, tuple(ps.get("changed_lines") or ()))
             cached = self._compile_cache.get(key)
             if cached is not None:
                 cache_hits += 1
                 swaps_a.extend(cached["swaps_a"])
                 patches_b.extend(cached["patches_b"])
-                mutants.extend(cached["mutants"])
+                patch_mut_candidates.append(
+                    (bool(ps.get("has_modified_existing", True)), rel_src, list(cached["mutants"]))
+                )
                 continue
 
             la: list[tuple[types.FunctionType, types.CodeType, types.CodeType]] = []
-            lb: list[
-                tuple[
-                    types.ModuleType,
-                    str,
-                    list[dict[str, Any]],
-                    list[str],
-                    dict[tuple[str | None, str], Any],
-                ]
-            ] = []
+            lb: list[Any] = []
             lm: list[dict[str, Any]] = []
 
             if ps["tier"] == "A":
@@ -810,16 +696,16 @@ class HotPytestSession:
                         m_fn = _unwrap_descriptor_fn(m_raw)
                         if m_fn is not None:
                             lm.append(
-                                {
-                                    "kind": "code",
-                                    "fn": live_fn,
-                                    "orig": live_fn.__code__,
-                                    "mut": m_fn.__code__,
-                                    "line": ln,
-                                    "op": op,
-                                    "orig_src": orig_s,
-                                    "mut_src": mut_s,
-                                }
+                                _mut_entry(
+                                    "code",
+                                    live_fn.__code__,
+                                    m_fn.__code__,
+                                    ln,
+                                    op,
+                                    orig_s,
+                                    mut_s,
+                                    fn=live_fn,
+                                )
                             )
             elif ps["tier"] == "B":
                 old_imps = list(ps.get("old_added_imports") or ())
@@ -849,46 +735,41 @@ class HotPytestSession:
                         m_raw = ns[cn].__dict__[fn] if cn else ns[fn]
                         owner = getattr(mod, cn) if cn else mod
                         if cn is None and isinstance(owner.__dict__.get(fn), types.FunctionType):
-                            live_f = owner.__dict__[fn]
+                            lf = owner.__dict__[fn]
                             lm.append(
-                                {
-                                    "kind": "fn_inplace",
-                                    "fn": live_f,
-                                    "orig": (
-                                        live_f.__code__,
-                                        live_f.__defaults__,
-                                        live_f.__kwdefaults__,
-                                    ),
-                                    "mut": (
-                                        m_raw.__code__,
-                                        m_raw.__defaults__,
-                                        m_raw.__kwdefaults__,
-                                    ),
-                                    "line": ln,
-                                    "op": op,
-                                    "orig_src": orig_s,
-                                    "mut_src": mut_s,
-                                }
+                                _mut_entry(
+                                    "fn_inplace",
+                                    (lf.__code__, lf.__defaults__, lf.__kwdefaults__),
+                                    (m_raw.__code__, m_raw.__defaults__, m_raw.__kwdefaults__),
+                                    ln,
+                                    op,
+                                    orig_s,
+                                    mut_s,
+                                    fn=lf,
+                                )
                             )
                         else:
                             lm.append(
-                                {
-                                    "kind": "attr",
-                                    "owner": owner,
-                                    "attr": fn,
-                                    "orig": owner.__dict__.get(fn, _MISSING),
-                                    "mut": m_raw,
-                                    "line": ln,
-                                    "op": op,
-                                    "orig_src": orig_s,
-                                    "mut_src": mut_s,
-                                }
+                                _mut_entry(
+                                    "attr",
+                                    owner.__dict__.get(fn, _MISSING),
+                                    m_raw,
+                                    ln,
+                                    op,
+                                    orig_s,
+                                    mut_s,
+                                    owner=owner,
+                                    attr=fn,
+                                )
                             )
 
             self._compile_cache[key] = {"swaps_a": la, "patches_b": lb, "mutants": lm}
             swaps_a.extend(la)
             patches_b.extend(lb)
-            mutants.extend(lm)
+            patch_mut_candidates.append(
+                (bool(ps.get("has_modified_existing", True)), rel_src, list(lm))
+            )
+        mutants = _ks.select_round_robin_mutants(patch_mut_candidates, eff_max_mutants)
         t_compile = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
@@ -909,38 +790,34 @@ class HotPytestSession:
                 "new_outcomes": new_outcomes,
                 "old_outcomes": {},
                 "compile_cache_hits": cache_hits,
-                "timings_ms": {
-                    "collect": round(t_collect, 2),
-                    "compile": round(t_compile, 2),
-                    "new_run": round(t_new, 2),
-                    "old_run": 0.0,
-                    "mut_run": 0.0,
-                    "total": round((time.perf_counter() - t_start) * 1000.0, 2),
-                },
+                "timings_ms": _timings(t_collect, t_compile, t_new, 0.0, 0.0, t_start),
             }
 
         old_outcomes: dict[str, dict[str, Any]] = {}
         old_failed = False
-        old_exc: str | None = None
-        old_msg = ""
-        old_phase: str | None = None
         t_old = 0.0
         old_catch_valid = False
         old_invalid_reason = ""
         if check_head:
             t0 = time.perf_counter()
             undo_b: list[tuple[Any, ...]] = []
+            old_failures: list[dict[str, str]] = []
             try:
                 for live_fn, _orig_c, old_c in swaps_a:
                     live_fn.__code__ = old_c
                 for mod, abs_src, tb_items, old_imps, pre_old in patches_b:
                     undo_b.extend(_apply_tier_b(mod, tb_items, pre_old, abs_src, old_imps))
-                self._run_items(items, short_circuit=True, record_tb=False)
+                self._run_items(
+                    items,
+                    short_circuit=True,
+                    record_tb=False,
+                    fake_fail_pred=lambda exc, msg: _ks.is_absent_symbol_or_sig_error(
+                        exc, msg, added_syms, added_params, added_mods
+                    )[0],
+                )
                 old_outcomes = copy.deepcopy(self.plugin.outcomes)
                 old_failed = self.plugin.phase_failed
-                old_exc = self.plugin.first_fail_exc
-                old_msg = self.plugin.first_fail_msg
-                old_phase = self.plugin.first_fail_phase
+                old_failures = list(self.plugin.failures)
             finally:
                 for live_fn, orig_c, _old_c in reversed(swaps_a):
                     live_fn.__code__ = orig_c
@@ -948,16 +825,9 @@ class HotPytestSession:
             t_old = (time.perf_counter() - t0) * 1000.0
 
             if old_failed:
-                if old_phase != "call":
-                    old_invalid_reason = f"NON_CALL_PHASE_FAIL:{old_phase}:{old_exc}"
-                else:
-                    is_fake, fake_reason = _is_absent_symbol_or_sig_error(
-                        old_exc, old_msg, added_syms, added_params, added_mods
-                    )
-                    if is_fake:
-                        old_invalid_reason = f"SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:{fake_reason}"
-                    else:
-                        old_catch_valid = True
+                old_catch_valid, old_invalid_reason = _ks.evaluate_old_failures(
+                    old_failures, added_syms, added_params, added_mods
+                )
 
         t0 = time.perf_counter()
         killed = 0
@@ -1014,39 +884,19 @@ class HotPytestSession:
         t_mut = (time.perf_counter() - t0) * 1000.0
         total_mut = len(mutants)
 
-        if not has_assert:
-            verdict = "WEAK_ORACLE"
-            reason = f"NO_ASSERTION:{assert_map}"
-        elif not check_head:
-            if total_mut == 0:
-                verdict = "WARN"
-                reason = "PURE_MUTATION_NO_APPLICABLE_MUTANTS"
-            elif killed == total_mut:
-                verdict = "PASS"
-                reason = "PURE_MUTATION_KILLED"
-            else:
-                verdict = "WEAK_ORACLE"
-                reason = f"SURVIVED_MUTANTS:{total_mut - killed}/{total_mut}"
-        elif refactor:
-            verdict = "PASS" if not old_failed else "FAIL"
-            reason = "REFACTOR_EQUIVALENT" if not old_failed else "REFACTOR_BEHAVIOR_CHANGED"
-        elif old_catch_valid:
-            if killed < total_mut:
-                verdict = "WARN"
-                reason = f"CAUGHT_HEAD_DIFF_BUT_{total_mut - killed}_BOUNDARY_SURVIVED"
-            else:
-                verdict = "PASS"
-                reason = "CAUGHT_HEAD_DIFF"
-        elif old_invalid_reason:
-            if total_mut > 0 and killed == total_mut:
-                verdict = "PASS"
-                reason = f"NEW_SYMBOL_MUTANTS_KILLED ({old_invalid_reason})"
-            else:
-                verdict = "WEAK_ORACLE"
-                reason = old_invalid_reason
-        else:
-            verdict = "WEAK_ORACLE"
-            reason = "NEW=PASS & OLD=PASS on HEAD counterfactual diff"
+        verdict, reason = _ks.resolve_verdict(
+            has_assert=has_assert,
+            assert_map=assert_map,
+            check_head=check_head,
+            refactor=refactor,
+            old_failed=old_failed,
+            old_catch_valid=old_catch_valid,
+            head_collection_masked=False,
+            old_invalid_reason=old_invalid_reason,
+            killed=killed,
+            total_mut=total_mut,
+            warn_on_survived=True,
+        )
 
         return {
             "verdict": verdict,
@@ -1061,14 +911,7 @@ class HotPytestSession:
             "new_outcomes": new_outcomes,
             "old_outcomes": old_outcomes,
             "compile_cache_hits": cache_hits,
-            "timings_ms": {
-                "collect": round(t_collect, 2),
-                "compile": round(t_compile, 2),
-                "new_run": round(t_new, 2),
-                "old_run": round(t_old, 2),
-                "mut_run": round(t_mut, 2),
-                "total": round((time.perf_counter() - t_start) * 1000.0, 2),
-            },
+            "timings_ms": _timings(t_collect, t_compile, t_new, t_old, t_mut, t_start),
         }
 
 
@@ -1082,6 +925,19 @@ def _run_cold_once(init: dict[str, Any], real_out: Any) -> None:
     test_files = _nodeid_test_files(test_file, nodeids)
     short_circuit = bool(init.get("short_circuit", False))
     record_tb = bool(init.get("record_tb", False))
+    ignore_fake = bool(init.get("ignore_fake_short_circuit", False))
+    added_syms = {str(s) for s in (init.get("added_symbols") or ())}
+    added_params = {str(p) for p in (init.get("added_params") or ())}
+    added_mods = {str(m) for m in (init.get("added_modules") or ())}
+    fake_pred = (
+        (
+            lambda exc, msg: _ks.is_absent_symbol_or_sig_error(
+                exc, msg, added_syms, added_params, added_mods
+            )[0]
+        )
+        if ignore_fake
+        else None
+    )
 
     sess = HotPytestSession(
         cwd=cwd,
@@ -1093,18 +949,14 @@ def _run_cold_once(init: dict[str, Any], real_out: Any) -> None:
     t0 = time.perf_counter()
     items = sess._collect(test_files, nodeids)
     t_collect = (time.perf_counter() - t0) * 1000.0
-    if not items or sess.plugin.collection_errors:
-        ce = sess.plugin.first_collect_error or {}
+    pl = sess.plugin
+    if not items or pl.collection_errors:
         res: dict[str, Any] = {
+            **sess._build_collection_error_result(t_collect, t_start),
             "ok": True,
-            "collection_errors": sess.plugin.collection_errors,
+            "collection_errors": pl.collection_errors,
             "phase_failed": True,
-            "nodeid": ce.get("nodeid", ""),
-            "loc": ce.get("loc", ""),
             "stmt": "",
-            "exc": ce.get("exc", "CollectionError"),
-            "msg": ce.get("msg", "collection failed"),
-            "tb": ce.get("tb", ""),
             "phase": "collect",
             "outcomes": {},
             "timings_ms": {
@@ -1115,20 +967,23 @@ def _run_cold_once(init: dict[str, Any], real_out: Any) -> None:
         }
     else:
         t0 = time.perf_counter()
-        sess._run_items(items, short_circuit=short_circuit, record_tb=record_tb)
+        sess._run_items(
+            items, short_circuit=short_circuit, record_tb=record_tb, fake_fail_pred=fake_pred
+        )
         t_run = (time.perf_counter() - t0) * 1000.0
         res = {
             "ok": True,
             "collection_errors": [],
-            "phase_failed": sess.plugin.phase_failed,
-            "nodeid": sess.plugin.first_fail_node or "",
-            "loc": sess.plugin.first_fail_loc,
-            "stmt": sess.plugin.first_fail_stmt,
-            "exc": sess.plugin.first_fail_exc or "",
-            "msg": sess.plugin.first_fail_msg,
-            "tb": sess.plugin.first_fail_tb,
-            "phase": sess.plugin.first_fail_phase or "",
-            "outcomes": copy.deepcopy(sess.plugin.outcomes),
+            "phase_failed": pl.phase_failed,
+            "nodeid": pl.first_fail_node or "",
+            "loc": pl.first_fail_loc,
+            "stmt": pl.first_fail_stmt,
+            "exc": pl.first_fail_exc or "",
+            "msg": pl.first_fail_msg,
+            "tb": pl.first_fail_tb,
+            "phase": pl.first_fail_phase or "",
+            "failures": list(pl.failures),
+            "outcomes": copy.deepcopy(pl.outcomes),
             "timings_ms": {
                 "collect": round(t_collect, 2),
                 "run": round(t_run, 2),
@@ -1165,17 +1020,11 @@ def _main() -> None:
         return
 
     sess: HotPytestSession | None = None
-    if init.get("mode") == "standby":
+    is_standby = init.get("mode") == "standby"
+    if is_standby:
         nd = str(init.get("neutral_dir") or ".")
         os.makedirs(nd, exist_ok=True)
         os.chdir(nd)
-        boot_ms = (time.perf_counter() - t0) * 1000.0
-        real_out.write(
-            json.dumps(
-                {"ready": True, "pid": os.getpid(), "boot_ms": round(boot_ms, 2), "bound": False}
-            )
-            + "\n"
-        )
     else:
         sess = HotPytestSession(
             cwd=str(init["cwd"]),
@@ -1183,13 +1032,11 @@ def _main() -> None:
             preload_src=list(init.get("preload_src") or ()),
             preload_tests=list(init.get("preload_tests") or ()),
         )
-        boot_ms = (time.perf_counter() - t0) * 1000.0
-        real_out.write(
-            json.dumps(
-                {"ready": True, "pid": os.getpid(), "boot_ms": round(boot_ms, 2), "bound": True}
-            )
-            + "\n"
-        )
+    boot_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    real_out.write(
+        json.dumps({"ready": True, "pid": os.getpid(), "boot_ms": boot_ms, "bound": not is_standby})
+        + "\n"
+    )
     real_out.flush()
 
     while True:

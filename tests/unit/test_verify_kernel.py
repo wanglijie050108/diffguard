@@ -597,3 +597,198 @@ def test_tier_c_flat_layout_shadow_meta_path_finder(tmp_path: Path) -> None:
         assert res["verdict"] == "PASS"
     finally:
         pool.close()
+
+
+def test_purely_additive_with_import_and_dunder_all_passes(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    mod = repo / "pkg" / "helpers.py"
+    mod.write_text(
+        '__all__ = ["base_fn"]\n\ndef base_fn(x: int) -> int:\n    return x\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    mod.write_text(
+        "import os\n\n"
+        '__all__ = ["base_fn", "new_helper"]\n\n'
+        "def base_fn(x: int) -> int:\n    return x\n\n"
+        "def new_helper(x: int) -> int:\n"
+        "    if x >= 5:\n"
+        "        return x + len(os.sep)\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_helpers.py").write_text(
+        "from pkg.helpers import new_helper\n\n"
+        "def test_new_helper() -> None:\n"
+        "    assert new_helper(5) == 6\n"
+        "    assert new_helper(4) == 0\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral")
+    try:
+        analysis = analyze_repo_diff(repo)
+        assert analysis.diff_kind == "PURELY_ADDITIVE"
+        res = pool.verify(analysis)
+        assert res["verdict"] == "PASS"
+        assert "NEW_SYMBOL_MUTANTS_KILLED" in res["reason"]
+    finally:
+        pool.close()
+
+
+def test_mixed_diff_collection_masking_and_round_robin_mutants(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    utils = repo / "pkg" / "utils.py"
+    core = repo / "pkg" / "core.py"
+    utils.write_text("def noop() -> int:\n    return 0\n", encoding="utf-8")
+    core.write_text(
+        "from functools import lru_cache\n\n"
+        "@lru_cache(maxsize=4)\n"
+        "def use_rich(flag: str) -> bool:\n"
+        "    if flag == '1':\n"
+        "        return True\n"
+        "    return False\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    # Add new helper in utils.py + modify pre-existing use_rich in core.py (mirrors typer_1edb5992)
+    utils.write_text(
+        "def noop() -> int:\n    return 0\n\n"
+        "def parse_boolean_env_var(val: str) -> bool:\n"
+        "    if val == 'yes':\n"
+        "        return True\n"
+        "    if val == 'on':\n"
+        "        return True\n"
+        "    if val == 'true':\n"
+        "        return True\n"
+        "    return False\n",
+        encoding="utf-8",
+    )
+    core.write_text(
+        "from functools import lru_cache\n\n"
+        "@lru_cache(maxsize=4)\n"
+        "def use_rich(flag: str) -> bool:\n"
+        "    if flag == '0':\n"
+        "        return False\n"
+        "    return True\n",
+        encoding="utf-8",
+    )
+    tf = repo / "tests" / "test_mixed.py"
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral")
+    try:
+        # Test A: top-level import of added symbol masks sibling core.py test on HEAD
+        tf.write_text(
+            "from pkg.core import use_rich\n"
+            "from pkg.utils import parse_boolean_env_var\n\n"
+            "def test_parse() -> None:\n"
+            "    assert parse_boolean_env_var('yes') is True\n"
+            "    assert parse_boolean_env_var('no') is False\n\n"
+            "def test_rich() -> None:\n"
+            "    assert use_rich('0') is False\n"
+            "    assert use_rich('x') is True\n",
+            encoding="utf-8",
+        )
+        analysis = analyze_repo_diff(repo)
+        assert analysis.diff_kind == "MIXED"
+        r_masked = pool.verify(analysis, max_mutants=3)
+        assert r_masked["verdict"] == "WEAK_ORACLE"
+        assert "HEAD_COLLECTION_MASKED" in r_masked["reason"]
+        assert "parse_boolean_env_var" in r_masked["reason"]
+        assert any(m["file"] == "pkg/core.py" for m in r_masked["mutants"])
+
+        # Test B: move import inside helper test body (listed BEFORE sibling test!)
+        tf.write_text(
+            "from pkg.core import use_rich\n\n"
+            "def test_parse() -> None:\n"
+            "    from pkg.utils import parse_boolean_env_var\n"
+            "    assert parse_boolean_env_var('yes') is True\n"
+            "    assert parse_boolean_env_var('no') is False\n\n"
+            "def test_rich() -> None:\n"
+            "    assert use_rich('0') is False\n"
+            "    assert use_rich('x') is True\n",
+            encoding="utf-8",
+        )
+        r_ok = pool.verify(analyze_repo_diff(repo), max_mutants=3)
+        assert r_ok["verdict"] == "PASS"
+        assert r_ok["reason"] == "CAUGHT_HEAD_DIFF"
+    finally:
+        pool.close()
+
+
+def test_hot_worker_non_short_circuiting_fake_fail(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    mod = repo / "pkg" / "hotx.py"
+    mod.write_text("def existing(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    mod.write_text(
+        "def existing(x: int) -> int:\n    return x + 2\n\n"
+        "def added_fn(x: int) -> int:\n    return x * 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_hotx.py").write_text(
+        "from pkg.hotx import added_fn, existing\n\n"
+        "def test_1_added() -> None:\n    assert added_fn(2) == 6\n\n"
+        "def test_2_existing() -> None:\n    assert existing(1) == 3\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral")
+    try:
+        analysis = analyze_repo_diff(repo)
+        assert analysis.tier == "B"
+        res = pool.verify(analysis)
+        assert res["old_catch_valid"] is True
+        assert res["verdict"] == "PASS"
+        assert res["reason"] == "CAUGHT_HEAD_DIFF"
+    finally:
+        pool.close()
+
+
+def test_daemon_pool_idle_ttl_reap_rewarm_and_inflight_guard(tmp_path: Path) -> None:
+    import threading
+
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "ttl.py").write_text("def f(x: int) -> int:\n    return x\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "pkg" / "ttl.py").write_text(
+        "def f(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_ttl.py").write_text(
+        "import time\nfrom pkg.ttl import f\n\n"
+        "def test_slow() -> None:\n    time.sleep(0.45)\n    assert f(1) == 2\n",
+        encoding="utf-8",
+    )
+
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=0.3)
+    try:
+        # In-flight verify longer than 0.3s must NOT be reaped prematurely
+        r1 = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        assert r1["verdict"] == "PASS"
+        assert pool._active is not None
+        act_proc = pool._active.proc
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if pool._active is None and pool._standby is None and act_proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert pool._active is None
+        assert pool._standby is None
+        assert act_proc.poll() is not None
+
+        # Next verify lazily re-warms cleanly
+        (repo / "tests" / "test_ttl.py").write_text(
+            "from pkg.ttl import f\n\ndef test_fast() -> None:\n    assert f(1) == 2\n",
+            encoding="utf-8",
+        )
+        r2 = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        assert r2["verdict"] == "PASS"
+    finally:
+        pool.close()
+    time.sleep(0.1)
+    leaked = [t.name for t in threading.enumerate() if t.name == "dg-v3-standby" and t.is_alive()]
+    assert not leaked, f"Leaked standby threads: {leaked}"

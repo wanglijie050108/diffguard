@@ -98,7 +98,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     analysis = analyze_repo_diff(repo, base_ref=str(args.base), staged=bool(args.staged))
     py_exe = resolve_target_python(repo, str(args.target_python))
-    pool = DaemonPool(py_exe)
+    pool = DaemonPool(py_exe, idle_timeout_sec=None)
     try:
         res = pool.verify(
             analysis,

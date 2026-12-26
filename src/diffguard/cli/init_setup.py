@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -48,10 +49,13 @@ def _upsert_mcp_json(target_path: Path, command: str, args: list[str]) -> None:
     if target_path.is_file():
         try:
             loaded = json.loads(target_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, json.JSONDecodeError):
-            existing = {}
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Refusing to overwrite malformed JSON in {target_path}: {exc}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Refusing to overwrite non-object JSON in {target_path}")
+        existing = loaded
 
     servers = existing.get("mcpServers")
     if not isinstance(servers, dict):
@@ -84,10 +88,19 @@ def _ensure_gitignore_entry(repo_root: Path) -> bool:
 
 
 def _install_pre_push_hook(repo_root: Path) -> Path | None:
-    git_dir = repo_root / ".git"
-    if not git_dir.is_dir():
+    proc = subprocess.run(
+        ["git", "rev-parse", "--git-path", "hooks"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
         return None
-    hooks_dir = git_dir / "hooks"
+    raw_hooks = Path(proc.stdout.strip())
+    hooks_dir = raw_hooks if raw_hooks.is_absolute() else (repo_root / raw_hooks)
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hook_path = hooks_dir / "pre-push"
 

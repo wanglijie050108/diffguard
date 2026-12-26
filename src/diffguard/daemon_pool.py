@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import ast
-import copy
 import json
 import os
 import queue
-import re
 import shutil
 import subprocess
 import tempfile
@@ -16,17 +14,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from diffguard import _kernel_shared as _ks
 from diffguard.diff_ast import FilePatchPlan, RepoDiffAnalysis
 from diffguard.repair_context import build_repair_context
 from diffguard.utils import detect_repo_src_dir, kill_process_tree
 
 _WORKER_SCRIPT = str(Path(__file__).resolve().with_name("hot_worker.py"))
-_MOD_ERR_RE = re.compile(r"No module named '([^']+)'")
-_IMP_ERR_RE = re.compile(r"cannot import name '([^']+)'")
-_ATTR_ERR_RE = re.compile(r"has no attribute '([^']+)'")
-_NAME_ERR_RE = re.compile(r"name '([^']+)' is not defined")
-_KW_ERR_RE = re.compile(r"unexpected keyword argument '([^']+)'")
-_POS_ERR_RE = re.compile(r"(takes .+ positional argument|missing \d+ required)")
 
 
 def _spawn_popen_kwargs(cwd: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -79,42 +72,35 @@ def _read_json_with_watchdog(
 
 
 def _git_ls_tree_exists(repo_path: Path, ref: str, repo_rel: str) -> bool:
-    proc = subprocess.run(
+    p = subprocess.run(
         ["git", "ls-tree", ref, "--", repo_rel],
         cwd=str(repo_path),
         capture_output=True,
         text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=15,
     )
-    return proc.returncode == 0 and bool(proc.stdout.strip())
-
-
-def _is_src_layout(repo_path: Path) -> bool:
-    src_dir = repo_path / "src"
-    return src_dir.is_dir() and not (src_dir / "__init__.py").is_file()
+    return p.returncode == 0 and bool(p.stdout.strip())
 
 
 def _map_import_rel(repo_path: Path, src_file: str) -> tuple[Path, str, str]:
-    """Return `(import_root, rel_under_import_root, top_pkg_repo_rel)`."""
     norm = src_file.replace("\\", "/")
-    if _is_src_layout(repo_path) and norm.startswith("src/"):
+    src_dir = repo_path / "src"
+    if src_dir.is_dir() and not (src_dir / "__init__.py").is_file() and norm.startswith("src/"):
         rel_mod = norm[4:]
-        top_pkg = rel_mod.split("/", 1)[0]
-        return repo_path / "src", rel_mod, f"src/{top_pkg}"
-    top_pkg = norm.split("/", 1)[0]
-    return repo_path, norm, top_pkg
+        return src_dir, rel_mod, f"src/{rel_mod.split('/', 1)[0]}"
+    return repo_path, norm, norm.split("/", 1)[0]
 
 
 def _copy_pkg_tree(src_pkg: Path, dst_pkg: Path) -> None:
-    if dst_pkg.exists():
-        return
-
-    def _ignore(_dir: str, entries: list[str]) -> set[str]:
-        return {e for e in entries if e == "__pycache__" or e.endswith((".pyc", ".pyo"))}
-
-    shutil.copytree(src_pkg, dst_pkg, ignore=_ignore, dirs_exist_ok=True)
+    if not dst_pkg.exists():
+        shutil.copytree(
+            src_pkg,
+            dst_pkg,
+            dirs_exist_ok=True,
+            ignore=lambda _d, es: {
+                e for e in es if e == "__pycache__" or e.endswith((".pyc", ".pyo"))
+            },
+        )
 
 
 def _build_old_shadow_dir(
@@ -138,22 +124,17 @@ def _build_old_shadow_dir(
             src_pkg_dir = import_root / top_pkg
             if src_pkg_dir.is_dir():
                 _copy_pkg_tree(src_pkg_dir, shadow_dir / top_pkg)
-            target = shadow_dir / rel_mod
-            if patch.old_exists:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(patch.old_src, encoding="utf-8")
-            elif target.exists():
-                target.unlink()
-        else:
-            target = shadow_dir / rel_mod
-            if patch.old_exists:
-                target.write_text(patch.old_src, encoding="utf-8")
-            else:
-                stem = Path(rel_mod).stem
-                target.write_text(
-                    f"raise ModuleNotFoundError(\"No module named '{stem}'\")\n",
-                    encoding="utf-8",
-                )
+        target = shadow_dir / rel_mod
+        if patch.old_exists:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(patch.old_src, encoding="utf-8")
+        elif "/" in rel_mod and target.exists():
+            target.unlink()
+        elif "/" not in rel_mod:
+            stem = Path(rel_mod).stem
+            target.write_text(
+                f"raise ModuleNotFoundError(\"No module named '{stem}'\")\n", encoding="utf-8"
+            )
 
 
 def _build_mutant_shadow_dir(
@@ -187,74 +168,10 @@ def _check_tests_have_assertions(
         if tf_nid not in cache:
             p = repo_path / tf_nid
             cache[tf_nid] = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
-        cnt = 0
-        ok = False
-        try:
-            tree = ast.parse(cache[tf_nid])
-        except SyntaxError:
-            ok = True
-        else:
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and node.name == fn_name
-                ):
-                    for sub in ast.walk(node):
-                        if isinstance(sub, ast.Assert):
-                            cnt += 1
-                        elif isinstance(sub, ast.Call):
-                            fn = sub.func
-                            name = (
-                                fn.id
-                                if isinstance(fn, ast.Name)
-                                else (fn.attr if isinstance(fn, ast.Attribute) else "")
-                            )
-                            if name in ("raises", "warns", "fail") or name.startswith("assert"):
-                                cnt += 1
-                    ok = cnt > 0
-                    break
+        ok, cnt = _ks.test_has_assertion(cache[tf_nid], fn_name)
         assert_map[key] = cnt
-        if ok:
-            has_assert = True
+        has_assert |= ok
     return has_assert, assert_map
-
-
-def _is_absent_symbol_or_sig_error(
-    exc_type: str,
-    exc_msg: str,
-    added_symbols: set[str],
-    added_params: set[str],
-    added_modules: set[str],
-) -> tuple[bool, str]:
-    if not exc_type:
-        return False, ""
-    if exc_type == "ModuleNotFoundError" and added_modules:
-        m = _MOD_ERR_RE.search(exc_msg)
-        if m:
-            mod_name = m.group(1)
-            leaf = mod_name.rsplit(".", 1)[-1]
-            top = mod_name.split(".", 1)[0]
-            if mod_name in added_modules or leaf in added_modules or top in added_modules:
-                return True, f"ModuleNotFoundError missing added module `{mod_name}` on HEAD"
-    if exc_type == "ImportError":
-        m = _IMP_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_symbols:
-            return True, f"ImportError missing added symbol `{m.group(1)}` on HEAD"
-    if exc_type == "AttributeError":
-        m = _ATTR_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_symbols:
-            return True, f"AttributeError missing added symbol `{m.group(1)}` on HEAD"
-    if exc_type == "NameError":
-        m = _NAME_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_symbols:
-            return True, f"NameError missing added symbol `{m.group(1)}` on HEAD"
-    if exc_type == "TypeError":
-        m = _KW_ERR_RE.search(exc_msg)
-        if m and m.group(1) in added_params:
-            return True, f"TypeError unexpected added kwarg `{m.group(1)}` on HEAD"
-        if _POS_ERR_RE.search(exc_msg) and added_params:
-            return True, f"TypeError signature mismatch on HEAD: {exc_msg[:80]}"
-    return False, ""
 
 
 def _generate_whole_module_tier1_mutants(
@@ -269,100 +186,21 @@ def _generate_whole_module_tier1_mutants(
         return []
     target_lines = set(patch.changed_lines) or set(range(1, len(patch.new_src.splitlines()) + 1))
     target_funcs = {(t.get("cls"), str(t["name"])) for t in patch.mutant_targets if t.get("name")}
-    out: list[tuple[str, int, str, str, str]] = []
-
-    def _follow(root: ast.AST, path: list[tuple[str, int | None]]) -> Any:
-        cur: Any = root
-        for fn, idx in path:
-            cur = getattr(cur, fn)
-            if idx is not None:
-                cur = cur[idx]
-        return cur
-
-    def _add(mt: ast.AST, ln: int, op: str, orig_s: str, mut_s: str) -> None:
-        if len(out) < max_mutants:
-            out.append((ast.unparse(mt), ln, op, orig_s, mut_s))
-
-    def _walk(n: ast.AST, path: list[tuple[str, int | None]]) -> None:
-        if len(out) >= max_mutants:
-            return
-        ln = getattr(n, "lineno", None)
-        if isinstance(ln, int) and ln in target_lines:
-            if isinstance(n, ast.Compare) and len(n.ops) == 1:
-                op = n.ops[0]
-                swap_map: list[tuple[type[ast.cmpop], ast.cmpop, str]] = [
-                    (ast.Gt, ast.GtE(), "GtToGtE"),
-                    (ast.GtE, ast.Gt(), "GtEToGt"),
-                    (ast.Lt, ast.LtE(), "LtToLtE"),
-                    (ast.LtE, ast.Lt(), "LtEToLt"),
-                    (ast.Eq, ast.NotEq(), "EqToNotEq"),
-                    (ast.NotEq, ast.Eq(), "NotEqToEq"),
-                    (ast.IsNot, ast.Is(), "IsNotToIs"),
-                    (ast.Is, ast.IsNot(), "IsToIsNot"),
-                ]
-                for cls_t, repl_op, tag in swap_map:
-                    if isinstance(op, cls_t):
-                        mt = copy.deepcopy(tree)
-                        tgt = _follow(mt, path)
-                        orig_s = ast.unparse(n)
-                        tgt.ops[0] = repl_op
-                        _add(mt, ln, f"Compare_{tag}", orig_s, ast.unparse(tgt))
-                        break
-            elif isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
-                mt = copy.deepcopy(tree)
-                tgt = _follow(mt, path)
-                tgt.op = ast.Or() if isinstance(n.op, ast.And) else ast.And()
-                tag = "AndToOr" if isinstance(n.op, ast.And) else "OrToAnd"
-                _add(mt, ln, f"BoolOp_{tag}", ast.unparse(n), ast.unparse(tgt))
-            elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
-                mt = copy.deepcopy(tree)
-                parent = _follow(mt, path[:-1])
-                fn_k, idx = path[-1]
-                repl = copy.deepcopy(n.operand)
-                if idx is None:
-                    setattr(parent, fn_k, repl)
-                else:
-                    getattr(parent, fn_k)[idx] = repl
-                _add(mt, ln, "UnaryNotDrop", ast.unparse(n), ast.unparse(repl))
-            elif (
-                isinstance(n, ast.Return)
-                and n.value is not None
-                and not (isinstance(n.value, ast.Constant) and n.value.value is None)
-            ):
-                mt = copy.deepcopy(tree)
-                tgt = _follow(mt, path)
-                tgt.value = ast.Constant(value=None)
-                _add(mt, ln, "ReturnNone", ast.unparse(n), ast.unparse(tgt))
-            elif isinstance(n, ast.If):
-                mt = copy.deepcopy(tree)
-                tgt = _follow(mt, path)
-                orig_s = ast.unparse(n.test)
-                tgt.test = ast.Constant(value=True)
-                _add(mt, ln, "BranchToTrue", orig_s, "True")
-
-        for field_name, val in ast.iter_fields(n):
-            if isinstance(val, list):
-                for i, item in enumerate(val):
-                    if isinstance(item, ast.AST):
-                        _walk(item, [*path, (field_name, i)])
-            elif isinstance(val, ast.AST):
-                _walk(val, [*path, (field_name, None)])
-
+    start_nodes: list[tuple[ast.AST, list[tuple[str, int | None]]]] | None = None
     if target_funcs:
+        start_nodes = []
         for i, stmt in enumerate(tree.body):
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if (None, stmt.name) in target_funcs:
-                    _walk(stmt, [("body", i)])
+                    start_nodes.append((stmt, [("body", i)]))
             elif isinstance(stmt, ast.ClassDef):
                 for j, sub in enumerate(stmt.body):
                     if (
                         isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
                         and (stmt.name, sub.name) in target_funcs
                     ):
-                        _walk(sub, [("body", i), ("body", j)])
-    else:
-        _walk(tree, [])
-    return out
+                        start_nodes.append((sub, [("body", i), ("body", j)]))
+    return _ks.generate_ast_tier1_mutants(tree, target_lines, max_mutants, start_nodes)
 
 
 class _WorkerProc:
@@ -409,9 +247,13 @@ class _WorkerProc:
                 assert self.proc.stdin is not None
                 self.proc.stdin.write('{"cmd":"exit"}\n')
                 self.proc.stdin.flush()
-                self.proc.wait(timeout=1.5)
+                self.proc.wait(timeout=0.5)
             except Exception:
                 kill_process_tree(self.proc)
+                try:
+                    self.proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
         for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             if stream is not None:
                 try:
@@ -423,28 +265,80 @@ class _WorkerProc:
 class DaemonPool:
     """Maintains 1 active bound worker + 1 neutral blank standby worker + Tier C cold path."""
 
-    def __init__(self, python_exe: str, neutral_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        python_exe: str,
+        neutral_dir: Path | None = None,
+        *,
+        idle_timeout_sec: float | None = 600.0,
+    ) -> None:
         self.python_exe = python_exe
         self.neutral_dir = neutral_dir or Path(tempfile.gettempdir()) / "dg_v3_neutral"
         self.neutral_dir.mkdir(parents=True, exist_ok=True)
+        self._idle_timeout_sec = (
+            float(idle_timeout_sec)
+            if (idle_timeout_sec is not None and idle_timeout_sec > 0)
+            else None
+        )
         self._lock = threading.Lock()
         self._active: _WorkerProc | None = None
         self._standby: _WorkerProc | None = None
         self._standby_thread: threading.Thread | None = None
+        self._in_flight = 0
+        self._last_activity = time.monotonic()
+        self._idle_timer: threading.Timer | None = None
+        self._generation = 0
         self._closed = False
         self._spawn_standby_async()
+        with self._lock:
+            self._arm_idle_timer_locked()
+
+    def _arm_idle_timer_locked(self, delay: float | None = None) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        if self._closed or self._idle_timeout_sec is None or self._in_flight > 0:
+            return
+        wait_s = self._idle_timeout_sec if delay is None else max(0.01, delay)
+        t = threading.Timer(wait_s, self._reap_if_idle)
+        t.daemon = True
+        self._idle_timer = t
+        t.start()
+
+    def _reap_if_idle(self) -> None:
+        with self._lock:
+            if self._closed or self._in_flight > 0 or self._idle_timeout_sec is None:
+                return
+            elapsed = time.monotonic() - self._last_activity
+            if elapsed < self._idle_timeout_sec:
+                self._arm_idle_timer_locked(self._idle_timeout_sec - elapsed)
+                return
+            self._generation += 1
+            self._idle_timer = None
+            to_kill = [w for w in (self._active, self._standby) if w is not None]
+            self._active = self._standby = None
+        for w in to_kill:
+            w.close()
 
     def _spawn_standby_async(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            gen = self._generation
+
         def _run() -> None:
             try:
                 w = _WorkerProc(self.python_exe, self.neutral_dir)
             except Exception:
                 return
+            should_close = False
             with self._lock:
-                if self._closed or self._standby is not None:
-                    w.close()
-                    return
-                self._standby = w
+                if self._closed or self._standby is not None or gen != self._generation:
+                    should_close = True
+                else:
+                    self._standby = w
+            if should_close:
+                w.close()
 
         th = threading.Thread(target=_run, daemon=True, name="dg-v3-standby")
         self._standby_thread = th
@@ -466,11 +360,11 @@ class DaemonPool:
         return w
 
     def _attach_repair_context(self, analysis: RepoDiffAnalysis, res: dict[str, Any]) -> None:
-        if res.get("verdict") != "FAIL":
+        if res.get("verdict") != "FAIL" or res.get("reason") not in (
+            "BASELINE_FAILED",
+            "COLLECTION_ERROR",
+        ):
             return
-        if res.get("reason") not in ("BASELINE_FAILED", "COLLECTION_ERROR"):
-            return
-        src_dir = detect_repo_src_dir(analysis.repo_path)
         repair = build_repair_context(
             analysis.repo_path,
             changed_src_files=analysis.changed_src_files,
@@ -480,7 +374,7 @@ class DaemonPool:
             msg=str(res.get("msg") or ""),
             tb=str(res.get("tb") or ""),
             stmt=str(res.get("stmt") or ""),
-            src_dir=src_dir,
+            src_dir=detect_repo_src_dir(analysis.repo_path),
         )
         if repair:
             res["repair_context"] = repair
@@ -496,6 +390,10 @@ class DaemonPool:
         short_circuit: bool,
         record_tb: bool,
         timeout_sec: float,
+        added_symbols: list[str] | None = None,
+        added_params: list[str] | None = None,
+        added_modules: list[str] | None = None,
+        ignore_fake_short_circuit: bool = False,
     ) -> tuple[dict[str, Any] | None, bool]:
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -507,7 +405,7 @@ class DaemonPool:
             [self.python_exe, "-u", _WORKER_SCRIPT],
             **_spawn_popen_kwargs(cwd, env),
         )
-        init_payload = {
+        init_payload: dict[str, Any] = {
             "mode": "cold_once",
             "cwd": str(cwd),
             "cache_dir": str(cache_dir),
@@ -516,6 +414,10 @@ class DaemonPool:
             "nodeids": nodeids,
             "short_circuit": short_circuit,
             "record_tb": record_tb,
+            "ignore_fake_short_circuit": ignore_fake_short_circuit,
+            "added_symbols": added_symbols or [],
+            "added_params": added_params or [],
+            "added_modules": added_modules or [],
         }
         try:
             assert proc.stdin is not None
@@ -551,6 +453,15 @@ class DaemonPool:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         scope = f"COLD_ISOLATED({len(eff_nodeids)})"
+
+        def _collect_err(msg: str, verdict: str = "FAIL") -> dict[str, Any]:
+            return {
+                "verdict": verdict,
+                "scope": scope,
+                "reason": msg,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
         tmp_root = Path(tempfile.mkdtemp(prefix="dg_v3_cold_", dir=str(self.neutral_dir)))
         try:
             new_res, new_to = self._run_cold_once(
@@ -564,19 +475,9 @@ class DaemonPool:
                 timeout_sec=timeout_sec,
             )
             if new_to:
-                return {
-                    "verdict": "TIMEOUT",
-                    "scope": scope,
-                    "reason": f"Cold NEW run exceeded {timeout_sec:.2f}s watchdog",
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
+                return _collect_err(f"Cold NEW run exceeded {timeout_sec:.2f}s watchdog", "TIMEOUT")
             if new_res is None or not new_res.get("ok"):
-                return {
-                    "verdict": "FAIL",
-                    "scope": scope,
-                    "reason": str((new_res or {}).get("error", "Cold NEW worker crashed")),
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
+                return _collect_err(str((new_res or {}).get("error", "Cold NEW worker crashed")))
             if new_res.get("collection_errors"):
                 out: dict[str, Any] = {
                     "verdict": "FAIL",
@@ -613,6 +514,7 @@ class DaemonPool:
             old_failed = False
             old_catch_valid = False
             old_invalid_reason = ""
+            head_collection_masked = False
             if check_head:
                 shadow_old = tmp_root / "shadow_old"
                 _build_old_shadow_dir(
@@ -627,21 +529,19 @@ class DaemonPool:
                     short_circuit=True,
                     record_tb=False,
                     timeout_sec=timeout_sec,
+                    added_symbols=analysis.added_symbols,
+                    added_params=analysis.added_params,
+                    added_modules=analysis.added_modules,
+                    ignore_fake_short_circuit=True,
                 )
                 if old_to:
-                    return {
-                        "verdict": "TIMEOUT",
-                        "scope": scope,
-                        "reason": f"Cold OLD run exceeded {timeout_sec:.2f}s watchdog",
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    }
+                    return _collect_err(
+                        f"Cold OLD run exceeded {timeout_sec:.2f}s watchdog", "TIMEOUT"
+                    )
                 if old_raw is None or not old_raw.get("ok"):
-                    return {
-                        "verdict": "FAIL",
-                        "scope": scope,
-                        "reason": str((old_raw or {}).get("error", "Cold OLD worker crashed")),
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    }
+                    return _collect_err(
+                        str((old_raw or {}).get("error", "Cold OLD worker crashed"))
+                    )
                 old_res = old_raw
                 added_syms = set(analysis.added_symbols)
                 added_params = set(analysis.added_params)
@@ -649,7 +549,7 @@ class DaemonPool:
                 old_failed = bool(old_res.get("phase_failed"))
                 if old_res.get("collection_errors"):
                     err_txt = str(old_res.get("msg") or old_res["collection_errors"][0])[:120]
-                    is_fake, fake_reason = _is_absent_symbol_or_sig_error(
+                    is_fake, fake_reason = _ks.is_absent_symbol_or_sig_error(
                         str(old_res.get("exc") or ""),
                         err_txt,
                         added_syms,
@@ -657,25 +557,30 @@ class DaemonPool:
                         added_mods,
                     )
                     old_failed = True
-                    old_invalid_reason = (
-                        f"SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:{fake_reason}"
-                        if is_fake
-                        else f"COLLECTION_ERROR_ON_HEAD:{err_txt}"
-                    )
-                elif old_failed:
-                    old_phase = str(old_res.get("phase") or "")
-                    old_exc = str(old_res.get("exc") or "")
-                    old_msg = str(old_res.get("msg") or "")
-                    if old_phase != "call":
-                        old_invalid_reason = f"NON_CALL_PHASE_FAIL:{old_phase}:{old_exc}"
-                    else:
-                        is_fake, fake_reason = _is_absent_symbol_or_sig_error(
-                            old_exc, old_msg, added_syms, added_params, added_mods
+                    if is_fake and analysis.diff_kind == "MIXED":
+                        head_collection_masked = True
+                        sym_name = _ks.extract_backtick_name(fake_reason)
+                        old_invalid_reason = (
+                            f"HEAD_COLLECTION_MASKED: move import of added symbol(s) ({sym_name}) "
+                            "inside test body so sibling tests run against HEAD"
                         )
-                        if is_fake:
-                            old_invalid_reason = f"SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:{fake_reason}"
-                        else:
-                            old_catch_valid = True
+                    elif is_fake:
+                        old_invalid_reason = f"SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:{fake_reason}"
+                    else:
+                        old_invalid_reason = f"COLLECTION_ERROR_ON_HEAD:{err_txt}"
+                elif old_failed:
+                    failures = list(old_res.get("failures") or ())
+                    if not failures:
+                        failures = [
+                            {
+                                "phase": str(old_res.get("phase") or ""),
+                                "exc": str(old_res.get("exc") or ""),
+                                "msg": str(old_res.get("msg") or ""),
+                            }
+                        ]
+                    old_catch_valid, old_invalid_reason = _ks.evaluate_old_failures(
+                        failures, added_syms, added_params, added_mods
+                    )
 
             has_assert, assert_map = _check_tests_have_assertions(
                 analysis.repo_path, eff_tf, eff_nodeids
@@ -687,75 +592,56 @@ class DaemonPool:
                 not refactor and has_assert and not old_catch_valid and bool(old_invalid_reason)
             )
             if run_mutants:
-                remaining = max_mutants
-                m_idx = 0
+                patch_cands: list[tuple[bool, str, list[tuple[FilePatchPlan, Any]]]] = []
                 for patch in analysis.patches:
-                    if remaining <= 0:
-                        break
-                    for mut_src, ln, op, orig_s, mut_s in _generate_whole_module_tier1_mutants(
-                        patch, remaining
-                    ):
-                        m_idx += 1
-                        mut_shadow = tmp_root / f"shadow_mut_{m_idx}"
-                        _build_mutant_shadow_dir(analysis.repo_path, patch, mut_src, mut_shadow)
-                        m_res, m_to = self._run_cold_once(
-                            cwd=analysis.repo_path,
-                            cache_dir=tmp_root / f"cache_mut_{m_idx}",
-                            test_file=eff_tf,
-                            nodeids=eff_nodeids,
-                            shadow_dirs=[mut_shadow],
-                            short_circuit=True,
-                            record_tb=False,
-                            timeout_sec=timeout_sec,
-                        )
-                        was_k = bool(
-                            m_to
-                            or m_res is None
-                            or not m_res.get("ok")
-                            or m_res.get("phase_failed")
-                        )
-                        killed += int(was_k)
-                        total_mut += 1
-                        remaining -= 1
-                        mut_details.append(
-                            {
-                                "line": ln,
-                                "op": op,
-                                "killed": was_k,
-                                "orig": orig_s,
-                                "mut": mut_s,
-                            }
-                        )
+                    cands = _generate_whole_module_tier1_mutants(patch, max_mutants)
+                    patch_cands.append(
+                        (patch.has_modified_existing, patch.src_file, [(patch, m) for m in cands])
+                    )
+                selected_muts = _ks.select_round_robin_mutants(patch_cands, max_mutants)
+                for m_idx, (patch, (mut_src, ln, op, orig_s, mut_s)) in enumerate(
+                    selected_muts, start=1
+                ):
+                    mut_shadow = tmp_root / f"shadow_mut_{m_idx}"
+                    _build_mutant_shadow_dir(analysis.repo_path, patch, mut_src, mut_shadow)
+                    m_res, m_to = self._run_cold_once(
+                        cwd=analysis.repo_path,
+                        cache_dir=tmp_root / f"cache_mut_{m_idx}",
+                        test_file=eff_tf,
+                        nodeids=eff_nodeids,
+                        shadow_dirs=[mut_shadow],
+                        short_circuit=True,
+                        record_tb=False,
+                        timeout_sec=timeout_sec,
+                    )
+                    was_k = bool(
+                        m_to or m_res is None or not m_res.get("ok") or m_res.get("phase_failed")
+                    )
+                    killed += int(was_k)
+                    total_mut += 1
+                    mut_details.append(
+                        {
+                            "file": patch.src_file,
+                            "line": ln,
+                            "op": op,
+                            "killed": was_k,
+                            "orig": orig_s,
+                            "mut": mut_s,
+                        }
+                    )
 
-            if not has_assert:
-                verdict = "WEAK_ORACLE"
-                reason = f"NO_ASSERTION:{assert_map}"
-            elif not check_head:
-                if total_mut == 0:
-                    verdict = "WARN"
-                    reason = "PURE_MUTATION_NO_APPLICABLE_MUTANTS"
-                elif killed == total_mut:
-                    verdict = "PASS"
-                    reason = "PURE_MUTATION_KILLED"
-                else:
-                    verdict = "WEAK_ORACLE"
-                    reason = f"SURVIVED_MUTANTS:{total_mut - killed}/{total_mut}"
-            elif refactor:
-                verdict = "PASS" if not old_failed else "FAIL"
-                reason = "REFACTOR_EQUIVALENT" if not old_failed else "REFACTOR_BEHAVIOR_CHANGED"
-            elif old_catch_valid:
-                verdict = "PASS"
-                reason = "CAUGHT_HEAD_DIFF"
-            elif old_invalid_reason:
-                if total_mut > 0 and killed == total_mut:
-                    verdict = "PASS"
-                    reason = f"NEW_SYMBOL_MUTANTS_KILLED ({old_invalid_reason})"
-                else:
-                    verdict = "WEAK_ORACLE"
-                    reason = old_invalid_reason
-            else:
-                verdict = "WEAK_ORACLE"
-                reason = "NEW=PASS & OLD=PASS on HEAD counterfactual diff"
+            verdict, reason = _ks.resolve_verdict(
+                has_assert=has_assert,
+                assert_map=assert_map,
+                check_head=check_head,
+                refactor=refactor,
+                old_failed=old_failed,
+                old_catch_valid=old_catch_valid,
+                head_collection_masked=head_collection_masked,
+                old_invalid_reason=old_invalid_reason,
+                killed=killed,
+                total_mut=total_mut,
+            )
 
             return {
                 "verdict": verdict,
@@ -782,6 +668,39 @@ class DaemonPool:
             shutil.rmtree(tmp_root, ignore_errors=True)
 
     def verify(
+        self,
+        analysis: RepoDiffAnalysis,
+        *,
+        test_file: str | None = None,
+        nodeids: list[str] | None = None,
+        max_mutants: int = 3,
+        timeout_sec: float = 5.0,
+        refactor: bool = False,
+        check_head: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._in_flight += 1
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        try:
+            return self._verify_inner(
+                analysis,
+                test_file=test_file,
+                nodeids=nodeids,
+                max_mutants=max_mutants,
+                timeout_sec=timeout_sec,
+                refactor=refactor,
+                check_head=check_head,
+            )
+        finally:
+            with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)
+                self._last_activity = time.monotonic()
+                if self._in_flight == 0 and not self._closed:
+                    self._arm_idle_timer_locked()
+
+    def _verify_inner(
         self,
         analysis: RepoDiffAnalysis,
         *,
@@ -851,6 +770,7 @@ class DaemonPool:
             "added_symbols": analysis.added_symbols,
             "added_params": analysis.added_params,
             "added_modules": analysis.added_modules,
+            "diff_kind": analysis.diff_kind,
             "max_mutants": max_mutants,
             "refactor": refactor,
             "check_head": check_head,
@@ -902,10 +822,14 @@ class DaemonPool:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            act, stb = self._active, self._standby
-            self._active = None
-            self._standby = None
-        if act is not None:
-            act.close()
-        if stb is not None:
-            stb.close()
+            self._generation += 1
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            act, stb, th = self._active, self._standby, self._standby_thread
+            self._active = self._standby = None
+        for w in (act, stb):
+            if w is not None:
+                w.close()
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=2.0)

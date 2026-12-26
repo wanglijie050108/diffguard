@@ -1,18 +1,22 @@
-"""Minimal git diff + AST tier classifier + environment fingerprint for DiffGuard v3.0."""
+"""Minimal git diff + AST tier classifier + two-tier cache for DiffGuard v3.1."""
 
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
-import re
 import subprocess
+import threading
 import tomllib
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 ReplacementTier = Literal["A", "B", "C", "NONE"]
+DiffKind = Literal["PURELY_ADDITIVE", "MIXED", "MODIFIED_ONLY", "NONE"]
 
+_ZERO_OID = "0" * 40
 _ASYNC_GEN_CORO_MASK = 0x20 | 0x80 | 0x200
 _ALLOWED_METHOD_DECORATORS = frozenset(
     {
@@ -23,7 +27,10 @@ _ALLOWED_METHOD_DECORATORS = frozenset(
         "staticmethod",
     }
 )
-_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+_BLOB_CACHE_MAX_ENTRIES = 256
+_BLOB_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_BLOB_SINGLE_MAX_BYTES = 4 * 1024 * 1024
+_SRC_CACHE_MAX_ENTRIES = 16
 
 
 @dataclass
@@ -40,6 +47,8 @@ class FilePatchPlan:
     old_added_imports: list[str] = field(default_factory=list)
     mutant_targets: list[dict[str, str | None]] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    has_added_code: bool = False
+    has_modified_existing: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -54,6 +63,7 @@ class FilePatchPlan:
             "tier_b_items": self.tier_b_items,
             "old_added_imports": self.old_added_imports,
             "mutant_targets": self.mutant_targets,
+            "has_modified_existing": self.has_modified_existing,
         }
 
 
@@ -63,6 +73,7 @@ class RepoDiffAnalysis:
     base_ref: str
     tier: ReplacementTier
     env_fingerprint: str
+    diff_kind: DiffKind = "NONE"
     patches: list[FilePatchPlan] = field(default_factory=list)
     changed_src_files: list[str] = field(default_factory=list)
     changed_test_files: list[str] = field(default_factory=list)
@@ -72,6 +83,48 @@ class RepoDiffAnalysis:
     added_modules: list[str] = field(default_factory=list)
     runtime_config_changed: bool = False
     reasons: list[str] = field(default_factory=list)
+
+
+class _StatusEntry(NamedTuple):
+    path: str
+    xy: str
+    head_oid: str
+    index_oid: str
+
+
+class _GitSnapshot(NamedTuple):
+    head_sha: str
+    base_sha: str
+    dirty_entries: dict[str, _StatusEntry]
+    changed_paths: set[str]
+    absent_on_base: set[str]
+
+
+class _CachedSrcDiff(NamedTuple):
+    tier: ReplacementTier
+    diff_kind: DiffKind
+    patches: list[FilePatchPlan]
+    changed_src_files: list[str]
+    added_symbols: list[str]
+    added_params: list[str]
+    added_modules: list[str]
+    runtime_config_changed: bool
+    reasons: list[str]
+
+
+_CACHE_LOCK = threading.Lock()
+_BASE_BLOB_CACHE: OrderedDict[tuple[str, str, str], bytes | None] = OrderedDict()
+_BASE_BLOB_CACHE_BYTES = 0
+_SRC_DIFF_CACHE: OrderedDict[tuple[Any, ...], _CachedSrcDiff] = OrderedDict()
+
+
+def clear_diff_caches() -> None:
+    """Clear bounded in-process base-blob and source-diff caches."""
+    global _BASE_BLOB_CACHE_BYTES
+    with _CACHE_LOCK:
+        _BASE_BLOB_CACHE.clear()
+        _BASE_BLOB_CACHE_BYTES = 0
+        _SRC_DIFF_CACHE.clear()
 
 
 def _git(repo_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -86,19 +139,30 @@ def _git(repo_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _git_show(repo_path: Path, ref: str, rel_path: str) -> str | None:
-    proc = _git(repo_path, "show", f"{ref}:{rel_path}")
-    return proc.stdout if proc.returncode == 0 else None
-
-
-def _is_test_file(rel_path: str) -> bool:
-    name = Path(rel_path.replace("\\", "/")).name
-    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
-
-
 def _is_leaf_test_module(rel_path: str) -> bool:
     name = Path(rel_path.replace("\\", "/")).name
-    return name != "conftest.py" and _is_test_file(rel_path)
+    return (
+        name != "conftest.py"
+        and name.endswith(".py")
+        and (name.startswith("test_") or name.endswith("_test.py"))
+    )
+
+
+def _is_src_module(rel_path: str) -> bool:
+    return (
+        rel_path.endswith(".py")
+        and not _is_leaf_test_module(rel_path)
+        and not rel_path.endswith("conftest.py")
+        and "/tests/" not in f"/{rel_path}"
+    )
+
+
+def _read_disk_bytes(repo_path: Path, rel_path: str) -> bytes | None:
+    try:
+        p = repo_path / rel_path
+        return p.read_bytes() if p.is_file() else None
+    except OSError:
+        return None
 
 
 def _runtime_pyproject_digest(text: str) -> str:
@@ -106,64 +170,256 @@ def _runtime_pyproject_digest(text: str) -> str:
         data = tomllib.loads(text)
     except Exception:
         return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
-    relevant = {
+    tool = data.get("tool")
+    rel = {
         "project": data.get("project"),
-        "pytest": (data.get("tool") or {}).get("pytest")
-        if isinstance(data.get("tool"), dict)
-        else None,
+        "pytest": tool.get("pytest") if isinstance(tool, dict) else None,
     }
-    return hashlib.sha256(repr(relevant).encode("utf-8")).hexdigest()
+    return hashlib.sha256(repr(rel).encode("utf-8")).hexdigest()
 
 
-def compute_env_fingerprint(repo_path: Path, base_ref: str = "HEAD") -> str:
-    """Hash HEAD + base_ref + dirty/untracked non-leaf-test Python files + runtime pyproject."""
-    resolved = repo_path.resolve()
-    digest = hashlib.sha256()
-    head_proc = _git(resolved, "rev-parse", "--verify", "--quiet", "HEAD")
-    base_proc = _git(resolved, "rev-parse", "--verify", "--quiet", base_ref)
-    digest.update(head_proc.stdout.strip().encode("utf-8"))
-    digest.update(b"\x00")
-    digest.update(base_proc.stdout.strip().encode("utf-8"))
-    digest.update(b"\x00")
+def _collect_git_snapshot(repo_path: Path, base_ref: str, staged: bool) -> _GitSnapshot:
+    proc = _git(repo_path, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all")
+    tokens, head_sha, i = proc.stdout.split("\x00"), "", 0
+    dirty: dict[str, _StatusEntry] = {}
+    changed: set[str] = set()
+    absent: set[str] = set()
 
-    status_proc = _git(resolved, "status", "--porcelain", "-z", "--untracked-files=all")
-    entries = [e for e in status_proc.stdout.split("\x00") if e]
-    paths: set[str] = set()
-    for entry in entries:
-        if len(entry) < 4:
+    def _nr(s: str) -> str:
+        n = s.replace("\\", "/")
+        return n[2:] if n.startswith("./") else n
+
+    while i < len(tokens):
+        tok, i = tokens[i], i + 1
+        if not tok:
             continue
-        raw_path = entry[3:]
-        if " -> " in raw_path:
-            raw_path = raw_path.split(" -> ", 1)[1]
-        norm = raw_path.replace("\\", "/").lstrip("./")
+        if tok.startswith("# branch.oid "):
+            oid = tok[13:].strip()
+            head_sha = "" if oid == "(initial)" else oid
+        elif tok.startswith("? "):
+            rel = _nr(tok[2:])
+            dirty[rel] = _StatusEntry(rel, "??", _ZERO_OID, _ZERO_OID)
+            absent.add(rel)
+            if not staged:
+                changed.add(rel)
+        elif tok[0] == "1":
+            p = tok.split(" ", 8)
+            if len(p) >= 9 and not p[2].startswith("S"):
+                xy, h_oid, i_oid, rel = p[1], p[6], p[7], _nr(p[8])
+                dirty[rel] = _StatusEntry(rel, xy, h_oid, i_oid)
+                if h_oid == _ZERO_OID:
+                    absent.add(rel)
+                if (xy[0] != ".") if staged else (xy != ".."):
+                    changed.add(rel)
+        elif tok[0] == "2":
+            p, orig_tok, i = tok.split(" ", 9), (tokens[i] if i < len(tokens) else ""), i + 1
+            if len(p) >= 10 and not p[2].startswith("S"):
+                xy, h_oid, i_oid, rel, orig = p[1], p[6], p[7], _nr(p[9]), _nr(orig_tok)
+                dirty[rel] = _StatusEntry(rel, xy, _ZERO_OID, i_oid)
+                absent.add(rel)
+                if orig:
+                    dirty.setdefault(orig, _StatusEntry(orig, xy, h_oid, _ZERO_OID))
+                if not staged or xy[0] != ".":
+                    changed.add(rel)
+                    if orig and (not staged or xy[0] == "R"):
+                        changed.add(orig)
+        elif tok[0] == "u":
+            p = tok.split(" ", 10)
+            if len(p) >= 11 and not p[2].startswith("S"):
+                rel = _nr(p[10])
+                dirty[rel] = _StatusEntry(rel, p[1], p[7], _ZERO_OID)
+                changed.add(rel)
+    if base_ref == "HEAD":
+        return _GitSnapshot(head_sha, head_sha, dirty, changed, absent)
+    bp = _git(repo_path, "rev-parse", "--verify", "--quiet", base_ref)
+    base_sha = bp.stdout.strip() if bp.returncode == 0 else ""
+    d_args = [
+        "diff",
+        "--no-renames",
+        "--name-status",
+        "-z",
+        *(["--cached"] if staged else []),
+        base_ref,
+    ]
+    d_tok = _git(repo_path, *d_args).stdout.split("\x00")
+    pairs = [
+        (d_tok[j], _nr(d_tok[j + 1]))
+        for j in range(0, len(d_tok) - 1, 2)
+        if d_tok[j] and d_tok[j + 1]
+    ]
+    nh_c = {pt for _, pt in pairs}
+    nh_a = {pt for st, pt in pairs if st.startswith("A")}
+    if not staged:
+        untr = {r for r, e in dirty.items() if e.xy == "??"}
+        nh_c |= untr
+        nh_a |= untr
+    return _GitSnapshot(head_sha, base_sha, dirty, nh_c, nh_a)
+
+
+def _fetch_blobs_batch(
+    repo_path: Path, base_sha: str, base_paths: list[str], staged_paths: list[str]
+) -> tuple[dict[str, bytes | None], dict[str, bytes | None]]:
+    global _BASE_BLOB_CACHE_BYTES
+    repo_key = str(repo_path)
+    base_out: dict[str, bytes | None] = {}
+    staged_out: dict[str, bytes | None] = {}
+    req_items: list[tuple[str, str, str]] = []
+    for rel in dict.fromkeys(base_paths):
+        if not base_sha:
+            base_out[rel] = None
+            continue
+        bkey = (repo_key, base_sha, rel)
+        with _CACHE_LOCK:
+            hit = bkey in _BASE_BLOB_CACHE
+            if hit:
+                _BASE_BLOB_CACHE.move_to_end(bkey)
+                base_out[rel] = _BASE_BLOB_CACHE[bkey]
+        if not hit:
+            req_items.append(("base", rel, f"{base_sha}:{rel}"))
+    req_items.extend(("staged", rel, f":{rel}") for rel in dict.fromkeys(staged_paths))
+    if not req_items:
+        return base_out, staged_out
+    payload = ("\n".join(s for _, _, s in req_items) + "\n").encode("utf-8")
+    data = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input=payload,
+        cwd=str(repo_path),
+        capture_output=True,
+        text=False,
+        timeout=20,
+    ).stdout
+    pos = 0
+    for kind, rel, _ in req_items:
+        nl = data.find(b"\n", pos)
+        blob: bytes | None = None
+        if nl >= 0:
+            header, pos = data[pos:nl], nl + 1
+            if not header.endswith((b" missing", b" ambiguous")):
+                parts = header.split()
+                if len(parts) == 3 and parts[1] in (b"blob", b"tree", b"commit", b"tag"):
+                    size = int(parts[2])
+                    raw, pos = data[pos : pos + size], pos + size + 1
+                    blob = raw if parts[1] == b"blob" else None
+        if kind == "base":
+            base_out[rel] = blob
+            sz = len(blob) if blob is not None else 0
+            if base_sha and sz <= _BLOB_SINGLE_MAX_BYTES:
+                with _CACHE_LOCK:
+                    old = _BASE_BLOB_CACHE.pop((repo_key, base_sha, rel), None)
+                    _BASE_BLOB_CACHE_BYTES += sz - (len(old) if old is not None else 0)
+                    _BASE_BLOB_CACHE[(repo_key, base_sha, rel)] = blob
+                    while (
+                        len(_BASE_BLOB_CACHE) > _BLOB_CACHE_MAX_ENTRIES
+                        or _BASE_BLOB_CACHE_BYTES > _BLOB_CACHE_MAX_BYTES
+                    ):
+                        _, ev = _BASE_BLOB_CACHE.popitem(last=False)
+                        _BASE_BLOB_CACHE_BYTES -= len(ev) if ev is not None else 0
+        else:
+            staged_out[rel] = blob
+    return base_out, staged_out
+
+
+def _compute_fingerprint(
+    repo_path: Path,
+    snap: _GitSnapshot,
+    staged: bool,
+    base_blobs: dict[str, bytes | None],
+    staged_blobs: dict[str, bytes | None],
+) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(snap.head_sha.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(snap.base_sha.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(b"1" if staged else b"0")
+    h.update(b"\x00")
+
+    for norm in sorted(snap.dirty_entries):
         if _is_leaf_test_module(norm):
             continue
-        if norm.endswith(".py") or norm in ("pyproject.toml", "uv.lock"):
-            paths.add(norm)
-
-    for norm in sorted(paths):
-        abs_p = resolved / norm
-        if not abs_p.is_file():
-            digest.update(norm.encode("utf-8"))
-            digest.update(b"\x1fDELETED\x00")
+        if not (norm.endswith(".py") or norm in ("pyproject.toml", "uv.lock")):
             continue
-        raw_bytes = abs_p.read_bytes()
+        entry = snap.dirty_entries[norm]
         if norm == "pyproject.toml":
-            old_cfg = _git_show(resolved, base_ref, norm) or ""
-            old_h = _runtime_pyproject_digest(old_cfg)
-            new_h = _runtime_pyproject_digest(raw_bytes.decode("utf-8", errors="replace"))
-            if new_h == old_h:
+            old_cfg = (base_blobs.get(norm) or b"").decode("utf-8", errors="replace")
+            new_raw = staged_blobs.get(norm) if staged else _read_disk_bytes(repo_path, norm)
+            new_cfg = (new_raw or b"").decode("utf-8", errors="replace")
+            if _runtime_pyproject_digest(old_cfg) == _runtime_pyproject_digest(new_cfg):
                 continue
-            digest.update(norm.encode("utf-8"))
-            digest.update(b"\x1f")
-            digest.update(new_h.encode("utf-8"))
-            digest.update(b"\x00")
+            h.update(f"{norm}\x1f{entry.xy}\x1f{_runtime_pyproject_digest(new_cfg)}\x00".encode())
             continue
-        digest.update(norm.encode("utf-8"))
-        digest.update(b"\x1f")
-        digest.update(hashlib.sha256(raw_bytes).hexdigest().encode("utf-8"))
-        digest.update(b"\x00")
-    return digest.hexdigest()[:24]
+        if staged:
+            val = entry.index_oid if entry.index_oid != _ZERO_OID else "DELETED"
+        else:
+            raw_bytes = _read_disk_bytes(repo_path, norm)
+            val = (
+                "DELETED"
+                if raw_bytes is None
+                else hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+            )
+        h.update(f"{norm}\x1f{entry.xy}\x1f{val}\x00".encode())
+    return h.hexdigest()[:24]
+
+
+def compute_env_fingerprint(
+    repo_path: Path, base_ref: str = "HEAD", *, staged: bool = False
+) -> str:
+    """Hash HEAD + base_ref + dirty/untracked non-leaf-test Python files + runtime pyproject."""
+    resolved = repo_path.resolve()
+    snap = _collect_git_snapshot(resolved, base_ref, staged)
+    base_req = (
+        ["pyproject.toml"]
+        if "pyproject.toml" in snap.dirty_entries and "pyproject.toml" not in snap.absent_on_base
+        else []
+    )
+    stg_req = ["pyproject.toml"] if (staged and "pyproject.toml" in snap.dirty_entries) else []
+    base_blobs, stg_blobs = _fetch_blobs_batch(resolved, snap.base_sha, base_req, stg_req)
+    return _compute_fingerprint(resolved, snap, staged, base_blobs, stg_blobs)
+
+
+def _changed_line_numbers(old_s: str, new_s: str) -> list[int]:
+    old_lines = old_s.splitlines()
+    new_lines = new_s.splitlines()
+    lo = 0
+    min_len = min(len(old_lines), len(new_lines))
+    while lo < min_len and old_lines[lo] == new_lines[lo]:
+        lo += 1
+    hi_old = len(old_lines)
+    hi_new = len(new_lines)
+    while hi_old > lo and hi_new > lo and old_lines[hi_old - 1] == new_lines[hi_new - 1]:
+        hi_old -= 1
+        hi_new -= 1
+    if lo == hi_old and lo == hi_new:
+        return []
+    out: list[int] = []
+    matcher = difflib.SequenceMatcher(None, old_lines[lo:hi_old], new_lines[lo:hi_new], False)
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("insert", "replace"):
+            out.extend(range(lo + j1 + 1, lo + j2 + 1))
+    return out
+
+
+def _is_dunder_all_stmt(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Assign):
+        return any(isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets)
+    if isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+        return isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__"
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and isinstance(stmt.value.func.value, ast.Name)
+        and stmt.value.func.value.id == "__all__"
+        and stmt.value.func.attr in ("append", "extend")
+    )
+
+
+def _is_doc(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
 
 
 def _parse_module_parts(
@@ -180,95 +436,55 @@ def _parse_module_parts(
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             top_stmts.append(("import", ast.unparse(stmt)))
+        elif _is_dunder_all_stmt(stmt):
+            top_stmts.append(("dunder_all", ast.unparse(stmt)))
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             funcs[(None, stmt.name)] = stmt
         elif isinstance(stmt, ast.ClassDef):
-            non_method: list[str] = []
+            non_m: list[str] = []
             for sub in stmt.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     funcs[(stmt.name, sub.name)] = sub
-                elif not (
-                    isinstance(sub, ast.Expr)
-                    and isinstance(sub.value, ast.Constant)
-                    and isinstance(sub.value.value, str)
-                ):
-                    non_method.append(ast.unparse(sub))
+                elif not _is_doc(sub):
+                    non_m.append(ast.unparse(sub))
             classes[stmt.name] = (
                 [ast.unparse(b) for b in stmt.bases],
                 [ast.unparse(k) for k in stmt.keywords],
                 [ast.unparse(d) for d in stmt.decorator_list],
-                non_method,
+                non_m,
             )
-        elif not (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str)
-        ):
+        elif not _is_doc(stmt):
             top_stmts.append((type(stmt).__name__, ast.unparse(stmt)))
     return top_stmts, classes, funcs
 
 
 def _compile_fn_code_info(
-    node: ast.FunctionDef | ast.AsyncFunctionDef,
-    cls_name: str | None,
-    filename: str,
+    node: ast.FunctionDef | ast.AsyncFunctionDef, cls_name: str | None, filename: str
 ) -> tuple[tuple[str, ...], int]:
     fn_ast = ast.parse(ast.unparse(node), filename=filename).body[0]
-    mod_body: list[ast.stmt]
-    if cls_name is not None:
-        mod_body = [
-            ast.ClassDef(
-                name=cls_name,
-                bases=[],
-                keywords=[],
-                body=[fn_ast],
-                decorator_list=[],
-                type_params=[],
-            )
-        ]
-    else:
-        mod_body = [fn_ast]
-    wrap = ast.fix_missing_locations(ast.Module(body=mod_body, type_ignores=[]))
-    code = compile(wrap, filename, "exec")
-    if cls_name is not None:
-        cls_code = next(
-            c for c in code.co_consts if isinstance(c, type(code)) and c.co_name == cls_name
-        )
-        fn_code = next(
-            c for c in cls_code.co_consts if isinstance(c, type(code)) and c.co_name == node.name
-        )
-    else:
-        fn_code = next(
-            c for c in code.co_consts if isinstance(c, type(code)) and c.co_name == node.name
-        )
+    body: list[ast.stmt] = (
+        [ast.ClassDef(cls_name, [], [], [fn_ast], [], [])] if cls_name else [fn_ast]
+    )
+    code = compile(ast.fix_missing_locations(ast.Module(body, [])), filename, "exec")
+    scope = (
+        next(c for c in code.co_consts if isinstance(c, type(code)) and c.co_name == cls_name)
+        if cls_name
+        else code
+    )
+    fn_code = next(
+        c for c in scope.co_consts if isinstance(c, type(code)) and c.co_name == node.name
+    )
     return fn_code.co_freevars, fn_code.co_flags & _ASYNC_GEN_CORO_MASK
 
 
 def _has_zero_arg_super(node: ast.AST) -> bool:
-    for sub in ast.walk(node):
-        if (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Name)
-            and sub.func.id == "super"
-            and len(sub.args) == 0
-        ):
-            return True
-    return False
-
-
-def _added_lines_for_file(repo_path: Path, base_ref: str, rel_path: str, staged: bool) -> list[int]:
-    args = ["diff", "-U0"]
-    if staged:
-        args.append("--cached")
-    args.extend([base_ref, "--", rel_path])
-    proc = _git(repo_path, *args)
-    lines: list[int] = []
-    for match in _HUNK_HEADER_RE.finditer(proc.stdout):
-        start = int(match.group(1))
-        count = int(match.group(2)) if match.group(2) is not None else 1
-        if count > 0:
-            lines.extend(range(start, start + count))
-    return lines
+    return any(
+        isinstance(sub, ast.Call)
+        and isinstance(sub.func, ast.Name)
+        and sub.func.id == "super"
+        and len(sub.args) == 0
+        for sub in ast.walk(node)
+    )
 
 
 def _extract_test_func_spans(src: str, norm_path: str) -> list[tuple[int, int, str]]:
@@ -281,174 +497,135 @@ def _extract_test_func_spans(src: str, norm_path: str) -> list[tuple[int, int, s
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith(
             "test_"
         ):
-            start = min((d.lineno for d in stmt.decorator_list), default=stmt.lineno)
-            spans.append((start, int(stmt.end_lineno or stmt.lineno), f"{norm_path}::{stmt.name}"))
+            s = min((d.lineno for d in stmt.decorator_list), default=stmt.lineno)
+            spans.append((s, int(stmt.end_lineno or stmt.lineno), f"{norm_path}::{stmt.name}"))
         elif isinstance(stmt, ast.ClassDef):
             for sub in stmt.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith(
                     "test_"
                 ):
-                    start = min((d.lineno for d in sub.decorator_list), default=sub.lineno)
-                    end = int(sub.end_lineno or sub.lineno)
-                    spans.append((start, end, f"{norm_path}::{stmt.name}::{sub.name}"))
+                    s = min((d.lineno for d in sub.decorator_list), default=sub.lineno)
+                    spans.append(
+                        (
+                            s,
+                            int(sub.end_lineno or sub.lineno),
+                            f"{norm_path}::{stmt.name}::{sub.name}",
+                        )
+                    )
     return spans
 
 
 def _extract_added_test_nodeids(
-    repo_path: Path, base_ref: str, test_files: list[str], staged: bool
+    test_files: list[str],
+    base_blobs: dict[str, bytes | None],
+    new_blobs: dict[str, bytes | None],
 ) -> list[str]:
-    nodeids: list[str] = []
-    seen: set[str] = set()
+    seen: dict[str, None] = {}
     for tf in test_files:
-        abs_tf = repo_path / tf
-        if not abs_tf.is_file():
+        new_b, old_b = new_blobs.get(tf), base_blobs.get(tf)
+        if new_b is None or (
+            old_b is not None and old_b.replace(b"\r\n", b"\n") == new_b.replace(b"\r\n", b"\n")
+        ):
             continue
-        src = abs_tf.read_text(encoding="utf-8", errors="replace")
-        spans = _extract_test_func_spans(src, tf)
-        if _git(repo_path, "cat-file", "-e", f"{base_ref}:{tf}").returncode != 0:
+        new_s = new_b.decode("utf-8", errors="replace")
+        spans = _extract_test_func_spans(new_s, tf)
+        if old_b is None:
             for _, _, nid in spans:
-                if nid not in seen:
-                    seen.add(nid)
-                    nodeids.append(nid)
+                seen.setdefault(nid)
             continue
-        added = _added_lines_for_file(repo_path, base_ref, tf, staged=staged)
+        added = _changed_line_numbers(old_b.decode("utf-8", errors="replace"), new_s)
         for ln in added:
             for start, end, nid in spans:
-                if start <= ln <= end and nid not in seen:
-                    seen.add(nid)
-                    nodeids.append(nid)
-    return nodeids
+                if start <= ln <= end:
+                    seen.setdefault(nid)
+    return list(seen)
 
 
 def _module_identifiers(rel_path: str, repo_path: Path) -> set[str]:
-    norm = rel_path.replace("\\", "/")
-    mod_rel = norm[:-3] if norm.endswith(".py") else norm
-    parts = mod_rel.split("/")
+    parts = (rel_path.replace("\\", "/").removesuffix(".py")).split("/")
     if parts and parts[0] == "src" and (repo_path / "src").is_dir():
         parts = parts[1:]
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
-    out: set[str] = set()
-    if parts:
-        out.add(".".join(parts))
-        out.add(parts[-1])
-        out.add(parts[0])
-    return {x for x in out if x}
+    return {x for x in ([".".join(parts), parts[-1], parts[0]] if parts else []) if x}
 
 
-def analyze_repo_diff(
-    repo_path: Path,
-    *,
-    base_ref: str = "HEAD",
-    staged: bool = False,
-) -> RepoDiffAnalysis:
-    """Classify working-tree/staged changes into Tier A / B / C under Ruling 4."""
-    resolved = repo_path.resolve()
-    env_fp = compute_env_fingerprint(resolved, base_ref=base_ref)
-    diff_args = ["diff", "--no-renames", "--name-status"]
-    if staged:
-        diff_args.append("--cached")
-    diff_args.append(base_ref)
-    proc = _git(resolved, *diff_args)
+def _classify_diff_kind(has_added: bool, has_modified: bool) -> DiffKind:
+    if has_added and has_modified:
+        return "MIXED"
+    return "PURELY_ADDITIVE" if has_added else ("MODIFIED_ONLY" if has_modified else "NONE")
 
-    changed_src: list[str] = []
-    changed_tests: list[str] = []
-    runtime_cfg_changed = False
-    reasons: list[str] = []
 
-    for raw_line in proc.stdout.splitlines():
-        parts = raw_line.split("\t")
-        if len(parts) < 2:
-            continue
-        rel = parts[-1].replace("\\", "/")
-        if rel == "uv.lock":
-            runtime_cfg_changed = True
-            reasons.append("uv.lock changed")
-            continue
-        if rel == "pyproject.toml":
-            old_cfg = _git_show(resolved, base_ref, rel) or ""
-            abs_cfg = resolved / rel
-            new_cfg = (
-                abs_cfg.read_text(encoding="utf-8", errors="replace") if abs_cfg.is_file() else ""
-            )
-            if _runtime_pyproject_digest(old_cfg) != _runtime_pyproject_digest(new_cfg):
-                runtime_cfg_changed = True
-                reasons.append("pyproject.toml runtime section changed")
-            continue
-        if not rel.endswith(".py"):
-            continue
-        if _is_leaf_test_module(rel):
-            if rel not in changed_tests:
-                changed_tests.append(rel)
-        elif not rel.endswith("conftest.py") and "/tests/" not in f"/{rel}":
-            if rel not in changed_src:
-                changed_src.append(rel)
-
-    if not staged:
-        untracked = _git(resolved, "ls-files", "--others", "--exclude-standard", "--", "*.py")
-        for raw_u in untracked.stdout.splitlines():
-            norm_u = raw_u.replace("\\", "/")
-            if _is_leaf_test_module(norm_u) and norm_u not in changed_tests:
-                changed_tests.append(norm_u)
-            elif norm_u.endswith(".py") and norm_u not in changed_src and not _is_test_file(norm_u):
-                changed_src.append(norm_u)
-
-    changed_src.sort()
-    changed_tests.sort()
-    added_nodeids = _extract_added_test_nodeids(resolved, base_ref, changed_tests, staged=staged)
-
-    if not changed_src and not runtime_cfg_changed:
-        return RepoDiffAnalysis(
-            repo_path=resolved,
-            base_ref=base_ref,
-            tier="NONE",
-            env_fingerprint=env_fp,
-            changed_src_files=[],
-            changed_test_files=changed_tests,
-            added_test_nodeids=added_nodeids,
-            reasons=reasons or ["NO_SOURCE_DIFF"],
-        )
-
+def _analyze_source_patches(
+    resolved: Path,
+    changed_src: list[str],
+    base_blobs: dict[str, bytes | None],
+    new_blobs: dict[str, bytes | None],
+    runtime_cfg_changed: bool,
+    initial_reasons: list[str],
+) -> _CachedSrcDiff:
     patches: list[FilePatchPlan] = []
     added_symbols: set[str] = set()
     added_params: set[str] = set()
     added_modules: set[str] = set()
+    effective_src: list[str] = []
+    reasons = list(initial_reasons)
+    any_added = False
+    any_modified = runtime_cfg_changed
     overall_tier: ReplacementTier = "C" if runtime_cfg_changed else "A"
 
     for sf in changed_src:
-        old_s = _git_show(resolved, base_ref, sf)
-        abs_sf = resolved / sf
-        new_s = abs_sf.read_text(encoding="utf-8", errors="replace") if abs_sf.is_file() else None
+        old_b, new_b = base_blobs.get(sf), new_blobs.get(sf)
+        if (old_b is None) == (new_b is None) and (
+            old_b is None
+            or new_b is None
+            or old_b.replace(b"\r\n", b"\n") == new_b.replace(b"\r\n", b"\n")
+        ):
+            continue
+        effective_src.append(sf)
+        old_s = None if old_b is None else old_b.decode("utf-8", errors="replace")
+        new_s = None if new_b is None else new_b.decode("utf-8", errors="replace")
         old_exists = old_s is not None
         new_exists = new_s is not None
-        ch_lines = _added_lines_for_file(resolved, base_ref, sf, staged=staged)
+        ch_lines = (
+            _changed_line_numbers(old_s, new_s) if (old_s is not None and new_s is not None) else []
+        )
 
         if not old_exists or not new_exists:
             overall_tier = "C"
             mut_targets_new: list[dict[str, str | None]] = []
-            if not old_exists and new_s is not None:
+            f_added, f_mod = False, not (not old_exists and new_s is not None)
+            if not f_mod and new_s is not None:
+                f_added = True
                 added_modules.update(_module_identifiers(sf, resolved))
                 ch_lines = list(range(1, len(new_s.splitlines()) + 1))
                 try:
                     _, cls_new, fn_new = _parse_module_parts(new_s, sf)
                 except SyntaxError:
                     cls_new, fn_new = {}, {}
-                added_symbols.update(cls_new.keys())
-                for c_new, f_new in sorted(fn_new.keys(), key=lambda x: (x[0] or "", x[1])):
+                added_symbols.update(cls_new)
+                for c_new, f_new in sorted(fn_new, key=lambda x: (x[0] or "", x[1])):
                     added_symbols.add(f_new)
                     mut_targets_new.append({"cls": c_new, "name": f_new})
+            any_added |= f_added
+            any_modified |= f_mod
             reasons.append(f"{sf}:NEW_OR_DELETED_MODULE")
             patches.append(
                 FilePatchPlan(
-                    src_file=sf,
-                    tier="C",
-                    old_src=old_s or "",
-                    new_src=new_s or "",
-                    old_exists=old_exists,
-                    new_exists=new_exists,
-                    changed_lines=ch_lines,
-                    mutant_targets=mut_targets_new,
-                    reasons=["NEW_OR_DELETED_MODULE"],
+                    sf,
+                    "C",
+                    old_s or "",
+                    new_s or "",
+                    old_exists,
+                    new_exists,
+                    ch_lines,
+                    [],
+                    [],
+                    [],
+                    mut_targets_new,
+                    ["NEW_OR_DELETED_MODULE"],
+                    f_added,
+                    f_mod,
                 )
             )
             continue
@@ -458,24 +635,32 @@ def analyze_repo_diff(
             top_o, cls_o, fn_o = _parse_module_parts(old_s, sf)
             top_n, cls_n, fn_n = _parse_module_parts(new_s, sf)
         except SyntaxError as exc:
-            overall_tier = "C"
+            overall_tier, any_modified = "C", True
             reasons.append(f"{sf}:SYNTAX_ERROR({exc.msg})")
             patches.append(
                 FilePatchPlan(
-                    src_file=sf,
-                    tier="C",
-                    old_src=old_s,
-                    new_src=new_s,
-                    old_exists=True,
-                    new_exists=True,
-                    changed_lines=ch_lines,
-                    reasons=[f"SYNTAX_ERROR({exc.msg})"],
+                    sf,
+                    "C",
+                    old_s,
+                    new_s,
+                    True,
+                    True,
+                    ch_lines,
+                    [],
+                    [],
+                    [],
+                    [],
+                    [f"SYNTAX_ERROR({exc.msg})"],
+                    False,
+                    True,
                 )
             )
             continue
 
         file_tier: Literal["A", "B", "C"] = "A"
         file_reasons: list[str] = []
+        f_added = False
+        f_mod = False
         old_imps = [s for k, s in top_o if k == "import" and (k, s) not in set(top_n)]
 
         if top_o != top_n:
@@ -484,6 +669,8 @@ def analyze_repo_diff(
             if non_imp:
                 file_tier = "C"
                 file_reasons.append(f"TOP_EXEC({','.join(non_imp)})")
+                if any(k not in ("import", "dunder_all") for k, _ in sym_diff):
+                    f_mod = True
             else:
                 file_tier = "B"
                 file_reasons.append("TOP_IMPORT_CHANGED")
@@ -494,6 +681,9 @@ def analyze_repo_diff(
                 file_reasons.append(f"CLASS_BODY_OR_HEADER({cname})")
                 if cname not in cls_o:
                     added_symbols.add(cname)
+                    f_added = True
+                else:
+                    f_mod = True
 
         funcs_a: list[dict[str, str | None]] = []
         items_b: list[dict[str, str | None]] = []
@@ -503,6 +693,7 @@ def analyze_repo_diff(
             cls_name, fn_name = fk
             label = f"{cls_name}.{fn_name}" if cls_name else fn_name
             if fk not in fn_o:
+                f_added = True
                 decs_n = [ast.unparse(d) for d in fn_n[fk].decorator_list]
                 added_symbols.add(fn_name)
                 mut_targets.append({"cls": cls_name, "name": fn_name})
@@ -520,11 +711,13 @@ def analyze_repo_diff(
                     items_b.append({"cls": cls_name, "name": fn_name, "action": "del"})
                     file_reasons.append(f"ADD_FN({label})")
             elif fk not in fn_n:
+                f_mod = True
                 if file_tier == "A":
                     file_tier = "B"
                 items_b.append({"cls": cls_name, "name": fn_name, "action": "set"})
                 file_reasons.append(f"DEL_FN({label})")
             elif ast.unparse(fn_o[fk]) != ast.unparse(fn_n[fk]):
+                f_mod = True
                 no, nn = fn_o[fk], fn_n[fk]
                 decs_o = [ast.unparse(d) for d in no.decorator_list]
                 decs_n = [ast.unparse(d) for d in nn.decorator_list]
@@ -573,36 +766,132 @@ def analyze_repo_diff(
         elif file_tier == "B" and overall_tier == "A":
             overall_tier = "B"
 
+        any_added |= f_added
+        any_modified |= f_mod
         reasons.extend(f"{sf}:{r}" for r in file_reasons)
         patches.append(
             FilePatchPlan(
-                src_file=sf,
-                tier=file_tier,
-                old_src=old_s,
-                new_src=new_s,
-                old_exists=True,
-                new_exists=True,
-                changed_lines=ch_lines,
-                tier_a_funcs=funcs_a,
-                tier_b_items=items_b,
-                old_added_imports=old_imps,
-                mutant_targets=mut_targets,
-                reasons=file_reasons,
+                sf,
+                file_tier,
+                old_s,
+                new_s,
+                True,
+                True,
+                ch_lines,
+                funcs_a,
+                items_b,
+                old_imps,
+                mut_targets,
+                file_reasons,
+                f_added,
+                f_mod,
             )
         )
 
+    if not effective_src and not runtime_cfg_changed:
+        return _CachedSrcDiff(
+            "NONE", "NONE", [], [], [], [], [], False, reasons or ["NO_SOURCE_DIFF"]
+        )
+    return _CachedSrcDiff(
+        overall_tier,
+        _classify_diff_kind(any_added, any_modified),
+        patches,
+        effective_src,
+        sorted(added_symbols),
+        sorted(added_params),
+        sorted(added_modules),
+        runtime_cfg_changed,
+        reasons,
+    )
+
+
+def analyze_repo_diff(
+    repo_path: Path,
+    *,
+    base_ref: str = "HEAD",
+    staged: bool = False,
+) -> RepoDiffAnalysis:
+    """Classify working-tree/staged changes into Tier A / B / C with two-tier caching."""
+    resolved = repo_path.resolve()
+    snap = _collect_git_snapshot(resolved, base_ref, staged)
+
+    changed_src: list[str] = []
+    changed_tests: list[str] = []
+    has_uv_lock = False
+    has_pyproject = "pyproject.toml" in snap.changed_paths or "pyproject.toml" in snap.dirty_entries
+
+    for rel in sorted(snap.changed_paths):
+        if rel == "uv.lock":
+            has_uv_lock = True
+        elif _is_leaf_test_module(rel):
+            changed_tests.append(rel)
+        elif _is_src_module(rel):
+            changed_src.append(rel)
+
+    def _get_new(rel: str) -> bytes | None:
+        return stg_blobs.get(rel) if staged else _read_disk_bytes(resolved, rel)
+
+    base_req = [
+        p
+        for p in (*(["pyproject.toml"] if has_pyproject else []), *changed_src, *changed_tests)
+        if p not in snap.absent_on_base
+    ]
+    stg_req = (
+        [
+            *([k for k in ("pyproject.toml",) if k in snap.dirty_entries]),
+            *changed_src,
+            *changed_tests,
+        ]
+        if staged
+        else []
+    )
+    base_blobs, stg_blobs = _fetch_blobs_batch(resolved, snap.base_sha, base_req, stg_req)
+    env_fp = _compute_fingerprint(resolved, snap, staged, base_blobs, stg_blobs)
+    added_nodeids = _extract_added_test_nodeids(
+        changed_tests, base_blobs, {tf: _get_new(tf) for tf in changed_tests}
+    )
+
+    cache_key = (str(resolved), base_ref, staged, snap.head_sha, snap.base_sha, env_fp)
+    with _CACHE_LOCK:
+        cached = _SRC_DIFF_CACHE.get(cache_key)
+        if cached is not None:
+            _SRC_DIFF_CACHE.move_to_end(cache_key)
+    if cached is None:
+        runtime_cfg_changed = has_uv_lock
+        init_reasons = ["uv.lock changed"] if has_uv_lock else []
+        if "pyproject.toml" in snap.changed_paths:
+            old_cfg = (base_blobs.get("pyproject.toml") or b"").decode("utf-8", errors="replace")
+            new_cfg = (_get_new("pyproject.toml") or b"").decode("utf-8", errors="replace")
+            if _runtime_pyproject_digest(old_cfg) != _runtime_pyproject_digest(new_cfg):
+                runtime_cfg_changed = True
+                init_reasons.append("pyproject.toml runtime section changed")
+        cached = _analyze_source_patches(
+            resolved,
+            changed_src,
+            base_blobs,
+            {sf: _get_new(sf) for sf in changed_src},
+            runtime_cfg_changed,
+            init_reasons,
+        )
+        with _CACHE_LOCK:
+            _SRC_DIFF_CACHE[cache_key] = cached
+            _SRC_DIFF_CACHE.move_to_end(cache_key)
+            while len(_SRC_DIFF_CACHE) > _SRC_CACHE_MAX_ENTRIES:
+                _SRC_DIFF_CACHE.popitem(last=False)
+
     return RepoDiffAnalysis(
-        repo_path=resolved,
-        base_ref=base_ref,
-        tier=overall_tier,
-        env_fingerprint=env_fp,
-        patches=patches,
-        changed_src_files=changed_src,
-        changed_test_files=changed_tests,
-        added_test_nodeids=added_nodeids,
-        added_symbols=sorted(added_symbols),
-        added_params=sorted(added_params),
-        added_modules=sorted(added_modules),
-        runtime_config_changed=runtime_cfg_changed,
-        reasons=reasons,
+        resolved,
+        base_ref,
+        cached.tier,
+        env_fp,
+        cached.diff_kind,
+        list(cached.patches),
+        list(cached.changed_src_files),
+        changed_tests,
+        added_nodeids,
+        list(cached.added_symbols),
+        list(cached.added_params),
+        list(cached.added_modules),
+        cached.runtime_config_changed,
+        list(cached.reasons),
     )
