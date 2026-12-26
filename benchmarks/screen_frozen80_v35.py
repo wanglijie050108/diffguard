@@ -34,6 +34,7 @@ if str(BENCH_DIR) not in sys.path:
 
 import expand_holdout_v3 as eh  # noqa: E402
 import run_v3_stat_benchmark as rvb  # noqa: E402
+
 from diffguard.daemon_pool import _build_old_shadow_dir  # noqa: E402
 from diffguard.diff_ast import analyze_repo_diff  # noqa: E402
 from diffguard.slicer import build_micro_slice  # noqa: E402
@@ -146,7 +147,9 @@ def _verify_candidate_with_shadow(
     if tmp_sub.exists():
         shutil.rmtree(tmp_sub, ignore_errors=True)
     try:
-        add_res = eh._run(["git", "worktree", "add", "--detach", str(wt), f"{sha}~1"], cwd=repo_path)
+        add_res = eh._run(
+            ["git", "worktree", "add", "--detach", str(wt), f"{sha}~1"], cwd=repo_path
+        )
         if add_res.returncode != 0:
             return None
 
@@ -174,11 +177,7 @@ def _verify_candidate_with_shadow(
             "pytest_extra_args": list(spec.pytest_extra_args),
         }
         fixed_rep = rvb._run_pytest_nodes(fixed_task, wt, tmp_sub, "fixed", timeout=25)
-        if (
-            fixed_rep["exit_code"] != 0
-            or fixed_rep["collection_errors"]
-            or fixed_rep["timed_out"]
-        ):
+        if fixed_rep["exit_code"] != 0 or fixed_rep["collection_errors"] or fixed_rep["timed_out"]:
             return None
 
         analysis = analyze_repo_diff(wt, base_ref="HEAD")
@@ -270,7 +269,10 @@ def _mine_spec(
         cands_cache[spec.name] = eh._list_candidates(repo_path, spec, exclude_shas)
         cursor_cache[spec.name] = 0
     cands = cands_cache[spec.name]
-    eh._log(f"[{spec.name}] {len(cands)} candidates available (need={need}, start={cursor_cache[spec.name]})")
+    eh._log(
+        f"[{spec.name}] {len(cands)} candidates available "
+        f"(need={need}, start={cursor_cache[spec.name]})"
+    )
     found: list[dict[str, Any]] = []
     idx = cursor_cache[spec.name]
     empty_batches = 0
@@ -373,7 +375,8 @@ def main() -> int:
             "tiers": dict(sorted(Counter(str(t.get("tier", "UNKNOWN")) for t in selected).items())),
             "origins": dict(sorted(Counter(str(t.get("origin", "")) for t in selected).items())),
             "date_range": (
-                f"{min(t['commit_date'] for t in selected)}..{max(t['commit_date'] for t in selected)}"
+                f"{min(t['commit_date'] for t in selected)}.."
+                f"{max(t['commit_date'] for t in selected)}"
                 if selected
                 else "n/a"
             ),
