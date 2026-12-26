@@ -738,3 +738,39 @@ Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、T
 1. **混合提交顶层 `import` 新符号导致收集期 `ImportError`（`typer_1edb5992`）**：测试文件顶层 `from typer.utils import parse_boolean_env_var` 在 `HEAD` 触发收集期 `ImportError`，`C2` 按新符号规则转交 Tier-1 变异并杀死 `3/3` 后返回 `PASS`，而同提交内针对旧逻辑回归的行为测试因收集崩溃未执行 `HEAD` `call` 阶段对拍（严格 GT 计分判 `passed_on_buggy`）。**v3.1 候选**：细化 DSL 状态标签与告警，显式区分 `NEW_SYMBOL_MUTANTS_KILLED` 与纯 `CAUGHT_HEAD_DIFF`，并在收集期 `ImportError` 遮蔽同文件其他测试时给出提示。
 2. **`analyze_repo_diff` 每轮重复解析（~`300–400 ms`）**：当前热态 `pool.verify` 仅需 `61–174 ms`，但端到端 `gate_ms` 达 `388–556 ms`。**v3.1 候选**：按 `(HEAD_sha, src_mtime/hash)` 缓存/复用 diff AST 解析结果，压降端到端热态门禁至 `<150 ms`。
 3. **盲写生成上限与 `rep=1` 采样方差**：在 `rich_39ee57df`、`packaging_cd91074b`、`packaging_b1c439b0`、`rich_95fe8ff5` 等题上，`C2` 已精准拦截 `WEAK_ORACLE` 并附带 `repair_context`/存活变异提示，但 `deepseek-chat` 在无交互搜索场景下仍未写通 `NEW` 端强断言；同时 `rep=1` 在 `temp=0` 下仍存在 API 服务端非确定性方差。**v3.1 候选**：后续评测增加 `k>=3` 多重复采样与跨模型对照，并对齐 `PARTIAL_RETAINED` 停止条件。
+
+---
+
+## 15. DiffGuard v3.1.0 工程短板修复与 0-LLM 实测验证（Commit `657fa3f`）
+
+本节记录针对 §14.6 列出的 Top-3 工程短板的确定性修复（**全程 `$0.00`、0 LLM API 调用**）及实测数据。历史第 1–14 节原样保留未改动。
+
+### 15.1 同口径 Windows `v3.0` vs `v3.1` `analyze_repo_diff` 对比（临时 worktree，未修改 `benchmarks/repos/*`）
+
+| 仓库 / 提交 | `v3.0` P50 | `v3.1` 冷启 | `v3.1` Turn 2 P50 | 加速比 | Turn-2 `git` 调用 | `SequenceMatcher` | `nodeids` / `tier` 一致 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`packaging_f91ea793`** | `987.7 ms` | `208.1 ms` | **`121.3 ms`** | **`8.14×`** | **`1`**（`[1]*7`） | `0.7 ms`（单区）/ `4.7 ms`（EOF） | `True / True` |
+| **`click_7e2545f4`** | `708.4 ms` | `308.4 ms` | **`131.8 ms`** | **`5.37×`** | **`1`**（`[1]*7`） | `1.6 ms`（单区）/ `1.5 ms`（EOF） | `True / True` |
+
+- **分阶段瓶颈拆解（`[已验证事实]`）**：
+  - 单次 `git status --porcelain=v2 -z --branch --untracked-files=all` 在本机 Windows 实测 **`69–110 ms`**（对比 `normal=94–96 ms`、`uno=88–95 ms`），证实剩余开销主因为 Windows 单次 `git.exe` 启动/FS 物理下限，而非 `--untracked-files=all`。
+  - `blake2b` `env_fingerprint` 耗时 **`0.9–1.2 ms`**；未缓存的叶子测试文件 `ast.parse` 在 `packaging`（2 文件）上约 **`16.5 ms`**（总 `nodeids` `47.8 ms`），在 `click`（`test_options.py` 3,000+ 行）上约 **`59.5 ms`**（总 `nodeids` `86.9 ms`）。
+  - 端到端 Turn-2 实测 `914.9 ms`（`packaging`）/ `728.1 ms`（`click`）：`compile` 命中缓存仅 **`1.0–1.2 ms`**、`new+old+mut` 执行仅 **`10.2–17.5 ms`**，主耗时位于 `perform_collect`（`377–679 ms`，本次运行使用含 `pytest-cov` / `pytest-randomly` / `anyio` 的 `diffguard/.venv`）。
+  - `packaging_f91ea793` 真实提交识别为 `tier=B, diff_kind=MIXED`，因测试触发 `InvalidMarker.__init__` 行为差异返回 `PASS / CAUGHT_HEAD_DIFF`。
+- **同步修复的边界问题**：`git cat-file --batch` 在 `header.split()` 前识别 `missing`/`ambiguous`；`staged=True` 且 `index_oid == 0` 直接记 `"DELETED"`；对比前统一 `\r\n -> \n` 消除 Windows CRLF 导致的暂存还原空改动误判。
+
+### 15.2 `typer_1edb5992` 混合提交收集期遮蔽与轮询变异实测
+
+- 真实提交测试集因内置 `coverage run -m typer` 子进程在 5s watchdog 下超时（CLI 默认 `15s`）。
+- 针对真实 `typer_1edb5992` 的 `src/` Diff（`typer/core.py` + `typer/utils.py`，`diff_kind=MIXED`, `added_syms=['parse_boolean_env_var']`, `timeout_sec=15.0`）：
+  - **Test A（顶层 `from typer.utils import parse_boolean_env_var` + 兄弟 `test_disable_rich`）**：`verdict=WEAK_ORACLE`，`reason=HEAD_COLLECTION_MASKED: move import of added symbol(s) (parse_boolean_env_var) inside test body so sibling tests run against HEAD`。由于 `typer/core.py` 改动均为模块顶层赋值（无函数级 `mutant_targets`），轮询自动取满 `typer/utils.py` 的 3 个变异。
+  - **Test B（将 `import` 移入函数体）**：`verdict=PASS`，`reason=CAUGHT_HEAD_DIFF`。
+- 合成双文件 `MIXED` 单测（`tests/unit/test_verify_kernel.py`）已验证轮询变异优先覆盖修改文件 `pkg/core.py`，且 `OLD` 端伪失败不提前短路。
+
+### 15.3 `DaemonPool` Idle TTL、`init_setup` 健壮性、覆盖率与 CI
+
+- **`DaemonPool` 空闲回收**：默认 `idle_timeout_sec=600.0`（`_in_flight` / `_last_activity` / `_idle_timer` / `_generation` 防竞态），锁外 `close()` 并 `join` `_standby_thread` 消除线程/子进程残留；一次性 CLI `diffguard verify` 传 `None`。
+- **`cli/init_setup.py`**：拒绝覆盖畸形 `.mcp.json`（抛 `ValueError`）；改用 `git rev-parse --git-path hooks` 兼容 `git worktree`。
+- **共享纯 stdlib 模块 `src/diffguard/_kernel_shared.py`**：去重 Tier A/B 与 Tier C 共享的 oracle、变异与判决逻辑，总源码 **`4,999` 行**（`< 5,000`），运行时依赖保持 **`1` 个**（`mcp>=1.9.0`），MCP Schema 保持 **`256` 字符**，`diffguard --help` 冷启动 **P50 = `207.5 ms`**。
+- **质量门禁与覆盖率**：`ruff format --check --no-cache .`、`ruff check --no-cache .`、`mypy --strict src/diffguard` 零错误；`pytest` **48 passed in 75.57s**，总覆盖率 **`64%`**（`cli/main.py` **96%**、`cli/init_setup.py` **92%**、`_kernel_shared.py` **92%**、`diff_ast.py` **88%**、`verify_dsl.py` **88%**、`mcp/server.py` **85%**、`daemon_pool.py` **84%**）。
+- **CI Node 24 升级**：`.github/workflows/ci.yml` 与 `.github/workflows/reusable-diffguard.yml` 升级至 `actions/checkout@v7` 与 `astral-sh/setup-uv@v10.4.2`。

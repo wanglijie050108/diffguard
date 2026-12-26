@@ -1,4 +1,4 @@
-# DiffGuard v3.0.0
+# DiffGuard v3.1.0
 
 > **Deterministic, Low-Token `HEAD` Counterfactual Test Verifier for Python Coding Agents**
 > 面向 Claude Code / Cursor / Antigravity 的极速、低 Token、纯确定性 Python Diff 验证内核（**0 内置 LLM、0 Docker 依赖、原生 Windows + Linux/macOS**）
@@ -11,35 +11,39 @@
 
 ## 定位与核心架构
 
-DiffGuard v3.0.0 采用 **JiTTest / Catching Tests（`HEAD` 反事实差分对拍）** 路线（区别于 Meta ACH 的 LLM 语义变异生成）：用工作区新增测试同时运行当前代码（`NEW`）与 `HEAD` 旧版代码（`OLD`），确认测试**在 `NEW` 通过且在 `OLD` 的 `call` 阶段真实失败**，并内置伪失败护栏与 Tier-1 边界变异兜底。
+DiffGuard v3.1.0 采用 **JiTTest / Catching Tests（`HEAD` 反事实差分对拍）** 路线（区别于 Meta ACH 的 LLM 语义变异生成）：用工作区新增测试同时运行当前代码（`NEW`）与 `HEAD` 旧版代码（`OLD`），确认测试**在 `NEW` 通过且在 `OLD` 的 `call` 阶段真实失败**，并内置伪失败护栏与 Tier-1 边界变异兜底。
 
 ### 单仓双层架构（Progressive Tool Exposure）
 
 1. **Layer 1（默认核心，`diffguard mcp`）**：仅暴露 **1 个工具 `diffguard_verify`**（紧凑 JSON Schema **`256` 字符**），返回单行 Delta DSL（`PASS` / `WARN` / `WEAK_ORACLE` / `FAIL`），避免拖累已具备读文件能力的 Coding Agent 上下文预算。
-   - **中性 Standby 热进程池 + 三层安全切换**（无 `os.fork()`，原生支持 Windows 与 POSIX）：
+   - **单次 `git` 快照 + 双层 LRU 缓存（v3.1）**：以 `git status --porcelain=v2 -z --branch --untracked-files=all` + 批量二进制 `git cat-file --batch` + 首尾裁剪 `SequenceMatcher(autojunk=False)` 替换 9+ 次顺序 `git` 调用，Turn 2 仅改叶子测试时 `git` 调用降至 **`1` 次**，同机实测 `analyze_repo_diff` 提速 **`5.37×–8.14×`**。
+   - **中性 Standby 热进程池 + 空闲 TTL + 三层安全切换**（无 `os.fork()`，原生支持 Windows 与 POSIX）：
+     - `DaemonPool` 默认 `idle_timeout_sec=600.0`（`_in_flight` / `_generation` 防竞态，锁外回收并等待 `_standby_thread` 退出，一次性 CLI 传 `None`）；
      - **Tier A**：纯函数/方法体改动 → `fn.__code__` 原地热替换；
      - **Tier B**：涉及新增方法、`@cached_property`、`super()`、默认参数或装饰器 → 局部切片编译 + `setattr` / `__class__` 闭包重绑 / 顶层函数原地替换；
      - **Tier C（`COLD_ISOLATED`）**：模块顶层逻辑、元类/`__slots__`、带装饰器顶层函数等 → 临时影子目录 + `_ShadowMetaPathFinder`（`sys.meta_path[0]` 拦截 pytest `prepend` 模式），**零覆写用户工作区**。
    - **防假放行护栏**：
      - `NO_ASSERTION` 检查：无断言测试直接判 `WEAK_ORACLE`；
-     - `SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD` 伪失败拦截：新增符号/参数在 `HEAD` 触发 `AttributeError` / `NameError` / `ImportError` / 签名 `TypeError` 时，不误判为有效 `OLD=FAIL`，自动转交 Tier-1 AST 边界变异验证；
-     - 失败态精简 `repair_context`：`--tb=no` 下直接从 `call.excinfo` 提取异常类型、文件/行号、摘要与 1-hop 签名/fixture 提示。
+     - `SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD` 伪失败拦截：新增符号/参数在 `HEAD` 触发 `AttributeError` / `NameError` / `ImportError` / 签名 `TypeError` 时，不误判为有效 `OLD=FAIL`，并在 `OLD` 上非短路继续执行兄弟测试、按修改文件优先的轮询策略分配 Tier-1 变异预算；
+     - **`HEAD_COLLECTION_MASKED` 混合提交保护（v3.1）**：当 `diff_kind=MIXED` 且测试顶层 `import` 新增符号导致 `HEAD` 收集期 `ImportError` 遮蔽兄弟测试时，直接判 `WEAK_ORACLE` 并提示将 `import` 移入测试函数体；
+     - 失败态精简 `repair_context`：`--tb=no` 下直接从 `call.excinfo` 提取异常类型、文件/行号、摘要与 1-hop 签名/fixture 提示；
+     - `diffguard init` 拒覆畸形 `.mcp.json`，并通过 `git rev-parse --git-path hooks` 兼容 `git worktree`。
 2. **Layer 2（按需启用，Opt-in）**：纯静态 AST Micro-Slicer，通过 `diffguard slice` CLI 或 `diffguard mcp --with-context`（追加 `diffguard_context`，`294` 字符 Schema）按需挂载，默认关闭。
 
 ---
 
-## v2.4.0 → v3.0.0 工程瘦身指标
+## v2.4.0 → v3.0.0 → v3.1.0 工程指标
 
-| 指标 | v2.4.0 | **v3.0.0** | 变化 |
+| 指标 | v2.4.0 | v3.0.0 | **v3.1.0** |
 | :--- | :---: | :---: | :---: |
-| 源码净行数（`src/diffguard/`） | `14,316` LOC | **`4,669` LOC**（13 模块） | **`-67.4%`** |
-| 运行时依赖（`pyproject.toml`） | `10` 个 | **`1` 个**（仅 `mcp>=1.9.0`） | **`-90.0%`**（纯 stdlib `argparse` CLI） |
-| CLI 冷启动（`diffguard --help`，5 次中位） | `545 ms` | **`124 ms`** | **`4.4×` 更快** |
-| MCP 默认工具面 | `4` 工具 | **`1` 工具**（`diffguard_verify`, `256c`） | 协议税大幅压缩 |
-| 热态单轮内核（`pool.verify`, `reused_worker=True`） | `1,308 ms` (`FAST_ADDED_NODEIDS` 工具 P50) | **`61–174 ms` P50**（vs 冷影子 `A_HEAD` `1,267–1,294 ms`） | **`7×–21×` 快于冷影子对拍**¹ |
-| 跨平台进程隔离 | 本地沙箱 / Docker | 原生 Windows（`taskkill /F /T`）+ POSIX（`os.killpg`） | 0 Docker、0 `fork` |
-
-¹ 端到端 `gate_ms`（`388–556 ms`）含每轮重复调用 `analyze_repo_diff`（`git diff` + AST 解析 ~`300–400 ms`），该项已列入 v3.1 缓存优化候选。
+| 源码净行数（`src/diffguard/`） | `14,316` LOC | `4,669` LOC（13 模块） | **`4,999` LOC**（14 模块，含 `_kernel_shared.py`） |
+| 运行时依赖（`pyproject.toml`） | `10` 个 | `1` 个（`mcp>=1.9.0`） | **`1` 个**（仅 `mcp>=1.9.0`） |
+| CLI 冷启动（`diffguard --help`，5 次中位） | `545 ms` | `124 ms` | **`207.5 ms`**（`< 250 ms`） |
+| MCP 默认工具面 | `4` 工具 | `1` 工具（`256c`） | **`1` 工具**（`diffguard_verify`, `256c`） |
+| Turn-2 `git` 调用 / `analyze_repo_diff`（Windows 同口径） | — | `9–10` 次 / `708–988 ms` | **`1` 次 / `121–132 ms`**（**`5.37×–8.14×`**） |
+| 热态单轮内核（`pool.verify`, `reused_worker=True`） | `1,308 ms`（工具 P50） | `61–174 ms` P50 | `compile` 命中缓存 `1.0–1.2 ms`，`new+old+mut` `10.2–17.5 ms` |
+| 单测与覆盖率 | — | 25 passed | **48 passed**，总覆盖率 **`64%`**（`cli/main.py` 96%，`cli/init_setup.py` 92%） |
+| 跨平台进程隔离 / CI | 本地沙箱 / Docker | 原生 Windows + POSIX | 原生 Windows + POSIX + **Node 24 CI**（`checkout@v7`, `setup-uv@v10.4.2`） |
 
 ---
 
@@ -121,10 +125,11 @@ DiffGuard v3.0.0 **不试图替代**成熟的选测、覆盖率或全量变异�
 2. **内核真实净价值**：在严格对称的 `A_HEAD vs C2` 上，32 题合并捕获率完全一致（`22/32 = 68.75%`，`discordant=0`），`C2` 凭借热进程池将单轮纯验证内核压至 **`61–174 ms`**（对比 `A_HEAD` 冷影子 `1,267–1,294 ms` 快 **`7×–21×`**），且在关闭 `HEAD` 的新功能模式（`C1`）下亦保持 `22/32` 捕获率。
 3. **口径透明披露**：`v3_holdout12` / `v3_oss20` 中 `A` 轮次与 Token 高于 `C2` 主要源自 `PARTIAL_RETAINED` 停止条件不对称（4 题占 `holdout12` 差额的 `105.5%`，2 题占 `oss20` 差额的 `91.5%`）及 `rep=1` Turn-1 采样方差，**不应将其宣传为内核自身的 `-35%` / `-14.7%` Token 降幅**；所有 McNemar 检验均 `p = 1.0`（未达统计显著）。
 
-### 已知局限与 v3.1 路线图
-- **混合提交的收集期 `ImportError` 边界**（`typer_1edb5992`）：新增 helper 被测试文件顶层 `import` 时，`HEAD` 在收集期报 `ImportError`，回退 Tier-1 变异放行可能掩盖同提交旧逻辑行为回归。
-- **`analyze_repo_diff` 重复开销**：当前每轮重复执行 `git diff` + AST 解析占端到端 `gate_ms` 约 `300–400 ms`，v3.1 计划按 `(HEAD_sha, src_mtime/hash)` 缓存以逼近 `<150 ms` 端到端热态响应。
-- **盲写生成上限与 `rep=1` 方差**：详细归因见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §14.6。
+### 已解决项（v3.1.0）与仍存局限
+- ✅ **已解决 — 混合提交收集期 `ImportError` 遮蔽（`typer_1edb5992`）**：已上线 `diff_kind=MIXED` + `HEAD_COLLECTION_MASKED`（判 `WEAK_ORACLE` 并提示内移 `import`）、`OLD` 伪失败非短路与修改文件优先轮询变异。
+- ✅ **已解决 — `analyze_repo_diff` 重复 `git` 子进程开销**：已合并为单次 `status --porcelain=v2` + `cat-file --batch` + 双层 LRU 缓存，Turn-2 `git` 调用降至 `1` 次（`708–988 ms → 121–132 ms`）。
+- ✅ **已解决 — `DaemonPool` 常驻空闲回收与 `init` 边界**：默认 `600s` 空闲 TTL、`init_setup` 拒覆畸形 `.mcp.json` 与 worktree hook 路径兼容、CI 升级至 Node 24。
+- **仍存局限**：① 本机 Windows 单次 `git.exe` 启动物理下限约 `69–110 ms`，且大测试文件（含重插件 venv）的 `perform_collect` 仍主导端到端 Turn-2 耗时（`377–679 ms`）；② 无交互盲写场景下 `deepseek-chat` 的生成上限与 `rep=1` 采样方差见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §14.6。
 
 ---
 

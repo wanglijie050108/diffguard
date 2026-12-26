@@ -13,7 +13,7 @@ from typing import Any
 
 _CURSOR_RULE_CONTENT = """\
 ---
-description: Verify Python changes with DiffGuard v3.0
+description: Verify Python changes with DiffGuard v3.1
 globs: "**/*.py"
 alwaysApply: false
 ---

@@ -1,4 +1,4 @@
-"""Ultra-fast stdlib argparse CLI for DiffGuard v3.0 (verify, slice, mcp, init)."""
+"""Ultra-fast stdlib argparse CLI for DiffGuard v3.1 (verify, slice, mcp, init)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="diffguard",
-        description="DiffGuard v3.0: Ultra-fast deterministic diff-verification kernel (CLI + MCP)",
+        description="DiffGuard v3.1: Ultra-fast deterministic diff-verification kernel (CLI + MCP)",
     )
     parser.add_argument(
         "-V",
@@ -183,7 +183,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         enable_antigravity=not bool(args.no_antigravity),
         enable_pre_push=bool(args.pre_push),
     )
-    print(f"DiffGuard v3.0 initialized in: {resolved}")
+    print(f"DiffGuard v3.1 initialized in: {resolved}")
     for item in items:
         print(f"  - {item}")
     return 0
