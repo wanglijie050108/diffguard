@@ -9,6 +9,7 @@ import subprocess
 import sys
 import sysconfig
 from pathlib import Path
+from typing import Literal
 
 _BUILTINS_SKIP = frozenset(
     {
@@ -254,25 +255,104 @@ def static_site_packages_1hop_lookup(
     return found
 
 
+def _detect_test_style(tree: ast.Module) -> Literal["pytest", "unittest", "mixed"]:
+    """Classify a test module as top-level pytest, unittest.TestCase, or mixed."""
+    has_top = any(
+        isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name.startswith("test_")
+        for s in tree.body
+    )
+    has_ut = False
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        fns = [
+            s
+            for s in stmt.body
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name.startswith("test_")
+        ]
+        if not fns:
+            continue
+        if any(k in ast.unparse(b) for b in stmt.bases for k in ("TestCase", "TestMixin")) or any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "self"
+            and n.func.attr.startswith("assert")
+            for fn in fns
+            for n in ast.walk(fn)
+        ):
+            has_ut = True
+            break
+    return "mixed" if (has_ut and has_top) else ("unittest" if has_ut else "pytest")
+
+
+def _contains_orphan_self(code: str) -> bool:
+    """Return True if snippet references `self` outside an enclosing class body."""
+    if "self" not in code:
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        try:
+            tree = ast.parse(
+                "\n".join(ln[4:] if ln.startswith("    ") else ln for ln in code.splitlines())
+            )
+        except SyntaxError:
+            return bool(re.search(r"\bself\.", code))
+
+    def _walk(node: ast.AST) -> bool:
+        if isinstance(node, ast.ClassDef):
+            return False
+        if isinstance(node, ast.Name) and node.id == "self":
+            return True
+        return any(_walk(child) for child in ast.iter_child_nodes(node))
+
+    return _walk(tree)
+
+
+def _target_packages_from_src_files(src_files: list[str]) -> tuple[str, ...]:
+    pkgs = (
+        (ps[1] if ps[0] == "src" and len(ps) > 1 else ps[0]).removesuffix(".py")
+        for sf in src_files
+        if (ps := [p for p in sf.replace("\\", "/").split("/") if p])
+    )
+    return tuple(dict.fromkeys(p for p in pkgs if p))
+
+
+def _is_priority_import(stmt: ast.Import | ast.ImportFrom, target_pkgs: set[str]) -> bool:
+    keep = target_pkgs | {"pytest", "unittest"}
+    if isinstance(stmt, ast.Import):
+        return any(a.name.split(".", 1)[0] in keep for a in stmt.names)
+    return stmt.level > 0 or bool(stmt.module and stmt.module.split(".", 1)[0] in keep)
+
+
 def _extract_test_helpers_and_header(
     tf_src: str,
     changed_syms: set[str],
     *,
+    target_packages: tuple[str, ...] = (),
     max_header_chars: int = 750,
     max_helper_lines: int = 25,
-) -> tuple[str, str]:
-    """Extract top imports/globals + referenced non-test helpers (no <=12-line cutoff)."""
+) -> tuple[str, str, Literal["pytest", "unittest", "mixed"]]:
+    """Extract prioritized imports/globals + safe helpers + top-level skeleton."""
     tree = ast.parse(tf_src)
+    style = _detect_test_style(tree)
     lines = tf_src.splitlines()
-    header_parts: list[str] = []
+    priority_imports: list[str] = []
+    other_imports: list[str] = []
+    top_assigns: list[str] = []
     helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     helper_calls: dict[str, int] = {}
+    target_pkgs = set(target_packages)
 
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             seg = "\n".join(lines[stmt.lineno - 1 : int(stmt.end_lineno or stmt.lineno)])
             if "TYPE_CHECKING" not in seg:
-                header_parts.append(seg)
+                if _is_priority_import(stmt, target_pkgs):
+                    priority_imports.append(seg)
+                else:
+                    other_imports.append(seg)
         elif isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.lineno <= 120:
             end_l = int(stmt.end_lineno or stmt.lineno)
             seg = "\n".join(lines[stmt.lineno - 1 : end_l])
@@ -280,8 +360,8 @@ def _extract_test_helpers_and_header(
                 any(k in seg for k in ("runner", "CliRunner", "app", "Typer", "Console"))
                 or len(seg) <= 80
             ):
-                if len(header_parts) < 25:
-                    header_parts.append(seg)
+                if len(top_assigns) < 12:
+                    top_assigns.append(seg)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not stmt.name.startswith(
             "test_"
         ):
@@ -305,23 +385,39 @@ def _extract_test_helpers_and_header(
         ),
     )
     helper_snippets: list[str] = []
-    for fn in ranked_helpers[:2]:
+    for fn in ranked_helpers:
         end_l = int(fn.end_lineno or fn.lineno)
         body_end = min(end_l, fn.lineno + max_helper_lines - 1)
         snippet = "\n".join(lines[fn.lineno - 1 : body_end])
+        if _contains_orphan_self(snippet):
+            continue
         if body_end < end_l:
             snippet += "\n    # ..."
         helper_snippets.append(snippet)
+        if len(helper_snippets) >= 2:
+            break
 
-    header = "\n".join(header_parts)
-    if len(header) > max_header_chars:
-        header = header[:max_header_chars] + "\n# ..."
+    # Pack priority imports first so target-package imports never get truncated out
+    packed_parts: list[str] = []
+    used = 0
+    for seg in (*priority_imports, *other_imports, *top_assigns):
+        sep = 1 if packed_parts else 0
+        if used + sep + len(seg) <= max_header_chars:
+            packed_parts.append(seg)
+            used += sep + len(seg)
+        elif not packed_parts:
+            packed_parts.append(seg[:max_header_chars] + "\n# ...")
+            break
+    header = "\n".join(packed_parts)
+    if len(packed_parts) < len(priority_imports) + len(other_imports) + len(top_assigns):
+        header += "\n# ..."
     if helper_snippets:
         header = (header + "\n\n# Helpers:\n" + "\n\n".join(helper_snippets)).strip()
 
     best_score = -1
     best_code = ""
-    for node in ast.walk(tree):
+    # Only consider top-level test functions so unittest.TestCase methods are never orphaned
+    for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
             "test_"
         ):
@@ -330,6 +426,8 @@ def _extract_test_helpers_and_header(
             if end_l - start_l + 1 > 35:
                 continue
             raw = "\n".join(lines[start_l - 1 : end_l])
+            if _contains_orphan_self(raw):
+                continue
             score = sum(3 for leaf in sym_leaves if leaf in raw.lower())
             if "runner.invoke" in raw or "CliRunner" in raw:
                 score += 1
@@ -349,10 +447,17 @@ def _extract_test_helpers_and_header(
                             skip_paren = False
                         continue
                     kept.append(ln)
-                best_code = "\n".join(kept)
+                cand_code = "\n".join(kept)
+                if not _contains_orphan_self(cand_code):
+                    best_code = cand_code
     if len(best_code) > 550:
         best_code = best_code[:550] + "\n    # ..."
-    return header, best_code
+    if not best_code and style == "unittest":
+        best_code = (
+            "# Target test file uses unittest.TestCase; write standalone top-level "
+            "def test_*() pytest functions using plain `assert` (do NOT reference `self`)."
+        )
+    return header, best_code, style
 
 
 def build_micro_slice(
@@ -496,8 +601,11 @@ def build_micro_slice(
             else ""
         )
     ) or ""
-    header, skeleton = (
-        _extract_test_helpers_and_header(tf_src, changed_syms) if tf_src else ("", "")
+    target_pkgs = _target_packages_from_src_files(src_files)
+    header, skeleton, test_style = (
+        _extract_test_helpers_and_header(tf_src, changed_syms, target_packages=target_pkgs)
+        if tf_src
+        else ("", "", "pytest")
     )
     sections = [
         "\n\n".join(fn_slices),
@@ -513,4 +621,5 @@ def build_micro_slice(
         "changed_symbols": sorted(changed_syms),
         "repo_sigs": repo_sigs[:6],
         "ext_sigs": ext_sigs[:4],
+        "test_style": test_style,
     }

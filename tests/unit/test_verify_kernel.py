@@ -94,7 +94,9 @@ def test_new_baseline_failure_completeness_and_repair_context(tmp_path: Path) ->
         r_assert = pool.verify(analyze_repo_diff(repo))
         assert r_assert["verdict"] == "FAIL"
         dsl_assert = format_delta_dsl(r_assert)
-        assert "\n" not in dsl_assert
+        assert len(dsl_assert.splitlines()) <= 15
+        assert len(dsl_assert) <= 900
+        assert dsl_assert.startswith("FAIL | scope=")
         assert "tests/test_calc.py::test_bad_assert" in dsl_assert
         assert "test_calc.py:7" in dsl_assert
         assert "AssertionError" in dsl_assert
@@ -792,3 +794,692 @@ def test_daemon_pool_idle_ttl_reap_rewarm_and_inflight_guard(tmp_path: Path) -> 
     time.sleep(0.1)
     leaked = [t.name for t in threading.enumerate() if t.name == "dg-v3-standby" and t.is_alive()]
     assert not leaked, f"Leaked standby threads: {leaked}"
+
+
+def test_hot_worker_reused_turn2_resolves_conftest_fixture(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "svc.py").write_text(
+        "def greet(name: str) -> str:\n    return name\n", encoding="utf-8"
+    )
+    (repo / "tests" / "conftest.py").write_text(
+        "import pytest\n\n@pytest.fixture\ndef sample_name() -> str:\n    return 'world'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "pkg" / "svc.py").write_text(
+        "def greet(name: str) -> str:\n    return f'hi {name}'\n", encoding="utf-8"
+    )
+    tf = repo / "tests" / "test_svc.py"
+    tf.write_text(
+        "from pkg.svc import greet\n\n"
+        "def test_t1(sample_name: str) -> None:\n"
+        "    assert isinstance(greet(sample_name), str)\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        r1 = pool.verify(analyze_repo_diff(repo))
+        assert r1["verdict"] == "WEAK_ORACLE"
+        assert r1["reused_worker"] is False
+
+        tf.write_text(
+            "from pkg.svc import greet\n\n"
+            "def test_t1(sample_name: str) -> None:\n"
+            "    assert isinstance(greet(sample_name), str)\n\n"
+            "def test_t2(sample_name: str) -> None:\n"
+            "    assert greet(sample_name) == 'hi world'\n",
+            encoding="utf-8",
+        )
+        r2 = pool.verify(analyze_repo_diff(repo))
+        assert r2["reused_worker"] is True
+        assert r2["verdict"] == "PASS", r2
+        assert r2.get("exc") != "FixtureLookupError"
+    finally:
+        pool.close()
+
+
+def test_hot_worker_stdin_read_fails_fast_instead_of_timeout(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "inp.py").write_text(
+        "def ask() -> str:\n    return input('? ')\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "pkg" / "inp.py").write_text(
+        "def ask() -> str:\n    return input('? ').strip()\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_inp.py").write_text(
+        "from pkg.inp import ask\n\ndef test_reads_stdin() -> None:\n    assert ask() == 'y'\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        t0 = time.perf_counter()
+        res = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        elapsed = time.perf_counter() - t0
+        assert res["verdict"] == "FAIL"
+        assert res["exc"] == "OSError"
+        assert "stdin" in format_delta_dsl(res).lower()
+        assert elapsed < 4.5
+    finally:
+        pool.close()
+
+
+def test_hot_worker_all_tests_skipped_returns_fail(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "sk.py").write_text("def fn(x: int) -> int:\n    return x\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "pkg" / "sk.py").write_text(
+        "def fn(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_sk.py").write_text(
+        "import pytest\nfrom pkg.sk import fn\n\n"
+        "@pytest.mark.skip(reason='linux only')\n"
+        "def test_skipped() -> None:\n"
+        "    assert fn(1) == 2\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        res = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        assert res["verdict"] == "FAIL"
+        assert res["reason"] == "ALL_TESTS_SKIPPED"
+        assert "linux only" in format_delta_dsl(res)
+    finally:
+        pool.close()
+
+
+def test_weak_oracle_emits_diff_cov_and_counterfactual_diff(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "mathx.py").write_text(
+        "def compute(x: int) -> int:\n    if x > 10:\n        return x * 2\n    return x\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "pkg" / "mathx.py").write_text(
+        "def compute(x: int) -> int:\n    if x > 10:\n        return x * 3\n    return x\n",
+        encoding="utf-8",
+    )
+    tf = repo / "tests" / "test_mathx.py"
+    tf.write_text(
+        "from pkg.mathx import compute\n\n"
+        "def test_unasserted_diff() -> None:\n"
+        "    out = compute(20)\n"
+        "    assert out > 0\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        r_diff = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        assert r_diff["verdict"] == "WEAK_ORACLE"
+        dsl_diff = format_delta_dsl(r_diff)
+        assert "DIFF_NOT_ASSERTED" in dsl_diff
+        assert "NEW=60" in dsl_diff and "OLD=40" in dsl_diff
+        assert "diff_cov=" in dsl_diff and "ALL_HIT" in dsl_diff
+
+        tf.write_text(
+            "from pkg.mathx import compute\n\n"
+            "def test_unreached_branch() -> None:\n"
+            "    assert compute(2) == 2\n",
+            encoding="utf-8",
+        )
+        r_unr = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        assert r_unr["verdict"] == "WEAK_ORACLE"
+        dsl_unr = format_delta_dsl(r_unr)
+        assert "0/1 UNREACHED" in dsl_unr
+        assert "SAME_OUTPUT" in dsl_unr
+    finally:
+        pool.close()
+
+
+def test_weak_oracle_void_all_hit_emits_side_effect_not_asserted(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "buf.py").write_text(
+        "def emit(items: list[str], msg: str) -> None:\n"
+        '    """Emit doc."""\n'
+        "    # old comment\n"
+        "    items.append(msg)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "pkg" / "buf.py").write_text(
+        "def emit(items: list[str], msg: str) -> None:\n"
+        '    """Emit doc updated."""\n'
+        "    # new comment\n"
+        "    items.append(msg.upper())\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_buf.py").write_text(
+        "from pkg.buf import emit\n\n"
+        "def test_weak_void() -> None:\n"
+        "    items: list[str] = []\n"
+        "    emit(items, 'hi')\n"
+        "    assert len(items) == 1\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        res = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        dsl = format_delta_dsl(res)
+        assert res["verdict"] == "WEAK_ORACLE"
+        assert "1/1 ALL_HIT" in dsl
+        assert "DIFF_STATE_NOT_ASSERTED" in dsl
+        assert "NEW=['HI']" in dsl and "OLD=['hi']" in dsl
+    finally:
+        pool.close()
+
+
+def test_new_fail_emits_locals_hint_import_hint_and_caller_hint(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "err.py").write_text(
+        "class SpecialError(Exception):\n    pass\n", encoding="utf-8"
+    )
+    (repo / "pkg" / "core.py").write_text(
+        "def _helper(x: int) -> int:\n"
+        "    return x + 1\n\n"
+        "def run_api(x: int) -> int:\n"
+        "    return _helper(x)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "pkg" / "core.py").write_text(
+        "def _helper(x: int) -> int:\n"
+        "    return x + 2\n\n"
+        "def run_api(x: int) -> int:\n"
+        "    return _helper(x)\n",
+        encoding="utf-8",
+    )
+    tf = repo / "tests" / "test_core.py"
+    tf.write_text(
+        "def test_missing_import() -> None:\n    err = SpecialError('boom')\n    assert err\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        r_imp = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        dsl_imp = format_delta_dsl(r_imp)
+        assert r_imp["verdict"] == "FAIL"
+        assert "IMPORT_HINT: from pkg.err import SpecialError" in dsl_imp
+        assert "caller=CALLED_BY: run_api(x: int) -> _helper" in dsl_imp
+
+        tf.write_text(
+            "from pkg.core import run_api\n\n"
+            "def test_bad_assert_locals() -> None:\n"
+            "    actual = run_api(3)\n"
+            "    assert actual == 4\n\n"
+            "def test_second_fail() -> None:\n"
+            "    raise TypeError('second')\n",
+            encoding="utf-8",
+        )
+        r_loc = pool.verify(analyze_repo_diff(repo), timeout_sec=5.0)
+        dsl_loc = format_delta_dsl(r_loc)
+        assert "locals=actual=5" in dsl_loc
+        assert "also_failed=test_second_fail @ tests/test_core.py:8: TypeError: second" in dsl_loc
+    finally:
+        pool.close()
+
+
+def test_preloaded_pytest_dependency_repo_is_not_shadowed(tmp_path: Path) -> None:
+    """Target repo defining `iniconfig` (pre-loaded by `import pytest`) must not be shadowed."""
+    import shutil
+
+    import iniconfig as real_iniconfig
+
+    repo = tmp_path / "iniconfig_repo"
+    pkg_dir = repo / "src" / "iniconfig"
+    pkg_dir.mkdir(parents=True)
+    real_pkg_dir = Path(real_iniconfig.__file__).parent
+    for py_file in real_pkg_dir.glob("*.py"):
+        shutil.copy2(py_file, pkg_dir / py_file.name)
+    init_file = pkg_dir / "__init__.py"
+    base_init = init_file.read_text(encoding="utf-8")
+    (repo / "tests").mkdir()
+    init_file.write_text(
+        base_init + "\n\ndef custom_parse(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_ini.py").write_text(
+        "from iniconfig import custom_parse\n\n"
+        "def test_base() -> None:\n    assert custom_parse(1) == 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@dg.local")
+    _git(repo, "config", "user.name", "DG")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    init_file.write_text(
+        base_init + "\n\ndef custom_parse(x: int) -> int:\n    return x + 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_ini.py").write_text(
+        "from iniconfig import custom_parse\n\n"
+        "def test_base() -> None:\n    assert custom_parse(1) == 2\n\n"
+        "def test_new_behavior() -> None:\n    assert custom_parse(3) == 5\n",
+        encoding="utf-8",
+    )
+
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        r = pool.verify(analyze_repo_diff(repo), timeout_sec=10.0)
+        assert r["verdict"] == "PASS", format_delta_dsl(r)
+        assert r["old_failed"] is True
+        assert r["old_catch_valid"] is True
+    finally:
+        pool.close()
+
+
+def test_v34_guard_trace_lru_cache_and_stream_counterfactual(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "guard_mod.py").write_text(
+        "from functools import lru_cache\n\n"
+        "@lru_cache(maxsize=16)\n"
+        "def dispatch(x: int, mode: str = 'normal') -> int:\n"
+        "    if mode == 'special':\n"
+        "        return x + 1\n"
+        "    return x\n\n"
+        "class Writer:\n"
+        "    def __init__(self, stream: object) -> None:\n"
+        "        self.file = stream\n\n"
+        "    def emit(self, text: str, markup: bool = False) -> None:\n"
+        "        if markup:\n"
+        "            self.file.write(f'<{text}>')  # type: ignore[attr-defined]\n"
+        "        else:\n"
+        "            self.file.write(text)  # type: ignore[attr-defined]\n",
+        encoding="utf-8",
+    )
+    tf = repo / "tests" / "test_guard_mod.py"
+    tf.write_text(
+        "from pkg.guard_mod import dispatch\n\n"
+        "def test_base() -> None:\n    assert dispatch(2) == 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    (repo / "pkg" / "guard_mod.py").write_text(
+        "from functools import lru_cache\n\n"
+        "@lru_cache(maxsize=16)\n"
+        "def dispatch(x: int, mode: str = 'normal') -> int:\n"
+        "    if mode == 'special':\n"
+        "        return x + 10\n"
+        "    return x\n\n"
+        "class Writer:\n"
+        "    def __init__(self, stream: object) -> None:\n"
+        "        self.file = stream\n\n"
+        "    def emit(self, text: str, markup: bool = False) -> None:\n"
+        "        if markup:\n"
+        "            self.file.write(f'<{text}>')  # type: ignore[attr-defined]\n"
+        "        else:\n"
+        "            self.file.write(text)  # type: ignore[attr-defined]\n",
+        encoding="utf-8",
+    )
+
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        # 1. guard_trace captures mode='normal' when changed line under `if` is unreached
+        tf.write_text(
+            "from pkg.guard_mod import dispatch\n\n"
+            "def test_base() -> None:\n    assert dispatch(2) == 2\n\n"
+            "def test_weak_guard() -> None:\n    assert dispatch(3, mode='normal') == 3\n",
+            encoding="utf-8",
+        )
+        r_guard = pool.verify(analyze_repo_diff(repo), timeout_sec=10.0)
+        assert r_guard["verdict"] == "WEAK_ORACLE"
+        assert "0/1 UNREACHED" in r_guard["diff_cov"]
+        assert "mode='normal'" in r_guard["guard_trace"]
+        assert "guard=" in format_delta_dsl(r_guard)
+
+        # 2. lru_cache-decorated function must report 1/1 ALL_HIT on second verify (cache cleared!)
+        tf.write_text(
+            "from pkg.guard_mod import dispatch\n\n"
+            "def test_base() -> None:\n    assert dispatch(2) == 2\n\n"
+            "def test_fail_cached() -> None:\n"
+            "    assert dispatch(5, mode='special') == 15\n"
+            "    assert dispatch(5, mode='special') == 999\n",
+            encoding="utf-8",
+        )
+        r_cache = pool.verify(analyze_repo_diff(repo), timeout_sec=10.0)
+        assert r_cache["verdict"] == "FAIL"
+        assert "1/1 ALL_HIT" in r_cache["diff_cov"]
+
+        # 3. Stream counterfactual: revert dispatch and change Writer.emit default behavior
+        (repo / "pkg" / "guard_mod.py").write_text(
+            "from functools import lru_cache\n\n"
+            "@lru_cache(maxsize=16)\n"
+            "def dispatch(x: int, mode: str = 'normal') -> int:\n"
+            "    if mode == 'special':\n"
+            "        return x + 1\n"
+            "    return x\n\n"
+            "class Writer:\n"
+            "    def __init__(self, stream: object) -> None:\n"
+            "        self.file = stream\n\n"
+            "    def emit(self, text: str, markup: bool = False) -> None:\n"
+            "        if markup:\n"
+            "            self.file.write(f'<{text}>')  # type: ignore[attr-defined]\n"
+            "        else:\n"
+            "            self.file.write(f'[{text}]')  # type: ignore[attr-defined]\n",
+            encoding="utf-8",
+        )
+        tf.write_text(
+            "import io\n"
+            "from pkg.guard_mod import Writer\n\n"
+            "def test_stream_diff() -> None:\n"
+            "    buf = io.StringIO()\n"
+            "    Writer(buf).emit('hi')\n"
+            "    assert buf.getvalue() != ''\n",
+            encoding="utf-8",
+        )
+        r_stream = pool.verify(analyze_repo_diff(repo), timeout_sec=10.0)
+        assert r_stream["verdict"] == "WEAK_ORACLE"
+        assert "DIFF_STREAM_NOT_ASSERTED" in r_stream["counterfactual_diff"]
+        assert "[hi]" in r_stream["counterfactual_diff"]
+
+        # 4. Stream identical on NEW & OLD (markup=True bypasses changed else branch)
+        tf.write_text(
+            "import io\n"
+            "from pkg.guard_mod import Writer\n\n"
+            "def test_stream_same() -> None:\n"
+            "    buf = io.StringIO()\n"
+            "    Writer(buf).emit('hi', markup=True)\n"
+            "    assert buf.getvalue() == '<hi>'\n",
+            encoding="utf-8",
+        )
+        r_same = pool.verify(analyze_repo_diff(repo), timeout_sec=10.0)
+        assert r_same["verdict"] == "WEAK_ORACLE"
+        assert "0/1 UNREACHED" in r_same["diff_cov"]
+        assert "markup=True" in r_same["guard_trace"]
+    finally:
+        pool.close()
+
+
+def test_v35_src_init_layout_and_shadow_dir(tmp_path: Path) -> None:
+    from diffguard.daemon_pool import _build_old_shadow_dir
+    from diffguard.utils import is_src_layout_root
+
+    repo = tmp_path / "val_repo"
+    (repo / "src" / "valpkg").mkdir(parents=True)
+    (repo / "src" / "__init__.py").write_text('"""root"""\n', encoding="utf-8")
+    (repo / "src" / "valpkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "valpkg" / "uri.py").write_text(
+        "def ok() -> bool:\n    return True\n", encoding="utf-8"
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_uri.py").write_text(
+        "from valpkg.uri import ok\ndef test_ok(): assert ok()\n", encoding="utf-8"
+    )
+    # Without src-layout config, src/__init__.py means real `src` package
+    assert is_src_layout_root(repo) is False
+    # With [tool.pytest] pythonpath = ["src"], it is a src-layout root
+    (repo / "pyproject.toml").write_text('[tool.pytest]\npythonpath = ["src"]\n', encoding="utf-8")
+    assert is_src_layout_root(repo) is True
+
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@dg.local")
+    _git(repo, "config", "user.name", "DG")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "src" / "valpkg" / "uri.py").write_text(
+        "def ok() -> bool:\n    return False\n", encoding="utf-8"
+    )
+    analysis = analyze_repo_diff(repo)
+    shadow = tmp_path / "shadow_old"
+    _build_old_shadow_dir(repo, "HEAD", analysis.patches, shadow)
+    assert (shadow / "valpkg" / "uri.py").is_file()
+    assert not (shadow / "src" / "valpkg" / "uri.py").exists()
+
+
+def test_v35_host_runtime_cold_isolation_and_asyncio_reset(tmp_path: Path) -> None:
+    # 1. Package named `pluggy` must route to COLD_ISOLATED even for Tier-A diff
+    pr = tmp_path / "pluggy_fake"
+    (pr / "src" / "pluggy").mkdir(parents=True)
+    (pr / "testing").mkdir()
+    (pr / "src" / "pluggy" / "__init__.py").write_text("", encoding="utf-8")
+    (pr / "src" / "pluggy" / "mod.py").write_text(
+        "def f(x: int) -> int:\n    return x\n", encoding="utf-8"
+    )
+    (pr / "testing" / "test_mod.py").write_text(
+        "from pluggy.mod import f\n\ndef test_f() -> None:\n    assert f(1) == 1\n",
+        encoding="utf-8",
+    )
+    _git(pr, "init", "-q")
+    _git(pr, "config", "user.email", "t@dg.local")
+    _git(pr, "config", "user.name", "DG")
+    _git(pr, "add", ".")
+    _git(pr, "commit", "-q", "-m", "base")
+    (pr / "src" / "pluggy" / "mod.py").write_text(
+        "def f(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    (pr / "testing" / "test_mod.py").write_text(
+        "from pluggy.mod import f\n\ndef test_f() -> None:\n    assert f(1) == 2\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "n1", idle_timeout_sec=None)
+    try:
+        # Fake `pluggy` lacks pytest's own PluginManager API, so cold worker fails fast
+        # while proving `_PYTEST_HOST_RUNTIME_PKGS` routed the Tier-A diff to COLD_ISOLATED.
+        r_plug = pool.verify(analyze_repo_diff(pr), timeout_sec=10.0)
+        assert r_plug["scope"].startswith("COLD_ISOLATED(")
+        assert r_plug.get("reused_worker") is not True
+    finally:
+        pool.close()
+
+    # 2. asyncio.run() followed by get_event_loop() across NEW/OLD must NOT false-pass
+    ar = _init_repo(tmp_path / "async_repo")
+    (ar / "pkg" / "amod.py").write_text("def val() -> int:\n    return 1\n", encoding="utf-8")
+    (ar / "tests" / "test_amod.py").write_text(
+        "import asyncio, warnings\n"
+        "from pkg.amod import val\n\n"
+        "def test_a_loop() -> None:\n"
+        "    with warnings.catch_warnings():\n"
+        "        warnings.simplefilter('ignore', DeprecationWarning)\n"
+        "        loop = asyncio.get_event_loop()\n"
+        "        assert loop is not None\n\n"
+        "def test_b_run() -> None:\n"
+        "    async def inner() -> int:\n"
+        "        return 42\n"
+        "    assert asyncio.run(inner()) == 42\n",
+        encoding="utf-8",
+    )
+    _git(ar, "add", ".")
+    _git(ar, "commit", "-q", "-m", "base")
+    (ar / "pkg" / "amod.py").write_text("def val() -> int:\n    return 2\n", encoding="utf-8")
+    pool2 = DaemonPool(sys.executable, neutral_dir=tmp_path / "n2", idle_timeout_sec=None)
+    try:
+        r_async = pool2.verify(
+            analyze_repo_diff(ar),
+            test_file="tests/test_amod.py",
+            nodeids=["tests/test_amod.py::test_a_loop", "tests/test_amod.py::test_b_run"],
+            timeout_sec=10.0,
+        )
+        assert r_async["verdict"] == "WEAK_ORACLE"
+    finally:
+        pool2.close()
+
+
+def test_v35_tier_c_weak_diag_multiline_guard_state_delta_and_repair(tmp_path: Path) -> None:
+    from diffguard.repair_context import build_repair_context
+
+    # 1. Tier C WEAK_ORACLE runs mutants & emits COLD_WEAK_ORACLE diag
+    tc = _init_repo(tmp_path / "tc_weak")
+    (tc / "pkg" / "decmod.py").write_text(
+        "from functools import lru_cache\n\n"
+        "@lru_cache(maxsize=8)\n"
+        "def calc(x: int) -> int:\n"
+        "    if x > 10:\n"
+        "        return x * 2\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    (tc / "tests" / "test_decmod.py").write_text(
+        "from pkg.decmod import calc\n\ndef test_small() -> None:\n    assert calc(1) == 2\n",
+        encoding="utf-8",
+    )
+    _git(tc, "add", ".")
+    _git(tc, "commit", "-q", "-m", "base")
+    (tc / "pkg" / "decmod.py").write_text(
+        "from functools import lru_cache\n\n"
+        "@lru_cache(maxsize=8)\n"
+        "def calc(x: int) -> int:\n"
+        "    if x > 10:\n"
+        "        return x * 3\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "n3", idle_timeout_sec=None)
+    try:
+        r_tc = pool.verify(
+            analyze_repo_diff(tc),
+            test_file="tests/test_decmod.py",
+            nodeids=["tests/test_decmod.py::test_small"],
+            timeout_sec=10.0,
+        )
+        assert r_tc["verdict"] == "WEAK_ORACLE"
+        assert "COLD_WEAK_ORACLE" in r_tc["counterfactual_diff"]
+        assert r_tc["total_mutants"] >= 1
+        assert "survived=" in format_delta_dsl(r_tc)
+    finally:
+        pool.close()
+
+    # 2. Multi-line `if (...)` guard trace + shallow mutable state delta
+    mg = _init_repo(tmp_path / "ml_guard")
+    (mg / "pkg" / "m.py").write_text(
+        "def fmt(items: list[int], flag: bool) -> int:\n"
+        "    if (\n"
+        "        isinstance(items, list)\n"
+        "        and len(items) == 1\n"
+        "        and flag\n"
+        "    ):\n"
+        "        return items[0] + 1\n"
+        "    return 0\n\n"
+        "class Box:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.items: list[int] = []\n\n"
+        "    def record(self, x: int) -> None:\n"
+        "        self.items.append(x)\n",
+        encoding="utf-8",
+    )
+    tf = mg / "tests" / "test_m.py"
+    tf.write_text(
+        "from pkg.m import fmt, Box\n\n"
+        "def test_fmt_false() -> None:\n    assert fmt([1], False) == 0\n",
+        encoding="utf-8",
+    )
+    _git(mg, "add", ".")
+    _git(mg, "commit", "-q", "-m", "base")
+    (mg / "pkg" / "m.py").write_text(
+        "def fmt(items: list[int], flag: bool) -> int:\n"
+        "    if (\n"
+        "        isinstance(items, list)\n"
+        "        and len(items) == 1\n"
+        "        and flag\n"
+        "    ):\n"
+        "        return items[0] + 9\n"
+        "    return 0\n\n"
+        "class Box:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.items: list[int] = []\n\n"
+        "    def record(self, x: int) -> None:\n"
+        "        self.items.append(x)\n",
+        encoding="utf-8",
+    )
+    pool2 = DaemonPool(sys.executable, neutral_dir=tmp_path / "n4", idle_timeout_sec=None)
+    try:
+        r_mg = pool2.verify(
+            analyze_repo_diff(mg),
+            test_file="tests/test_m.py",
+            nodeids=["tests/test_m.py::test_fmt_false"],
+            timeout_sec=10.0,
+        )
+        assert r_mg["verdict"] == "WEAK_ORACLE"
+        assert "flag=False" in r_mg["guard_trace"]
+        assert "len(items) == 1" in r_mg["guard_trace"]
+
+        # Shallow mutable state delta when returning None
+        (mg / "pkg" / "m.py").write_text(
+            "def fmt(items: list[int], flag: bool) -> int:\n"
+            "    if (\n"
+            "        isinstance(items, list)\n"
+            "        and len(items) == 1\n"
+            "        and flag\n"
+            "    ):\n"
+            "        return items[0] + 1\n"
+            "    return 0\n\n"
+            "class Box:\n"
+            "    def __init__(self) -> None:\n"
+            "        self.items: list[int] = []\n\n"
+            "    def record(self, x: int) -> None:\n"
+            "        self.items.append(x * 2)\n",
+            encoding="utf-8",
+        )
+        tf.write_text(
+            "from pkg.m import Box\n\ndef test_rec() -> None:\n"
+            "    b = Box()\n    b.record(3)\n    assert b.items\n",
+            encoding="utf-8",
+        )
+        r_st = pool2.verify(
+            analyze_repo_diff(mg),
+            test_file="tests/test_m.py",
+            nodeids=["tests/test_m.py::test_rec"],
+            timeout_sec=10.0,
+        )
+        assert r_st["verdict"] == "WEAK_ORACLE"
+        assert "DIFF_STATE_NOT_ASSERTED" in r_st["counterfactual_diff"]
+        assert "self.items" in r_st["counterfactual_diff"]
+    finally:
+        pool2.close()
+
+    # 3. repair_context: @property tag, @dataclass sig, and `with pytest.raises` body callee
+    rc_dir = tmp_path / "rc_repo"
+    (rc_dir / "src").mkdir(parents=True)
+    (rc_dir / "tests").mkdir()
+    (rc_dir / "src" / "api.py").write_text(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class Opts:\n"
+        "    width: int\n"
+        "    height: int | None = None\n\n"
+        "class Rng:\n"
+        "    @property\n"
+        "    def is_empty(self) -> bool:\n"
+        "        return False\n\n"
+        "def canon(name: str, *, validate: bool = False) -> str:\n"
+        "    return name\n",
+        encoding="utf-8",
+    )
+    (rc_dir / "tests" / "test_api.py").write_text(
+        "def test_r() -> None:\n    with pytest.raises(ValueError):\n        canon('x')\n",
+        encoding="utf-8",
+    )
+    h_prop = build_repair_context(
+        rc_dir,
+        changed_src_files=["src/api.py"],
+        exc="TypeError",
+        msg="'bool' object is not callable",
+        stmt="assert r.is_empty() is False",
+    )
+    assert "@property def Rng.is_empty" in h_prop
+
+    h_dc = build_repair_context(
+        rc_dir,
+        changed_src_files=["src/api.py"],
+        exc="TypeError",
+        msg="Opts() missing 1 required positional argument: 'width'",
+    )
+    assert "@dataclass class Opts(width: int, height: int | None=None)" in h_dc
+
+    h_with = build_repair_context(
+        rc_dir,
+        changed_src_files=["src/api.py"],
+        exc="Failed",
+        msg="DID NOT RAISE ValueError",
+        loc="tests/test_api.py:2",
+        stmt="with pytest.raises(ValueError):",
+    )
+    assert "canon(name: str, *, validate: bool=False)" in h_with

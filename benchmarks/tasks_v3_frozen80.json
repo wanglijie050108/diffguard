@@ -1,0 +1,2495 @@
+{
+  "schema_version": "3.5.0-frozen80",
+  "overlap_with_non_validators_prior": 0,
+  "summary": {
+    "count": 80,
+    "repos": {
+      "attrs": 8,
+      "httpx": 7,
+      "marshmallow": 13,
+      "python-dotenv": 8,
+      "structlog": 6,
+      "validators": 15,
+      "werkzeug": 13,
+      "wtforms": 10
+    },
+    "tiers": {
+      "A": 33,
+      "B": 16,
+      "C": 31
+    },
+    "origins": {
+      "frozen80_v35_new": 65,
+      "frozen80_v35_validators": 15
+    },
+    "date_range": "2019-05-16..2026-12-21"
+  },
+  "tasks": [
+    {
+      "task_id": "validators_f3f880bc",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "f3f880bc5ad2878182cf601a756ffa5bd6b46bad",
+      "commit_date": "2026-10-18",
+      "subject": "Reject raw ASCII controls before parsing URLs",
+      "target_test_files": [
+        "tests/test_url.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_url.py"
+      ],
+      "changed_src_files": [
+        "src/validators/url.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 70,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_f8c4a0f0",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "f8c4a0f0e61f552d9df3e32b509e319c4d69481a",
+      "commit_date": "2026-10-13",
+      "subject": "Reject raw ASCII controls and spaces in URI validation",
+      "target_test_files": [
+        "tests/test_uri.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_uri.py"
+      ],
+      "changed_src_files": [
+        "src/validators/uri.py"
+      ],
+      "src_changed_lines": 3,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 42,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_d9ec2ff6",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "d9ec2ff634c345badaa577f8db9a52d6ce61efff",
+      "commit_date": "2026-10-13",
+      "subject": "Reject non-ASCII case equivalents in IBANs",
+      "target_test_files": [
+        "tests/test_iban.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_iban.py"
+      ],
+      "changed_src_files": [
+        "src/validators/iban.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_3ae7b78a",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "3ae7b78acab973f8e7b0bdcd8c35ee7184b19ba4",
+      "commit_date": "2026-10-12",
+      "subject": "Respect false values for the validation error raise flag",
+      "target_test_files": [
+        "tests/test_validation_failure.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_validation_failure.py"
+      ],
+      "changed_src_files": [
+        "src/validators/utils.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_e01166b0",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "e01166b00424be9d7d544d262e0e0873e1f0a999",
+      "commit_date": "2026-10-11",
+      "subject": "Reject a trailing newline in email local parts",
+      "target_test_files": [
+        "tests/test_email.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_email.py"
+      ],
+      "changed_src_files": [
+        "src/validators/email.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 4,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_bea386c6",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "bea386c6c81ccb8b3ca46b341fcd2b15958f8df7",
+      "commit_date": "2026-10-10",
+      "subject": "fix(slug): use fullmatch so a trailing newline is rejected",
+      "target_test_files": [
+        "tests/test_slug.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_slug.py"
+      ],
+      "changed_src_files": [
+        "src/validators/slug.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_3aa3b67d",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "3aa3b67d9379018621e9b7f0ecad5b42043c0807",
+      "commit_date": "2026-10-10",
+      "subject": "fix(uri): reject control characters in telnet URIs",
+      "target_test_files": [
+        "tests/test_uri.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_uri.py"
+      ],
+      "changed_src_files": [
+        "src/validators/uri.py"
+      ],
+      "src_changed_lines": 7,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_31a670b6",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "31a670b6344b33d915bb08358ff16080282514e9",
+      "commit_date": "2026-10-10",
+      "subject": "Fix concatenated Som and Bengali currency symbols",
+      "target_test_files": [
+        "tests/test_country.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_country.py"
+      ],
+      "changed_src_files": [
+        "src/validators/country.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_4db9c176",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "4db9c17691cde4dd8a39928e70a8501250c0bda7",
+      "commit_date": "2026-10-08",
+      "subject": "Reject trailing characters in hashes and encoded values",
+      "target_test_files": [
+        "tests/test_encoding.py",
+        "tests/test_hashes.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_encoding.py",
+        "tests/test_hashes.py"
+      ],
+      "changed_src_files": [
+        "src/validators/encoding.py",
+        "src/validators/hashes.py"
+      ],
+      "src_changed_lines": 20,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 10,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_a3d77c88",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "a3d77c8847114baa290be5286100b0986e3974c0",
+      "commit_date": "2026-10-01",
+      "subject": "fix: reject an underscore in the last domain label",
+      "target_test_files": [
+        "tests/test_domain.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_domain.py"
+      ],
+      "changed_src_files": [
+        "src/validators/domain.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_f950d67b",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "f950d67b502ba51a99a7500c9febb9c0606fdeaa",
+      "commit_date": "2026-08-11",
+      "subject": "Harden fixed-format PAN validation boundaries",
+      "target_test_files": [
+        "tests/i18n/test_ind.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/i18n/test_ind.py"
+      ],
+      "changed_src_files": [
+        "src/validators/i18n/ind.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_aa5d83bf",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "aa5d83bf160caf84ca6c15ad8a1417cf350d3826",
+      "commit_date": "2026-06-24",
+      "subject": "fix(cron): accept day-of-week 7 as a valid Sunday alias",
+      "target_test_files": [
+        "tests/test_cron.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_cron.py"
+      ],
+      "changed_src_files": [
+        "src/validators/cron.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_a55c62dd",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "a55c62ddd300f386d18993c3a9a356ed46199c4d",
+      "commit_date": "2026-06-24",
+      "subject": "fix(card): mastercard() no longer accepts non-Mastercard 2-series BINs",
+      "target_test_files": [
+        "tests/test_card.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_card.py"
+      ],
+      "changed_src_files": [
+        "src/validators/card.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_9110f54a",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "9110f54ae133f7602a2e4e9b9e4b00892fb184da",
+      "commit_date": "2026-06-24",
+      "subject": "fix(i18n/fr): reject comma as gender/Corsica suffix in fr_ssn",
+      "target_test_files": [
+        "tests/i18n/test_fr.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/i18n/test_fr.py"
+      ],
+      "changed_src_files": [
+        "src/validators/i18n/fr.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "validators_25fcef05",
+      "kind": "oss",
+      "repo": "validators",
+      "src_dir": "src/validators",
+      "package_name": "validators",
+      "commit_sha": "25fcef05c293def421fd3f6714403a54fce993cf",
+      "commit_date": "2025-03-28",
+      "subject": "Fix email regex issue 140 (#411)",
+      "target_test_files": [
+        "tests/test_email.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_email.py"
+      ],
+      "changed_src_files": [
+        "src/validators/email.py"
+      ],
+      "src_changed_lines": 10,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_validators"
+    },
+    {
+      "task_id": "attrs_35eb9d15",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "35eb9d15f8ed9523426c4179016e82fb40b29ea0",
+      "commit_date": "2026-12-21",
+      "subject": "Handle weakref.proxy in asdict() (#1678)",
+      "target_test_files": [
+        "tests/test_funcs.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_funcs.py"
+      ],
+      "changed_src_files": [
+        "src/attr/_funcs.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "attrs_97f8d175",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "97f8d175656bc03c373a1c9038048a4d312c307c",
+      "commit_date": "2026-07-31",
+      "subject": "Fix ClassVar forward reference detection (#1593)",
+      "target_test_files": [
+        "tests/test_annotations.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_annotations.py"
+      ],
+      "changed_src_files": [
+        "src/attr/_make.py"
+      ],
+      "src_changed_lines": 1,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "attrs_af9c5109",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "af9c510912ce604a94896cc35c27368d5baf6ae6",
+      "commit_date": "2026-03-14",
+      "subject": "Fix validators.disabled() to save/restore state on nesting (#1513)",
+      "target_test_files": [
+        "tests/test_validators.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_validators.py"
+      ],
+      "changed_src_files": [
+        "src/attr/validators.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "attrs_937b1e23",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "937b1e232803cc4ec9b9375ef525fc57c24ec498",
+      "commit_date": "2025-07-27",
+      "subject": "Fixes issue #1427 (#1428)",
+      "target_test_files": [
+        "tests/test_make.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_make.py"
+      ],
+      "changed_src_files": [
+        "src/attr/_make.py"
+      ],
+      "src_changed_lines": 12,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "attrs_6fda0a4e",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "6fda0a4e086b56d7058855e4c15112c8f58de74c",
+      "commit_date": "2024-08-06",
+      "subject": "Make Converter a kind of adapter, fix converters.pipe (#1328)",
+      "target_test_files": [
+        "tests/test_converters.py",
+        "tests/test_setattr.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_converters.py",
+        "tests/test_setattr.py"
+      ],
+      "changed_src_files": [
+        "src/attr/_make.py",
+        "src/attr/setters.py"
+      ],
+      "src_changed_lines": 43,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "attrs_5d6d21aa",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "5d6d21aa5e598c600a3610a4721a63e58d89dc5e",
+      "commit_date": "2024-08-06",
+      "subject": "Make Converter (including pipe) correctly infer the return type (#1331)",
+      "target_test_files": [
+        "tests/test_converters.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_converters.py"
+      ],
+      "changed_src_files": [
+        "src/attr/_compat.py",
+        "src/attr/_make.py"
+      ],
+      "src_changed_lines": 47,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "attrs_09161fc9",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "09161fc9181bf94aa3bbc5509c663d736a9553dc",
+      "commit_date": "2024-08-03",
+      "subject": "Fix crash when __pre_init__, kw_only, and defaults come together (#1319)",
+      "target_test_files": [
+        "tests/test_make.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_make.py"
+      ],
+      "changed_src_files": [
+        "src/attr/_make.py"
+      ],
+      "src_changed_lines": 12,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "attrs_88e2896c",
+      "kind": "oss",
+      "repo": "attrs",
+      "src_dir": "src/attr",
+      "package_name": "attr",
+      "commit_sha": "88e2896ca9351cd48711bd320571a832ae122cd5",
+      "commit_date": "2024-04-02",
+      "subject": "Preserve AttributeError in slotted classes with cached_property (#1253)",
+      "target_test_files": [
+        "tests/test_slots.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_slots.py"
+      ],
+      "changed_src_files": [
+        "src/attr/_make.py"
+      ],
+      "src_changed_lines": 8,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_1e0371aa",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "1e0371aaed0d2e8ec73ca5250848a8e6e0b56470",
+      "commit_date": "2026-12-01",
+      "subject": "leave invalid bytes encoded in args",
+      "target_test_files": [
+        "tests/test_wrappers.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_wrappers.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/sansio/request.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_594452f6",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "594452f6a4fe4de38a544962fbf04bfc9d37fbc2",
+      "commit_date": "2026-10-01",
+      "subject": "put sign in correct place for small negative float",
+      "target_test_files": [
+        "tests/test_routing.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_routing.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/routing/converters.py"
+      ],
+      "src_changed_lines": 8,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_4da3786f",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "4da3786f1443cbd6efd3f4107bcd5b4ab121f122",
+      "commit_date": "2026-07-30",
+      "subject": "preserve empty username, password, port 0",
+      "target_test_files": [
+        "tests/test_urls.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_urls.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/urls.py"
+      ],
+      "src_changed_lines": 18,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 4,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_884437ae",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "884437aef93e543ebaff3b9cdbe857ee47e7e00c",
+      "commit_date": "2026-07-29",
+      "subject": "fix boolean logic for external url",
+      "target_test_files": [
+        "tests/test_routing.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_routing.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/routing/map.py"
+      ],
+      "src_changed_lines": 11,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_f88164a2",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "f88164a271dd3e86a3241389ddc5c53eca4b9e4a",
+      "commit_date": "2026-03-30",
+      "subject": "Prevent scientific notation being used for floats",
+      "target_test_files": [
+        "tests/test_routing.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_routing.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/routing/converters.py"
+      ],
+      "src_changed_lines": 7,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "PURELY_ADDITIVE",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_795f4eaf",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "795f4eaf6ef1fdc2fd1d7114c61ad384ede4322c",
+      "commit_date": "2026-03-20",
+      "subject": "improve list quote handling (#3128)",
+      "target_test_files": [
+        "tests/test_http.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_http.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/http.py"
+      ],
+      "src_changed_lines": 72,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_f54fe980",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "f54fe98026253e70fbbcd35a6b52fb67cfff1c03",
+      "commit_date": "2026-02-18",
+      "subject": "safe_join prevents Windows special device names in multi-segment paths",
+      "target_test_files": [
+        "tests/test_security.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_security.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/security.py"
+      ],
+      "src_changed_lines": 43,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_08cf07f9",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "08cf07f9accc3f6005a03947f7466dff64a56801",
+      "commit_date": "2026-02-12",
+      "subject": "consider methods for duplicate rule check",
+      "target_test_files": [
+        "tests/test_routing.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_routing.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/routing/exceptions.py",
+        "src/werkzeug/routing/matcher.py",
+        "src/werkzeug/routing/rules.py"
+      ],
+      "src_changed_lines": 47,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_37797aba",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "37797aba260022c871718e0908b472727d366d09",
+      "commit_date": "2026-01-04",
+      "subject": "`safe_join` prevents windows special device names with compound extensions",
+      "target_test_files": [
+        "tests/test_security.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_security.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/security.py"
+      ],
+      "src_changed_lines": 19,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_9bdec46f",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "9bdec46fe4955f085348ffc666b9edafff83aee2",
+      "commit_date": "2025-11-27",
+      "subject": "safe_join prevents windows special device names",
+      "target_test_files": [
+        "tests/test_security.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_security.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/security.py",
+        "src/werkzeug/utils.py"
+      ],
+      "src_changed_lines": 24,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_afc4ea7b",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "afc4ea7b5e969d501194d8acdc88025f877a5510",
+      "commit_date": "2024-11-01",
+      "subject": "fix str(request.headers)",
+      "target_test_files": [
+        "tests/test_datastructures.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_datastructures.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/datastructures/headers.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_a00ece1b",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "a00ece1bae2c06167a2a42051e56e73a3e1aa0d4",
+      "commit_date": "2019-07-23",
+      "subject": "Minor bugfix to CacheControl datastructure",
+      "target_test_files": [
+        "tests/test_datastructures.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_datastructures.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/datastructures.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "werkzeug_d86887b3",
+      "kind": "oss",
+      "repo": "werkzeug",
+      "src_dir": "src/werkzeug",
+      "package_name": "werkzeug",
+      "commit_sha": "d86887b31c95034278156f38b6e0b32bb15c1f33",
+      "commit_date": "2019-05-16",
+      "subject": "Prevent utils.invalidate_cached_property from deleting attributes",
+      "target_test_files": [
+        "tests/test_utils.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_utils.py"
+      ],
+      "changed_src_files": [
+        "src/werkzeug/utils.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_b4bdecd4",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "b4bdecd4749ed20cf5cdc70f157dfa781fe27bde",
+      "commit_date": "2026-10-18",
+      "subject": "Improve TimeDelta error handling (overflow, boolean)",
+      "target_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/fields.py"
+      ],
+      "src_changed_lines": 6,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_5761beab",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "5761beab3985d654d712f9326e08bfb2e2ec9c4c",
+      "commit_date": "2026-10-18",
+      "subject": "Fix Pluck handling of empty data_key",
+      "target_test_files": [
+        "tests/test_fields.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_fields.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/fields.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_902f99c4",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "902f99c4151d1f0c4c3b8e8dfbafc7b6a76aeaa6",
+      "commit_date": "2026-08-08",
+      "subject": "Fix URL validator rejecting a fragment after an empty path (#3016)",
+      "target_test_files": [
+        "tests/test_validate.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_validate.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/validate.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 4,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_f07eadc8",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "f07eadc87dfac25ed505d5cd9d186920f2682733",
+      "commit_date": "2026-04-02",
+      "subject": "Fix validate.Email to accept IDNs (#2937)",
+      "target_test_files": [
+        "tests/test_validate.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_validate.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/validate.py"
+      ],
+      "src_changed_lines": 32,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_252090c7",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "252090c7c707166cf4fcfcdc73eb4376b7bbc4b7",
+      "commit_date": "2026-03-26",
+      "subject": "Fix nested partial to use attr_name instead of data_key for prefix (#2903)",
+      "target_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/schema.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_024b5d09",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "024b5d09e9f026f0f96d220e243be69346687ce0",
+      "commit_date": "2026-03-26",
+      "subject": "Fix Enum field by-name lookup to only return actual members (#2902)",
+      "target_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/fields.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_070dde08",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "070dde08bad456e743a0d2e1842c142a799a9568",
+      "commit_date": "2026-03-25",
+      "subject": "Fix Constant field with required=True raising ValueError (#2901)",
+      "target_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/fields.py"
+      ],
+      "src_changed_lines": 14,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_19ca8dce",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "19ca8dce2d5bde94509a4a89e495f35c695442d5",
+      "commit_date": "2026-02-04",
+      "subject": "Fix Constant field rejecting None values during load (#2894)",
+      "target_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/fields.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "B",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_a45329df",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "a45329dfde2f46bcea67b384912b21ca39fcfbd6",
+      "commit_date": "2025-12-03",
+      "subject": "Fix case sensitivity in validator",
+      "target_test_files": [
+        "tests/test_validate.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_validate.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/validate.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_2b84b56e",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "2b84b56e9a80d07b65d74811673e8e5cf46cd0f1",
+      "commit_date": "2025-10-31",
+      "subject": "(fix) missing constant with len validation (#2861)",
+      "target_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_deserialization.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/constants.py"
+      ],
+      "src_changed_lines": 3,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "B",
+      "diff_kind": "PURELY_ADDITIVE",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_76bc28ae",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "76bc28ae74e723760d54f097290ba85e717d5fe4",
+      "commit_date": "2025-01-23",
+      "subject": "fix: add `file` handling to URL fields (#2800)",
+      "target_test_files": [
+        "tests/test_validate.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_validate.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/validate.py"
+      ],
+      "src_changed_lines": 10,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 5,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_9f751e1c",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "9f751e1cef943e2ca1a77f93d3483b4a171d4303",
+      "commit_date": "2025-01-19",
+      "subject": "Fix handling data_key in ValidationErrors raised in schema validators (#2792)",
+      "target_test_files": [
+        "tests/test_decorators.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_decorators.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/decorators.py",
+        "src/marshmallow/schema.py",
+        "src/marshmallow/types.py"
+      ],
+      "src_changed_lines": 53,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "C",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "httpx_49d74a2e",
+      "kind": "oss",
+      "repo": "httpx",
+      "src_dir": "httpx",
+      "package_name": "httpx",
+      "commit_sha": "49d74a2e7f773f88a84dd4af900d7a8543636ae2",
+      "commit_date": "2024-09-26",
+      "subject": "Clarified error when header value is None (#3312)",
+      "target_test_files": [
+        "tests/client/test_headers.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/client/test_headers.py"
+      ],
+      "changed_src_files": [
+        "httpx/_utils.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::pytest.PytestConfigWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "httpx_99cba6ac",
+      "kind": "oss",
+      "repo": "httpx",
+      "src_dir": "httpx",
+      "package_name": "httpx",
+      "commit_sha": "99cba6ac642b12f0331d069ae324402c54c4c600",
+      "commit_date": "2024-01-10",
+      "subject": "Fix RFC 2069 mode digest authentication (#3045)",
+      "target_test_files": [
+        "tests/test_auth.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_auth.py"
+      ],
+      "changed_src_files": [
+        "httpx/_auth.py"
+      ],
+      "src_changed_lines": 7,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::pytest.PytestConfigWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "httpx_b471f01d",
+      "kind": "oss",
+      "repo": "httpx",
+      "src_dir": "httpx",
+      "package_name": "httpx",
+      "commit_sha": "b471f01d668b9ef730e8843531b07b1c21b74c47",
+      "commit_date": "2023-12-07",
+      "subject": "Allow URLs where username or password contains unescaped '@'. (#2986)",
+      "target_test_files": [
+        "tests/models/test_url.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/models/test_url.py"
+      ],
+      "changed_src_files": [
+        "httpx/_urlparse.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::pytest.PytestConfigWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "httpx_e63b6594",
+      "kind": "oss",
+      "repo": "httpx",
+      "src_dir": "httpx",
+      "package_name": "httpx",
+      "commit_sha": "e63b6594f2863b7c8274eb0991ebc6cad63661f7",
+      "commit_date": "2023-10-10",
+      "subject": "Fix encode host (#2886)",
+      "target_test_files": [
+        "tests/test_urlparse.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_urlparse.py"
+      ],
+      "changed_src_files": [
+        "httpx/_urlparse.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::pytest.PytestConfigWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "httpx_a682f6f1",
+      "kind": "oss",
+      "repo": "httpx",
+      "src_dir": "httpx",
+      "package_name": "httpx",
+      "commit_sha": "a682f6f1c7f1c5e10c66ae5bef139aea37ef0c4e",
+      "commit_date": "2023-05-21",
+      "subject": "Fix exception suppression in asgi transport (#2669)",
+      "target_test_files": [
+        "tests/test_asgi.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_asgi.py"
+      ],
+      "changed_src_files": [
+        "httpx/_transports/asgi.py"
+      ],
+      "src_changed_lines": 8,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::pytest.PytestConfigWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "httpx_ee432c0d",
+      "kind": "oss",
+      "repo": "httpx",
+      "src_dir": "httpx",
+      "package_name": "httpx",
+      "commit_sha": "ee432c0d3098375df258b6d5844e7569080b2369",
+      "commit_date": "2023-05-09",
+      "subject": "Fix for gen-delims escaping behaviour in path/query/fragment (#2701)",
+      "target_test_files": [
+        "tests/test_urlparse.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_urlparse.py"
+      ],
+      "changed_src_files": [
+        "httpx/_urlparse.py"
+      ],
+      "src_changed_lines": 13,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::pytest.PytestConfigWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "httpx_9ae170a9",
+      "kind": "oss",
+      "repo": "httpx",
+      "src_dir": "httpx",
+      "package_name": "httpx",
+      "commit_sha": "9ae170a936df39f42a6ddf8eb2c27026e20bea7e",
+      "commit_date": "2023-04-19",
+      "subject": "Fix optional percent encoding behaviour. (#2671)",
+      "target_test_files": [
+        "tests/test_urlparse.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_urlparse.py"
+      ],
+      "changed_src_files": [
+        "httpx/_urlparse.py"
+      ],
+      "src_changed_lines": 28,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::pytest.PytestConfigWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "marshmallow_94234acd",
+      "kind": "oss",
+      "repo": "marshmallow",
+      "src_dir": "src/marshmallow",
+      "package_name": "marshmallow",
+      "commit_sha": "94234acd1a98e5fd8b21ba3e8f78ac87a4996949",
+      "commit_date": "2025-01-19",
+      "subject": "Handle post_load methods that append to data (#2797)",
+      "target_test_files": [
+        "tests/test_decorators.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_decorators.py"
+      ],
+      "changed_src_files": [
+        "src/marshmallow/schema.py"
+      ],
+      "src_changed_lines": 3,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning"
+      ],
+      "tier": "B",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_bad5771c",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "bad5771ce54fd643538f177aab1465e4375e2039",
+      "commit_date": "2026-10-28",
+      "subject": "Handle CRLF invalid lines in parser recovery (#669)",
+      "target_test_files": [
+        "tests/test_parser.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_parser.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/parser.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_0b288059",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "0b2880591780a426b0551436f47a17e7a76d954f",
+      "commit_date": "2026-10-01",
+      "subject": "fix: expand ~ in find_dotenv and the %dotenv magic (#714)",
+      "target_test_files": [
+        "tests/test_main.py",
+        "tests/test_ipython.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_ipython.py",
+        "tests/test_main.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/main.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_6bdf86ad",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "6bdf86adb2b8e3d9e3031b3a81f24851c8bfca0e",
+      "commit_date": "2026-09-30",
+      "subject": "fix: don't leak or mask errors when rewrite cleanup fails on Windows (#686)",
+      "target_test_files": [
+        "tests/test_main.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_main.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/main.py"
+      ],
+      "src_changed_lines": 23,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 4,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_f7b18d9c",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "f7b18d9c72d1abcc2ad4023424b84f5bee30d266",
+      "commit_date": "2026-08-16",
+      "subject": "fix: round-trip backslashes through set_key (#680)",
+      "target_test_files": [
+        "tests/test_main.py",
+        "tests/test_parser.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_main.py",
+        "tests/test_parser.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/main.py",
+        "src/dotenv/parser.py"
+      ],
+      "src_changed_lines": 13,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 7,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_f5485a61",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "f5485a61eefa5e686d6d5bdc7aa9ad6b104b1e92",
+      "commit_date": "2026-06-17",
+      "subject": "fix: parse empty unquoted value with inline comment as empty string",
+      "target_test_files": [
+        "tests/test_main.py",
+        "tests/test_parser.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_main.py",
+        "tests/test_parser.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/parser.py"
+      ],
+      "src_changed_lines": 11,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 8,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_bca6644d",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "bca6644d9aedbe287b792b756b3ae3d650cd0d3a",
+      "commit_date": "2026-04-19",
+      "subject": "fix: strip UTF-8 BOM from .env files (#640)",
+      "target_test_files": [
+        "tests/test_parser.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_parser.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/parser.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_7b172fe2",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "7b172fe24830bb8fd8cd943b73570e8cd6515ba1",
+      "commit_date": "2020-09-09",
+      "subject": "Fix parsing of unquoted values with two spaces",
+      "target_test_files": [
+        "tests/test_parser.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_parser.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/parser.py"
+      ],
+      "src_changed_lines": 12,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "python-dotenv_c68e78fe",
+      "kind": "oss",
+      "repo": "python-dotenv",
+      "src_dir": "src/dotenv",
+      "package_name": "dotenv",
+      "commit_sha": "c68e78fe8dddbe7453f5e14251097f7d0be3beee",
+      "commit_date": "2020-01-17",
+      "subject": "Fix handling of malformed lines",
+      "target_test_files": [
+        "tests/test_parser.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_parser.py"
+      ],
+      "changed_src_files": [
+        "src/dotenv/main.py",
+        "src/dotenv/parser.py"
+      ],
+      "src_changed_lines": 19,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_467eb9ad",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "467eb9ad6a94de5027d1553e0f91071305832446",
+      "commit_date": "2026-11-01",
+      "subject": "fix: render lazy labels in shorthand dict choices",
+      "target_test_files": [
+        "tests/fields/test_select.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_select.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/fields/choices.py"
+      ],
+      "src_changed_lines": 7,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_153f171f",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "153f171f600a715f7a64a32138cbd9945e14915d",
+      "commit_date": "2026-11-01",
+      "subject": "fix: keep the parent index when a nested FieldList appends entries after renumbering",
+      "target_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/fields/list.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 4,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_b51f66d3",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "b51f66d39b26526e70375cbe973945382d0bd921",
+      "commit_date": "2026-10-24",
+      "subject": "fix: keep the form prefix when FieldList renumbers its entries",
+      "target_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/fields/list.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_47932736",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "47932736de80f226374b0d1524d4563bf9d8bab8",
+      "commit_date": "2026-10-23",
+      "subject": "fix: copy render_kw for each form instance",
+      "target_test_files": [
+        "tests/fields/test_field.py",
+        "tests/test_datalist.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_field.py",
+        "tests/test_datalist.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/datalist.py",
+        "src/wtforms/fields/core.py"
+      ],
+      "src_changed_lines": 10,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_996ae17f",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "996ae17f46db6a342bf43b2990f72200f3e2d594",
+      "commit_date": "2026-10-22",
+      "subject": "fix: keep FieldList entry labels in sync when entries are renumbered",
+      "target_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/fields/list.py"
+      ],
+      "src_changed_lines": 9,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_c65105e6",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "c65105e622d30a8392e753d780fd67130d87ec62",
+      "commit_date": "2026-10-19",
+      "subject": "fix: label IntEnum choices with their name on PyPy",
+      "target_test_files": [
+        "tests/fields/test_select.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_select.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/datalist.py",
+        "src/wtforms/fields/choices.py"
+      ],
+      "src_changed_lines": 21,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_ae8f4b41",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "ae8f4b41332a5a0fe6e8a14839487c476c175ba7",
+      "commit_date": "2026-06-29",
+      "subject": "fix: append post_process on new fieldlist items (#931)",
+      "target_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/fields/list.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_9d28a1e1",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "9d28a1e119e9dcf2daf2a84bda779376d2ce44cd",
+      "commit_date": "2026-05-06",
+      "subject": "fix: render-time checked kwargs take precedence over field.checked",
+      "target_test_files": [
+        "tests/test_widgets.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_widgets.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/widgets/core.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_2db985be",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "2db985be2acf7b174c41d883befa23f556160ec9",
+      "commit_date": "2026-05-06",
+      "subject": "fix: escape double quotes in HTML attribute values",
+      "target_test_files": [
+        "tests/test_widgets.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_widgets.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/widgets/core.py"
+      ],
+      "src_changed_lines": 3,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "wtforms_0458e581",
+      "kind": "oss",
+      "repo": "wtforms",
+      "src_dir": "src/wtforms",
+      "package_name": "wtforms",
+      "commit_sha": "0458e581fafc672998c1a3efca16dd295f1c033a",
+      "commit_date": "2026-05-04",
+      "subject": "feat: FieldList improvement to handle entries with indices",
+      "target_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/fields/test_list.py"
+      ],
+      "changed_src_files": [
+        "src/wtforms/fields/list.py"
+      ],
+      "src_changed_lines": 46,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 4,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "structlog_79032b3f",
+      "kind": "oss",
+      "repo": "structlog",
+      "src_dir": "src/structlog",
+      "package_name": "structlog",
+      "commit_sha": "79032b3f93740e1e2430f9fe3937f2f3810d0975",
+      "commit_date": "2026-05-02",
+      "subject": "Use WeakKeyDictionary for WRITE_LOCKS to prevent file object leaks (#807)",
+      "target_test_files": [
+        "tests/test_output.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_output.py"
+      ],
+      "changed_src_files": [
+        "src/structlog/_output.py"
+      ],
+      "src_changed_lines": 5,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "C",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "structlog_6f9ed85b",
+      "kind": "oss",
+      "repo": "structlog",
+      "src_dir": "src/structlog",
+      "package_name": "structlog",
+      "commit_sha": "6f9ed85b7524cc9fc98417384497f996e4eca695",
+      "commit_date": "2024-11-09",
+      "subject": "handle missing exc_info in ExceptionDictTransformer (#657)",
+      "target_test_files": [
+        "tests/test_tracebacks.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_tracebacks.py"
+      ],
+      "changed_src_files": [
+        "src/structlog/_frames.py",
+        "src/structlog/tracebacks.py"
+      ],
+      "src_changed_lines": 13,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MIXED",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "structlog_354ef534",
+      "kind": "oss",
+      "repo": "structlog",
+      "src_dir": "src/structlog",
+      "package_name": "structlog",
+      "commit_sha": "354ef534459cc3c1a12a21e402fffbaa3697a017",
+      "commit_date": "2024-02-07",
+      "subject": "Fix Logfmt escaping (#594)",
+      "target_test_files": [
+        "tests/processors/test_renderers.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/processors/test_renderers.py"
+      ],
+      "changed_src_files": [
+        "src/structlog/processors.py"
+      ],
+      "src_changed_lines": 11,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "structlog_b93037f2",
+      "kind": "oss",
+      "repo": "structlog",
+      "src_dir": "src/structlog",
+      "package_name": "structlog",
+      "commit_sha": "b93037f2812e896fdd497e69ca854e42a39048f3",
+      "commit_date": "2024-01-29",
+      "subject": "Escape newlines in LogfmtRenderer (#592)",
+      "target_test_files": [
+        "tests/test_processors.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_processors.py"
+      ],
+      "changed_src_files": [
+        "src/structlog/processors.py"
+      ],
+      "src_changed_lines": 2,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 1,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "structlog_53388862",
+      "kind": "oss",
+      "repo": "structlog",
+      "src_dir": "src/structlog",
+      "package_name": "structlog",
+      "commit_sha": "53388862c295feedb9ddf366af6d1b652b77d54d",
+      "commit_date": "2023-07-29",
+      "subject": "Don't crash in exception() if outside of an exception (#533)",
+      "target_test_files": [
+        "tests/test_dev.py",
+        "tests/test_processors.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_dev.py",
+        "tests/test_processors.py"
+      ],
+      "changed_src_files": [
+        "src/structlog/_frames.py",
+        "src/structlog/dev.py"
+      ],
+      "src_changed_lines": 6,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "A",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 3,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    },
+    {
+      "task_id": "structlog_2eedf6d3",
+      "kind": "oss",
+      "repo": "structlog",
+      "src_dir": "src/structlog",
+      "package_name": "structlog",
+      "commit_sha": "2eedf6d3f97f2b9eaf46dd8fe579fac2fa0f7c64",
+      "commit_date": "2023-02-06",
+      "subject": "Correctly figure out exc_info in ConsoleRenderer. (#483)",
+      "target_test_files": [
+        "tests/test_dev.py"
+      ],
+      "ground_truth_test_files": [
+        "tests/test_dev.py"
+      ],
+      "changed_src_files": [
+        "src/structlog/dev.py"
+      ],
+      "src_changed_lines": 4,
+      "pytest_extra_args": [
+        "-W",
+        "ignore::pytest.PytestDeprecationWarning",
+        "-W",
+        "ignore::Warning"
+      ],
+      "tier": "B",
+      "diff_kind": "MODIFIED_ONLY",
+      "gt_call_caught_count": 2,
+      "variance_sample": false,
+      "origin": "frozen80_v35_new"
+    }
+  ]
+}

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import re
 from pathlib import Path
 
+from diffguard.utils import is_src_layout_root
+
 _FIXTURE_NOT_FOUND_RE = re.compile(r"fixture ['\"]([^'\"]+)['\"] not found")
+_NAME_ERROR_RE = re.compile(r"name ['\"]([A-Za-z_]\w*)['\"] is not defined")
 _TYPEERROR_CALL_RES = (
     re.compile(r"([\w.]+)\(\) got an unexpected keyword argument ['\"]([^'\"]+)['\"]"),
     re.compile(r"([\w.]+)\(\) missing \d+ required (?:positional|keyword-only) argument"),
@@ -15,7 +19,9 @@ _TYPEERROR_CALL_RES = (
 )
 _IMPORT_FROM_RE = re.compile(r"cannot import name ['\"]([^'\"]+)['\"] from ['\"]([\w.]+)['\"]")
 _MOD_ATTR_RE = re.compile(r"module ['\"]([\w.]+)['\"] has no attribute ['\"]([^'\"]+)['\"]")
-_CLS_ATTR_RE = re.compile(r"['\"](?:type object )?([\w.]+)['\"](?: object)? has no attribute ['\"]")
+_CLS_ATTR_RE = re.compile(
+    r"['\"](?:type object )?([\w.]+)['\"](?: object)? has no attribute ['\"]([^'\"]+)['\"]"
+)
 _TB_FILE_RE = re.compile(r'([^\s:"\']+\.py):\d+')
 _SKIP_CALL_NAMES = frozenset(
     {"assert", "str", "int", "float", "bool", "list", "dict", "set", "tuple", "len", "isinstance"}
@@ -122,10 +128,28 @@ def _source_candidates(repo_root: Path, text: str, changed: list[str], src_dir: 
     return ordered[:40]
 
 
+def _is_property_node(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(
+        (isinstance(d, ast.Name) and d.id in ("property", "cached_property"))
+        or (isinstance(d, ast.Attribute) and d.attr in ("property", "cached_property"))
+        for d in fn.decorator_list
+    )
+
+
 def _fmt_sig(qualname: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     pfx = "async def" if isinstance(fn, ast.AsyncFunctionDef) else "def"
+    dec_tag = ""
+    for dec in fn.decorator_list:
+        nm = (
+            dec.id
+            if isinstance(dec, ast.Name)
+            else (dec.attr if isinstance(dec, ast.Attribute) else "")
+        )
+        if nm in ("classmethod", "staticmethod", "property", "cached_property"):
+            dec_tag = f"@{nm} "
+            break
     ret = f" -> {ast.unparse(fn.returns)}" if fn.returns is not None else ""
-    return f"{pfx} {qualname}({ast.unparse(fn.args)}){ret}"
+    return f"{dec_tag}{pfx} {qualname}({ast.unparse(fn.args)}){ret}"
 
 
 def _find_signatures(repo_root: Path, callee: str, candidates: list[Path]) -> list[str]:
@@ -156,6 +180,17 @@ def _find_signatures(repo_root: Path, callee: str, candidates: list[Path]) -> li
                     if init is not None:
                         sig = _fmt_sig(f"{s.name}.__init__", init)
                         out.append(f"SIG({rel}:{init.lineno}): {sig}")
+                    else:
+                        is_dc = any("dataclass" in ast.unparse(d) for d in s.decorator_list)
+                        fields = [
+                            f"{sub.target.id}: {ast.unparse(sub.annotation)}"
+                            + (f"={ast.unparse(sub.value)}" if sub.value is not None else "")
+                            for sub in s.body
+                            if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name)
+                        ]
+                        if is_dc and fields:
+                            f_s = ", ".join(fields[:12])
+                            out.append(f"SIG({rel}:{s.lineno}): @dataclass class {s.name}({f_s})")
                 elif owner is None or s.name == owner:
                     for sub in s.body:
                         if (
@@ -212,7 +247,14 @@ def _module_exports(repo_root: Path, mod: str, src_dir: str) -> str | None:
     return f"EXPORTS({mod}): {', '.join(dedup[:20])}" if dedup else None
 
 
-def _class_members(repo_root: Path, cls_name: str, candidates: list[Path]) -> list[str]:
+def _class_members(
+    repo_root: Path,
+    cls_name: str,
+    candidates: list[Path],
+    missing_attr: str = "",
+    *,
+    has_did_you_mean: bool = False,
+) -> list[str]:
     simple = cls_name.split(".")[-1]
     for path in candidates:
         if (tree := _parse_ast(path)) is None:
@@ -221,25 +263,38 @@ def _class_members(repo_root: Path, cls_name: str, candidates: list[Path]) -> li
         for s in tree.body:
             if isinstance(s, ast.ClassDef) and s.name == simple:
                 mem: list[str] = []
+                raw_names: list[str] = []
                 for sub in s.body:
                     if isinstance(
                         sub, (ast.FunctionDef, ast.AsyncFunctionDef)
                     ) and not sub.name.startswith("_"):
-                        mem.append(sub.name)
+                        raw_names.append(sub.name)
+                        mem.append(f"{sub.name}(property)" if _is_property_node(sub) else sub.name)
                     elif isinstance(sub, ast.Assign):
-                        mem.extend(
-                            t.id
-                            for t in sub.targets
-                            if isinstance(t, ast.Name) and not t.id.startswith("_")
-                        )
+                        for t in sub.targets:
+                            if isinstance(t, ast.Name) and not t.id.startswith("_"):
+                                raw_names.append(t.id)
+                                mem.append(t.id)
                     elif (
                         isinstance(sub, ast.AnnAssign)
                         and isinstance(sub.target, ast.Name)
                         and not sub.target.id.startswith("_")
                     ):
+                        raw_names.append(sub.target.id)
                         mem.append(sub.target.id)
+                res: list[str] = []
+                if missing_attr and not has_did_you_mean and raw_names:
+                    close = difflib.get_close_matches(
+                        missing_attr, list(dict.fromkeys(raw_names)), n=3, cutoff=0.55
+                    )
+                    if close:
+                        res.append(f"DID_YOU_MEAN: {', '.join(close)}")
                 if mem:
-                    return [f"METHODS({rel}::{s.name}): {', '.join(list(dict.fromkeys(mem))[:20])}"]
+                    res.append(
+                        f"METHODS({rel}::{s.name}): {', '.join(list(dict.fromkeys(mem))[:20])}"
+                    )
+                if res:
+                    return res
     return []
 
 
@@ -261,6 +316,146 @@ def _stmt_callees(stmt: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _path_to_module(repo_root: Path, path: Path, src_dir: str) -> str:
+    rel = path.resolve().relative_to(repo_root)
+    parts = list(rel.parts)
+    # Strip `src/` layout root (including repos with `src/__init__.py` + src-layout config).
+    if parts and parts[0] == "src" and is_src_layout_root(repo_root):
+        parts = parts[1:]
+    if parts and parts[-1] == "__init__.py":
+        parts = parts[:-1]
+    elif parts and parts[-1].endswith(".py"):
+        parts[-1] = parts[-1][:-3]
+    _ = src_dir
+    return ".".join(parts)
+
+
+def _sibling_package_files(
+    repo_root: Path, changed_src_files: list[str], limit: int = 30
+) -> list[Path]:
+    ordered: list[Path] = []
+    seen: set[Path] = set()
+    pkg_dirs: list[Path] = []
+    for rel in changed_src_files:
+        p = (repo_root / rel).resolve()
+        if p.is_file() and p.is_relative_to(repo_root) and p not in seen:
+            seen.add(p)
+            ordered.append(p)
+            if p.parent not in pkg_dirs:
+                pkg_dirs.append(p.parent)
+    for d in pkg_dirs:
+        if not d.is_dir():
+            continue
+        for py in sorted(d.glob("*.py")):
+            rp = py.resolve()
+            if (
+                rp not in seen
+                and rp.is_relative_to(repo_root)
+                and not _is_test_path(rp.relative_to(repo_root).as_posix())
+            ):
+                seen.add(rp)
+                ordered.append(rp)
+            if len(ordered) >= limit:
+                return ordered[:limit]
+    return ordered[:limit]
+
+
+def _find_import_hints(
+    repo_root: Path, symbol: str, changed_src_files: list[str], src_dir: str
+) -> list[str]:
+    if not symbol:
+        return []
+    files = _sibling_package_files(repo_root, changed_src_files, limit=30)
+    out: list[str] = []
+    for path in files:
+        if (tree := _parse_ast(path)) is None:
+            continue
+        defined = False
+        for s in tree.body:
+            if isinstance(s, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if s.name == symbol:
+                    defined = True
+                    break
+            elif isinstance(s, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == symbol for t in s.targets):
+                    defined = True
+                    break
+            elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
+                if s.target.id == symbol:
+                    defined = True
+                    break
+        if defined:
+            mod = _path_to_module(repo_root, path, src_dir)
+            if mod:
+                out.append(f"IMPORT_HINT: from {mod} import {symbol}")
+                if len(out) >= 2:
+                    break
+    return out
+
+
+def build_unreached_caller_hint(
+    repo_path: Path,
+    changed_src_files: list[str],
+    changed_symbols: list[str],
+    *,
+    src_dir: str = "src",
+    max_chars: int = 240,
+) -> str:
+    """Return compact static caller hint when diff lines had 0 runtime hits."""
+    if not changed_symbols or max_chars <= 0:
+        return ""
+    repo_root = repo_path.resolve()
+    leaf_set = {s.split(".")[-1] for s in changed_symbols if s and len(s.split(".")[-1]) >= 2}
+    if not leaf_set:
+        return ""
+    files = _sibling_package_files(repo_root, changed_src_files, limit=30)
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _scan_fn(owner_cls: str | None, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        qual = f"{owner_cls}.{fn.name}" if owner_cls else fn.name
+        if fn.name in leaf_set or qual in changed_symbols:
+            return
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if callee in leaf_set and callee != fn.name:
+                args_s = ast.unparse(fn.args)
+                if len(args_s) > 48:
+                    args_s = args_s[:45].rstrip() + "..."
+                entry = f"{qual}({args_s}) -> {callee}"
+                if entry not in seen:
+                    seen.add(entry)
+                    found.append(entry)
+                return
+
+    for path in files:
+        if (tree := _parse_ast(path)) is None:
+            continue
+        for s in tree.body:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_fn(None, s)
+            elif isinstance(s, ast.ClassDef):
+                for sub in s.body:
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _scan_fn(s.name, sub)
+            if len(found) >= 3:
+                break
+        if len(found) >= 3:
+            break
+    if not found:
+        return ""
+    text = f"CALLED_BY: {'; '.join(found[:3])}"
+    if len(text) > max_chars:
+        return text[: max(0, max_chars - 3)].rstrip() + "..."
+    return text
+
+
 def build_repair_context(
     repo_path: Path,
     *,
@@ -272,7 +467,7 @@ def build_repair_context(
     tb: str = "",
     stmt: str = "",
     src_dir: str = "src",
-    max_chars: int = 240,
+    max_chars: int = 480,
 ) -> str:
     """Return compact single-line 1-hop AST repair hint for a failed NEW baseline."""
     if max_chars <= 0:
@@ -284,6 +479,17 @@ def build_repair_context(
 
     if exc == "FixtureLookupError" or _FIXTURE_NOT_FOUND_RE.search(text):
         entries.extend(_conftest_fixtures(repo_root, nodeid or loc))
+    if exc == "NameError" or "NameError" in text:
+        for m in _NAME_ERROR_RE.finditer(text):
+            sym = m.group(1)
+            if sym == "self":
+                entries.append(
+                    "HINT: top-level pytest function has no 'self'; use plain 'assert' statements"
+                )
+            elif sym == "pytest":
+                entries.append("IMPORT_HINT: import pytest")
+            else:
+                entries.extend(_find_import_hints(repo_root, sym, changed_src_files, src_dir))
     if "TypeError" in exc or "TypeError" in text:
         for pat in _TYPEERROR_CALL_RES:
             for m in pat.finditer(text):
@@ -294,15 +500,36 @@ def build_repair_context(
             if exp := _module_exports(repo_root, mod, src_dir):
                 entries.append(exp)
     if exc == "AttributeError" or "AttributeError" in text:
+        already_dym = "Did you mean" in msg
         for m in _CLS_ATTR_RE.finditer(text):
             if m.group(1) not in ("module", "NoneType"):
-                entries.extend(_class_members(repo_root, m.group(1), cands))
+                entries.extend(
+                    _class_members(
+                        repo_root,
+                        m.group(1),
+                        cands,
+                        missing_attr=m.group(2),
+                        has_did_you_mean=already_dym,
+                    )
+                )
 
     if not entries and stmt:
         changed_cands = [
             (repo_root / rel).resolve() for rel in changed_src_files if (repo_root / rel).is_file()
         ]
-        for callee in _stmt_callees(stmt):
+        probe_stmt = stmt
+        if exc == "Failed" and stmt.lstrip().startswith("with ") and ":" in loc:
+            f_part, ln_part = loc.rsplit(":", 1)
+            if ln_part.isdigit():
+                src_p = (repo_root / f_part).resolve()
+                if src_p.is_file() and src_p.is_relative_to(repo_root):
+                    try:
+                        f_lines = src_p.read_text(encoding="utf-8", errors="replace").splitlines()
+                        idx = int(ln_part)
+                        probe_stmt = "\n".join(f_lines[idx : idx + 4])
+                    except OSError:
+                        pass
+        for callee in _stmt_callees(probe_stmt):
             entries.extend(_find_signatures(repo_root, callee, changed_cands or cands))
             if entries:
                 break

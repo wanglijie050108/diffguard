@@ -131,6 +131,15 @@ DiffGuard v3.0.0 **不试图替代**成熟的选测、覆盖率或全量变异�
 - ✅ **已解决 — `DaemonPool` 常驻空闲回收与 `init` 边界**：默认 `600s` 空闲 TTL、`init_setup` 拒覆畸形 `.mcp.json` 与 worktree hook 路径兼容、CI 升级至 Node 24。
 - **仍存局限**：① 本机 Windows 单次 `git.exe` 启动物理下限约 `69–110 ms`，且大测试文件（含重插件 venv）的 `perform_collect` 仍主导端到端 Turn-2 耗时（`377–679 ms`）；② 无交互盲写场景下 `deepseek-chat` 的生成上限与 `rep=1` 采样方差见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §14.6。
 
+### v3.4 大规模统计显著性研究（`N=200` 有效 / `N=215` 总计，11 开源仓库）
+
+完整数据与分仓库分层分析见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §16（总 API 花费 `$2.3883` / 约 ¥17.43 RMB 未缓存上界，严控在 ¥20 预算内）：
+
+- **`A_VANILLA` → `A` → `A_HEAD` → `C2 (v3.4)`**（`N=200` 有效开源修复，10 仓库）：**`72.0% → 77.5% → 81.0% → 82.0%`**。
+- **显著超越基线**：`A_VANILLA vs C2` **`+10.0pp`（27 胜 / 7 负），双侧精确 McNemar `p = 0.00082`**；仅对比**纯验证器净收益** `A vs C2` 亦达 **`+4.5pp`（12 胜 / 3 负），`p = 0.03516 < 0.05`**。
+- **更快更省**：`C2` 工具耗时 P50 **`833 ms`**（较 `A_HEAD` 快 **`3.03×`**），端到端墙钟 P50 **`7,202 ms`**（四臂最快），`t1_new_failed` 修复率 **`71.8%`**（`A_VANILLA` `61.9%` / `A` `67.1%`），`t1_weak_oracle` 救回率 **`20.0%`**（`A`/`A_VANILLA` 均为 `0%`）。
+- **诚实边界**：`pytest`-native 8 仓单调提升（`70.3% → 83.1%`）；`unittest.TestCase` 风格仓库（`cachetools`、`more-itertools`）下微切片样例含 `self.` 会诱导误写，需后续对 `TestCase` 风格做适配。
+
 ---
 
 ## 文档索引

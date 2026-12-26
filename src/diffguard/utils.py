@@ -131,6 +131,70 @@ def resolve_target_python(repo_root: Path, configured_python: str = "") -> str:
     return sys.executable
 
 
+def _has_src_token(value: object, *, allow_prefix: bool = False) -> bool:
+    items = [value] if isinstance(value, str) else (value if isinstance(value, list) else [])
+    for item in items:
+        if isinstance(item, str):
+            norm = item.strip().replace("\\", "/").lstrip("./").rstrip("/")
+            if norm == "src" or (allow_prefix and norm.startswith("src/")):
+                return True
+    return False
+
+
+def is_src_layout_root(repo_root: Path) -> bool:
+    """Return True when `repo_root/src` is a packaging layout root rather than an import pkg."""
+    resolved = repo_root.resolve()
+    if not (resolved / "src").is_dir():
+        return False
+    if not (resolved / "src" / "__init__.py").is_file():
+        return True
+    pyproject = resolved / "pyproject.toml"
+    if pyproject.is_file():
+        import tomllib
+
+        try:
+            tool = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace")).get(
+                "tool"
+            )
+        except (OSError, tomllib.TOMLDecodeError):
+            tool = None
+        if isinstance(tool, dict):
+            pt = tool.get("pytest")
+            st = tool.get("setuptools")
+            ht = tool.get("hatch")
+            po = tool.get("poetry")
+            pt_d: dict[str, Any] = pt if isinstance(pt, dict) else {}
+            st_d: dict[str, Any] = st if isinstance(st, dict) else {}
+            ht_d: dict[str, Any] = ht if isinstance(ht, dict) else {}
+            po_d: dict[str, Any] = po if isinstance(po, dict) else {}
+            if (
+                _has_src_token(pt_d.get("pythonpath"))
+                or _has_src_token((pt_d.get("ini_options") or {}).get("pythonpath"))
+                or _has_src_token(((st_d.get("packages") or {}).get("find") or {}).get("where"))
+                or any(_has_src_token(v) for v in (st_d.get("package-dir") or {}).values())
+                or _has_src_token(
+                    (((ht_d.get("build") or {}).get("targets") or {}).get("wheel") or {}).get(
+                        "packages"
+                    ),
+                    allow_prefix=True,
+                )
+                or any(
+                    isinstance(e, dict) and _has_src_token(e.get("from"))
+                    for e in (po_d.get("packages") or [])
+                )
+            ):
+                return True
+    for cfg_name in ("pytest.ini", "setup.cfg"):
+        cfg_file = resolved / cfg_name
+        if cfg_file.is_file():
+            txt = cfg_file.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"^\s*pythonpath\s*=\s*.*\bsrc\b", txt, re.MULTILINE) or (
+                cfg_name == "setup.cfg" and re.search(r"^\s*=\s*src\s*$", txt, re.MULTILINE)
+            ):
+                return True
+    return False
+
+
 def detect_repo_src_dir(repo_root: Path, configured_src_dir: str = "src") -> str:
     """Auto-detect the primary Python source dir (`src/` or flat package layout)."""
     resolved = repo_root.resolve()

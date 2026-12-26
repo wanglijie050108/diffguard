@@ -106,3 +106,60 @@ def test_build_micro_slice_headers_helpers_and_ext_lookup(tmp_path: Path) -> Non
     assert "pkg/core.py::Worker.run" in text
     assert "build_fixture_payload" in text
     assert "v13 = n + 13" in text
+    assert sliced["test_style"] == "pytest"
+
+
+def test_detect_test_style_and_unittest_no_orphan_self(tmp_path: Path) -> None:
+    import ast
+    import re
+
+    from diffguard.slicer import _detect_test_style
+
+    assert _detect_test_style(ast.parse("def test_a(): assert 1 == 1\n")) == "pytest"
+    assert (
+        _detect_test_style(
+            ast.parse(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    def test_a(self): self.assertEqual(1, 1)\n"
+            )
+        )
+        == "unittest"
+    )
+    assert (
+        _detect_test_style(
+            ast.parse(
+                "import unittest\ndef test_top(): assert True\n"
+                "class T(unittest.TestCase):\n    def test_b(self): self.assertTrue(True)\n"
+            )
+        )
+        == "mixed"
+    )
+
+    (tmp_path / "mypkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "mypkg" / "core.py").write_text(
+        "def compute(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    filler_imports = "\n".join(f"from collections import namedtuple as _nt_{i}" for i in range(45))
+    (tmp_path / "tests" / "test_core.py").write_text(
+        f"{filler_imports}\nimport unittest\nimport mypkg as mp\n\n"
+        "class TestCore(unittest.TestCase):\n"
+        "    def test_compute(self):\n"
+        "        self.assertEqual(mp.compute(1), 2)\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "t@dg.local")
+    _git(tmp_path, "config", "user.name", "DG")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "base")
+    (tmp_path / "mypkg" / "core.py").write_text(
+        "def compute(x: int) -> int:\n    return x + 2\n", encoding="utf-8"
+    )
+    sliced = build_micro_slice(tmp_path, ["mypkg/core.py"], "tests/test_core.py")
+    text = str(sliced["text"])
+    assert sliced["test_style"] == "unittest"
+    assert "import mypkg as mp" in text
+    assert re.search(r"\bself\.", text) is None
+    assert "do NOT reference `self`" in text

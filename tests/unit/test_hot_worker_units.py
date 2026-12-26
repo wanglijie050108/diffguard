@@ -110,3 +110,418 @@ def test_evaluate_old_failures_and_exc_helpers() -> None:
     )
     ce = hw._parse_collection_error(fake_report)  # type: ignore[arg-type]
     assert ce["exc"] == "ImportError" and "foo" in ce["msg"]
+
+
+def test_hot_worker_exception_group_expands_sub_exceptions() -> None:
+    try:
+        raise ExceptionGroup(
+            "invalid metadata",
+            [ValueError("bad version"), KeyError("missing name")],
+        )
+    except ExceptionGroup:
+        info = pytest.ExceptionInfo.from_current()
+        details = hw._extract_exc_details(info, None)
+    assert "ValueError: bad version" in details["msg"]
+    assert "KeyError" in details["msg"]
+
+    # Smart AssertionError preview keeps RHS when LHS is long (>360 chars)
+    long_lhs = "1 + " * 100 + "1"
+    try:
+        raise AssertionError(f"{long_lhs} in 'actual short output'")
+    except AssertionError:
+        info_a = pytest.ExceptionInfo.from_current()
+        det_a = hw._extract_exc_details(info_a, None)
+    assert "actual short output" in det_a["msg"]
+    assert "..." in det_a["msg"]
+
+    # __cause__ expansion
+    try:
+        try:
+            raise KeyError("inner_key")
+        except KeyError as inner:
+            raise RuntimeError("outer failure") from inner
+    except RuntimeError:
+        info_c = pytest.ExceptionInfo.from_current()
+        det_c = hw._extract_exc_details(info_c, None)
+    assert "caused by KeyError" in det_c["msg"]
+
+
+def test_dont_read_from_input_blocks_stdin() -> None:
+    guard = hw._DontReadFromInput()
+    assert guard.isatty() is False
+    with pytest.raises(OSError, match="stdin"):
+        guard.readline()
+    with pytest.raises(OSError, match="stdin"):
+        guard.read()
+    with pytest.raises(OSError, match="stdin"):
+        iter(guard)
+
+
+def test_executable_lines_skips_comments_and_docstrings() -> None:
+    src = (
+        '"""Module doc."""\n\n'
+        "def fn(x: int) -> int:\n"
+        '    """Function doc\n'
+        "    line 2.\n"
+        '    """\n'
+        "    # comment line\n"
+        "    y = (\n"
+        "        x + 1\n"
+        "    )\n"
+        "    return y\n"
+    )
+    lns = hw._executable_lines(src)
+    assert 1 not in lns  # module docstring
+    assert 4 not in lns and 5 not in lns and 6 not in lns  # function docstring
+    assert 7 not in lns  # comment
+    assert 10 not in lns  # closing paren
+    assert 8 in lns and 11 in lns
+
+
+def test_extract_locals_hint_filters_pytest_rewriter_vars() -> None:
+    fake_frame = types.SimpleNamespace(
+        f_code=types.SimpleNamespace(co_filename="tests/test_sample.py"),
+        f_locals={
+            "@py_assert0": "junk",
+            "@py_format6": "junk_fmt",
+            "_private": "skip",
+            "actual": "real_val",
+        },
+    )
+    fake_tb = types.SimpleNamespace(tb_frame=fake_frame, tb_next=None)
+    fake_info = types.SimpleNamespace(typename="AssertionError", tb=fake_tb)
+    hint = hw._extract_locals_hint(fake_info, "assert actual == 'other'", None)  # type: ignore[arg-type]
+    assert "@py_assert0" not in hint
+    assert "@py_format6" not in hint
+    assert "_private" not in hint
+    assert "actual='real_val'" in hint
+
+
+def test_executable_lines_excludes_module_constants_and_class_attrs() -> None:
+    src = (
+        "import re\n"
+        'PATTERN = re.compile(\n    r"abc",\n    re.IGNORECASE,\n)\n\n'
+        "class Holder:\n"
+        "    VALUE = 42\n"
+        "    def compute(self, x: int) -> int:\n"
+        '        """Method doc."""\n'
+        "        if x > 0:\n"
+        "            return x + 1\n"
+        "        return 0\n"
+    )
+    lns = hw._executable_lines(src)
+    assert 1 not in lns  # module import
+    assert 2 not in lns and 3 not in lns and 4 not in lns  # module constant
+    assert 7 not in lns and 8 not in lns  # class header and class attr
+    assert 9 not in lns and 10 not in lns  # def header and docstring
+    assert 11 in lns and 12 in lns and 13 in lns
+
+
+def test_is_internal_frame_preserves_repo_named_pluggy(tmp_path: object) -> None:
+    from pathlib import Path
+
+    repo = Path(str(tmp_path)) / "pluggy"
+    repo_test = repo / "testing" / "test_pluginmanager.py"
+    repo_test.parent.mkdir(parents=True)
+    repo_test.write_text("", encoding="utf-8")
+    assert hw._is_internal_frame(str(repo_test), repo.resolve()) is False
+    ext_pluggy = "/venv/lib/python3.12/site-packages/pluggy/_manager.py"
+    assert hw._is_internal_frame(ext_pluggy, repo.resolve()) is True
+    assert hw._is_internal_frame("/venv/site-packages/_pytest/runner.py", repo.resolve()) is True
+
+
+def test_format_exc_message_preserves_did_you_mean() -> None:
+    class Sample:
+        _prereleases = True
+
+    try:
+        _ = Sample().prereleases  # type: ignore[attr-defined]
+    except AttributeError:
+        info = pytest.ExceptionInfo.from_current()
+        details = hw._extract_exc_details(info, None)
+    assert "Did you mean: '_prereleases'?" in details["msg"]
+
+
+def test_format_delta_dsl_empty_exc_msg_omits_baseline_failed() -> None:
+    from diffguard.verify_dsl import format_delta_dsl
+
+    dsl = format_delta_dsl(
+        {
+            "verdict": "FAIL",
+            "scope": "FAST_ADDED_NODEIDS(1)",
+            "elapsed_ms": 12.0,
+            "reason": "BASELINE_FAILED",
+            "nodeid": "tests/test_a.py::test_x",
+            "exc": "AssertionError",
+            "msg": "",
+        }
+    )
+    assert "AssertionError" in dsl
+    assert "BASELINE_FAILED" not in dsl
+
+
+def test_analyze_diff_guards_multiline_and_enclosing_guard() -> None:
+    src = (
+        "def process(items: list[int], mode: str) -> int:\n"
+        "    if (\n"
+        "        mode == 'special'\n"
+        "        and len(items) > 0\n"
+        "    ):\n"
+        "        total = sum(\n"
+        "            x for x in items if x > 0\n"
+        "        )\n"
+        "        return total\n"
+        "    return 0\n"
+    )
+    mapped, guard_map, stmt_snips = hw._analyze_diff_guards(src, {7})
+    assert 6 in mapped
+    assert 6 in guard_map
+    g_ln, g_end, g_snip, g_ids = guard_map[6]
+    assert g_ln == 2
+    assert g_end == 5
+    assert "mode == 'special'" in g_snip
+    assert "len(items) > 0" in g_snip
+    assert "mode" in g_ids and "items" in g_ids
+    assert "sum(" in stmt_snips[6]
+
+    # Multi-line if header continuation line maps to head line with full snippet (not "(if ()")
+    mapped_if, _gm_if, snips_if = hw._analyze_diff_guards(src, {3})
+    assert 2 in mapped_if
+    assert "mode == 'special'" in snips_if[2]
+
+
+def test_find_stringio_buffers_finds_self_file_and_console_file() -> None:
+    import io
+
+    direct = io.StringIO()
+    nested = io.StringIO()
+    console_obj = types.SimpleNamespace(file=nested)
+    self_obj = types.SimpleNamespace(file=direct, console=console_obj)
+    bufs = hw._find_stringio_buffers((self_obj,), {})
+    found_ids = {id(b) for _lbl, b in bufs}
+    assert id(direct) in found_ids
+    assert id(nested) in found_ids
+
+
+def test_extract_exc_details_prefers_test_frame_over_callers_and_mock(tmp_path: object) -> None:
+    import traceback
+    from pathlib import Path
+
+    repo = (Path(str(tmp_path)) / "pluggy").resolve()
+    test_fr = traceback.FrameSummary(
+        str(repo / "tests" / "test_sample.py"), 42, "test_it", line="assert x == 1"
+    )
+    caller_fr = traceback.FrameSummary(
+        str(repo / "src" / "pluggy" / "_callers.py"),
+        126,
+        "_multicall",
+        line="res = hook_impl.function(*args)",
+    )
+    orig_extract = traceback.extract_tb
+    traceback.extract_tb = lambda _tb: traceback.StackSummary.from_list([test_fr, caller_fr])  # type: ignore[assignment]
+    try:
+        fake_info = types.SimpleNamespace(
+            value=AssertionError("bad"),
+            typename="AssertionError",
+            tb=None,
+        )
+        details = hw._extract_exc_details(fake_info, repo)  # type: ignore[arg-type]
+    finally:
+        traceback.extract_tb = orig_extract
+    assert details["loc"].endswith("test_sample.py:42")
+    assert details["stmt"] == "assert x == 1"
+    assert "_callers.py:126" in details["tb"]
+
+
+def test_locals_exc_types_includes_failed() -> None:
+    assert "Failed" in hw._LOCALS_EXC_TYPES
+
+
+def test_format_delta_dsl_emits_guard_on_fail_and_weak_oracle() -> None:
+    from diffguard.verify_dsl import format_delta_dsl
+
+    dsl_fail = format_delta_dsl(
+        {
+            "verdict": "FAIL",
+            "scope": "FAST_ADDED_NODEIDS(1)",
+            "elapsed_ms": 15.0,
+            "nodeid": "tests/test_x.py::test_a",
+            "exc": "AssertionError",
+            "msg": "1 != 2",
+            "guard_trace": "pkg/m.py:10 (if flag:) [flag=False]",
+        }
+    )
+    assert "guard=pkg/m.py:10 (if flag:) [flag=False]" in dsl_fail
+
+    dsl_weak = format_delta_dsl(
+        {
+            "verdict": "WEAK_ORACLE",
+            "scope": "FAST_ADDED_NODEIDS(1)",
+            "elapsed_ms": 20.0,
+            "reason": "NEW=PASS & OLD=PASS",
+            "guard_trace": "pkg/m.py:10 (if mode == 's':) [mode='n']",
+        }
+    )
+    assert "guard=pkg/m.py:10 (if mode == 's':) [mode='n']" in dsl_weak
+
+
+def test_repair_context_nameerror_self_and_pytest_hints(tmp_path: object) -> None:
+    from pathlib import Path
+
+    from diffguard.repair_context import build_repair_context
+
+    repo = Path(str(tmp_path)).resolve()
+    (repo / "src").mkdir()
+    hint_self = build_repair_context(
+        repo,
+        changed_src_files=[],
+        exc="NameError",
+        msg="name 'self' is not defined",
+    )
+    assert "HINT: top-level pytest function has no 'self'" in hint_self
+
+    hint_pt = build_repair_context(
+        repo,
+        changed_src_files=[],
+        exc="NameError",
+        msg="name 'pytest' is not defined",
+    )
+    assert "IMPORT_HINT: import pytest" in hint_pt
+
+
+def test_tier_a_missing_owner_attr_does_not_raise_keyerror(tmp_path: object) -> None:
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(str(tmp_path)).resolve()
+    pkg = repo / "pkg"
+    pkg.mkdir()
+    (repo / "tests").mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "stats.py").write_text(
+        "def _calc_old(x: int) -> int:\n    return x + 1\n\n"
+        "def run(x: int) -> int:\n    return _calc_old(x)\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_stats.py").write_text(
+        "from pkg.stats import run\n\ndef test_ok() -> None:\n    assert run(1) == 2\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@dg.local"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "DG"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+    (pkg / "stats.py").write_text(
+        "def _calc_old(x: int) -> int:\n    return x + 2\n\n"
+        "def run(x: int) -> int:\n    return _calc_old(x)\n",
+        encoding="utf-8",
+    )
+    sess = hw.HotPytestSession(str(repo), str(repo / ".dg_cache"), [], [])
+    # Passing a non-existent Tier-A function name must not crash with KeyError
+    res = sess.verify(
+        {
+            "test_file": "tests/test_stats.py",
+            "nodeids": ["tests/test_stats.py::test_ok"],
+            "patches": [
+                {
+                    "src_file": "pkg/stats.py",
+                    "tier": "A",
+                    "old_src": "def _calc_missing(x: int) -> int:\n    return x\n",
+                    "new_src": "def _calc_missing(x: int) -> int:\n    return x + 1\n",
+                    "funcs": [{"cls": None, "name": "_calc_missing"}],
+                    "changed_lines": [2],
+                }
+            ],
+            "check_head": True,
+        }
+    )
+    assert res["verdict"] in ("FAIL", "WEAK_ORACLE", "WARN", "PASS")
+    assert sys.executable
+
+
+def test_format_exc_message_preserves_multiline_assertion_diff() -> None:
+    exc = AssertionError("assert ' (DEPRECATED)' not in 'Usage:\\n  (DEPRECATED)'\n  - a\n  + b")
+    msg = hw._format_exc_message(exc, "AssertionError")
+    assert "\n" in msg
+    assert "  - a" in msg
+    assert "  + b" in msg
+
+
+def test_extract_locals_prefers_failing_frame_for_non_assertion() -> None:
+    test_fr = types.SimpleNamespace(
+        f_code=types.SimpleNamespace(co_filename="tests/test_x.py"),
+        f_locals={"pm": "manager_obj"},
+    )
+    src_fr = types.SimpleNamespace(
+        f_code=types.SimpleNamespace(co_filename="src/pkg/core.py"),
+        f_locals={"hook_impl_opts": {"tryfirst": True}},
+    )
+    tb = types.SimpleNamespace(
+        tb_frame=test_fr, tb_next=types.SimpleNamespace(tb_frame=src_fr, tb_next=None)
+    )
+    info = types.SimpleNamespace(typename="KeyError", tb=tb)
+    hint = hw._extract_locals_hint(info, "val = hook_impl_opts['wrapper']", None)  # type: ignore[arg-type]
+    assert "hook_impl_opts=" in hint
+    assert "pm='manager_obj'" in hint
+
+
+def test_also_failed_summary_prefers_distinct_test_and_includes_loc() -> None:
+    plugin = hw._FastReportPlugin()
+    plugin.first_fail_node = "tests/test_a.py::test_x[0]"
+    plugin.first_fail_exc = "AssertionError"
+    plugin.failures = [
+        {
+            "nodeid": "tests/test_a.py::test_x[0]",
+            "exc": "AssertionError",
+            "msg": "m0",
+            "loc": "t:1",
+        },
+        {
+            "nodeid": "tests/test_a.py::test_x[1]",
+            "exc": "AssertionError",
+            "msg": "m1",
+            "loc": "t:1",
+        },
+        {"nodeid": "tests/test_a.py::test_y", "exc": "ValueError", "msg": "bad val", "loc": "t:9"},
+    ]
+    summary = plugin.also_failed_summary()
+    assert "test_y @ t:9: ValueError: bad val" in summary
+    assert summary.index("test_y") < summary.index("test_x[1]")
+
+
+def test_extract_exc_details_strips_leading_runner_frames(tmp_path: object) -> None:
+    import traceback
+    from pathlib import Path
+
+    repo = (Path(str(tmp_path)) / "pluggy").resolve()
+    runner_fr = traceback.FrameSummary(
+        str(repo / "src" / "pluggy" / "_callers.py"), 126, "_multicall", line="res = fn()"
+    )
+    test_fr = traceback.FrameSummary(
+        str(repo / "testing" / "test_pm.py"), 12, "test_it", line="foo()"
+    )
+    src_fr = traceback.FrameSummary(
+        str(repo / "src" / "pluggy" / "_hooks.py"), 88, "__init__", line="opts['wrapper']"
+    )
+    orig_extract = traceback.extract_tb
+    traceback.extract_tb = lambda _tb: traceback.StackSummary.from_list(
+        [runner_fr, test_fr, src_fr]
+    )  # type: ignore[assignment]
+    try:
+        info = types.SimpleNamespace(value=KeyError("wrapper"), typename="KeyError", tb=None)
+        det = hw._extract_exc_details(info, repo)  # type: ignore[arg-type]
+    finally:
+        traceback.extract_tb = orig_extract
+    assert "_callers.py" not in det["tb"]
+    assert "test_pm.py:12" in det["tb"]
+    assert "_hooks.py:88" in det["tb"]
+
+
+def test_capture_buf_exposes_bytes_buffer() -> None:
+    buf = hw._CaptureBuf()
+    buf.write("text")
+    buf.buffer.write(b"raw")
+    assert buf.getvalue() == "text"
+    assert buf.buffer.getvalue() == b"raw"

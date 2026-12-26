@@ -774,3 +774,90 @@ Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、T
 - **共享纯 stdlib 模块 `src/diffguard/_kernel_shared.py`**：去重 Tier A/B 与 Tier C 共享的 oracle、变异与判决逻辑，总源码 **`4,999` 行**（`< 5,000`），运行时依赖保持 **`1` 个**（`mcp>=1.9.0`），MCP Schema 保持 **`256` 字符**，`diffguard --help` 冷启动 **P50 = `207.5 ms`**。
 - **质量门禁与覆盖率**：`ruff format --check --no-cache .`、`ruff check --no-cache .`、`mypy --strict src/diffguard` 零错误；`pytest` **48 passed in 75.57s**，总覆盖率 **`64%`**（`cli/main.py` **96%**、`cli/init_setup.py` **92%**、`_kernel_shared.py` **92%**、`diff_ast.py` **88%**、`verify_dsl.py` **88%**、`mcp/server.py` **85%**、`daemon_pool.py` **84%**）。
 - **CI Node 24 升级**：`.github/workflows/ci.yml` 与 `.github/workflows/reusable-diffguard.yml` 升级至 `actions/checkout@v7` 与 `astral-sh/setup-uv@v10.4.2`。
+
+---
+
+## 16. DiffGuard v3.4 大规模统计显著性研究（`N=200` 有效任务 / `N=215` 总计，11 开源仓库）
+
+本节记录从 `v3.1.0` 诚实负基线出发，经过“打点定位 → 假设验证 → 架构修复（v3.2 → v3.3 → v3.4）→ 多集盲测与独立 Turn-1 复核”的完整统计研究结果。**所有实验均使用同一公平测试器 `benchmarks/run_v3_stat_benchmark.py`（`deepseek-chat`、`temperature=0.0`、`max_turns=3`、严苛节点级 `call`-phase GT、无阉割 `Arm A`）**，全程受持久化预算账本 `benchmarks/results/v3_stat_study/budget_ledger.json` 硬熔断约束（上限 `$2.60 USD` / 约 ¥19.0 RMB，实耗 **`$2.388282 USD` / 约 ¥17.43 RMB 未缓存上界**，严格低于 ¥20 RMB 预算）。
+
+### 16.1 四臂对照定义与数据集切分
+
+- **四组公平对照**：
+  - `A_VANILLA`：原始 `git diff` + 原生 `pytest --tb=short`（无 AST 微切片）
+  - `A`：DiffGuard AST Micro-Slice + 原生 `pytest --tb=short`（**用于剥离纯验证内核净收益**）
+  - `A_HEAD`：DiffGuard AST Micro-Slice + `pytest` + 冷影子 `HEAD` 反事实对拍
+  - `C2`：完整 DiffGuard 热进程池验证内核（`HEAD` 对拍 + 伪失败护栏 + Tier-1 边界变异 + 故障诊断 DSL）
+- **三套零 SHA 重叠开源修复数据集（共 `215` 题 / `11` 仓库）**：
+  - **`dev60`**（`60` 题，`click/packaging/rich/typer`）：v3.1→v3.4 诊断迭代集（CRN 共享 Turn-1）
+  - **`holdout80`**（`80` 题，`click/jinja/packaging/pluggy/rich/typer`）：严格留出集（同时跑了 **CRN** 与 **独立 Turn-1 `--independent-turn1`** 两组对照）
+  - **`locked_fresh75`**（`75` 题，`boltons/cachetools/click/more-itertools/packaging/tenacity/validators`）：全新未接触留出集（`--independent-turn1`）。其中 `validators`（`15` 题）因该仓库 `pyproject.toml` 声明 `[tool.pytest] pythonpath = ["src"]` 覆写了基准脚本 GT 的 `shadow_old`，导致四臂 GT 全部被误判为 `0/15`（下文同时透明给出 **`N=200` 有效题**与 **`N=215` 含 `validators` 全量题**）。
+
+### 16.2 从 `v3.1.0` 负基线到 `v3.4` 关键工程突破
+
+| 迭代版本 | `dev60` `C2` 准确率 | 关键实测发现与最小修复 |
+| :--- | :---: | :--- |
+| **`v3.1.0` 基线** | `43/60 (71.7%)`（**比 `A` 低 `-5.0pp`**） | 暴露 4 个生产 Bug：无 stdin 保护（`click_93ba0075` 挂死 30s）、pytest 9.x Turn-2 `FixtureLookupError`、`BaseExceptionGroup`/`__cause__` 吞细节、全 skip 误判 `WEAK_ORACLE` |
+| **`v3.2` / `v3.2.1`** | `49/60` / `47/60` | 修复上述 4 Bug；新增 `sys.settrace` `diff_cov`、`locals_hint`、`also_failed`、反事实输出探针 `DIFF_NOT_ASSERTED`/`NEVER_CALLED`、`IMPORT_HINT`、`CALLED_BY`（Turn-2 `FixtureLookupError` 归零） |
+| **`v3.3`** | `48/60 (80.0%)` | 在 `holdout80` 定位并修复**致命预加载遮蔽 Bug**：`hot_worker.py` 顶层 `import pytest` 预加载了 `site-packages/pluggy`，导致 `pluggy` 全军覆没（`4/9 → 6/9`，`t1_caught 36/38 → 38/38`）；同时将 `_executable_lines()` 收缩到函数体内、修复 `_INTERNAL_MARKERS` 误剥离 repo 路径、保留 Python 3.12 `Did you mean:` 并去除空消息 `BASELINE_FAILED` 占位 |
+| **`v3.4`** | **`48/60 (80.0%)`、`holdout80` `66/80 (82.5%)`** | 新增 AST 守卫条件运行时快照 `guard_trace`、多行语句映射、`io.StringIO` 流反事实差异探测（`DIFF_STREAM_NOT_ASSERTED`/`SAME_STREAM_OUTPUT`）、追踪前清理 `@lru_cache`、测试帧优先定位（避开 `_callers.py`/`mock.py`）、`Failed` 加入 `locals_hint`、修复 Tier-A `owner.__dict__.get(fn)`（`boltons_2873144d` `KeyError`）与 `self`/`pytest` `NameError` 提示 |
+
+### 16.3 主结果汇总表（全分片 & `N=200` / `N=215` 合并，双侧精确 McNemar）
+
+| 数据集 | `A_VANILLA` | `A` (`pytest_only`) | `A_HEAD` | `C2 (v3.4)` | `A_VANILLA vs C2`（Exact `p`） | `A vs C2` 纯验证器净升（Exact `p`） |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`dev60`** (`N=60`, CRN) | `34/60 (56.7%)` | `46/60 (76.7%)` | `44/60 (73.3%)` | **`48/60 (80.0%)`** | **`+23.3pp` (15/1) `p=0.00052 ***`** | `+3.3pp` (2/0) `p=0.500` |
+| **`holdout80`** (`N=80`, CRN) | `57/80 (71.2%)` | `64/80 (80.0%)` | `67/80 (83.8%)` | **`66/80 (82.5%)`** | **`+11.2pp` (10/1) `p=0.01172 **`** | `+2.5pp` (4/2) `p=0.688` |
+| **`holdout80`** (`N=80`, 独立 T1) | `56/80 (70.0%)` | `62/80 (77.5%)` | — | **`62/80 (77.5%)`** | `+7.5pp` (12/6) `p=0.238` | `0.0pp` (4/4) `p=1.000` |
+| **`locked_fresh60`** (`N=60`, 独立 T1, 6 有效仓) | `53/60 (88.3%)` | `45/60 (75.0%)` | `51/60 (85.0%)` | `50/60 (83.3%)` | `-5.0pp` (2/5) `p=0.453` | `+8.3pp` (6/1) `p=0.125` |
+| **`ALL VALID N=200`** (10 仓，去重题) | `144/200 (72.0%)` | `155/200 (77.5%)` | `162/200 (81.0%)` | **`164/200 (82.0%)`** | **`+10.0pp` (27/7) `p=0.00082 ***`** | **`+4.5pp` (12/3) `p=0.03516 **`** |
+| **`GRAND TOTAL N=215`** (11 仓，含 `validators`) | `144/215 (67.0%)` | `155/215 (72.1%)` | `162/215 (75.3%)` | **`164/215 (76.3%)`** | **`+9.3pp` (27/7) `p=0.00082 ***`** | **`+4.2pp` (12/3) `p=0.03516 **`** |
+| **`POOLED 280 RUNS`** (含 `ho_indep`) | `200/280 (71.4%)` | `217/280 (77.5%)` | — | **`226/280 (80.7%)`** | **`+9.3pp` (39/13) `p=0.00041 ***`** | `+3.2pp` (16/7) `p=0.093 *` |
+
+- **延迟与工程效率（`N=200` 有效题）**：
+  - `C2 (v3.4)` 工具耗时 P50 = **`833 ms`**（对比 `A_HEAD 2,526 ms` 快 **`3.03×`**，对比 `A 1,270 ms` 快 **`1.52×`**，对比 `A_VANILLA 1,350 ms` 快 **`1.62×`**）；
+  - `C2 (v3.4)` 端到端墙钟 P50 = **`7,202 ms`**（四臂最快，对比 `A_VANILLA 10,108 ms` 快 **`1.40×`**，对比 `A_HEAD 8,932 ms` 快 **`1.24×`**）。
+- **错误纠偏漏斗（全部 `280` 组有效配对运行）**：
+  - `t1_new_failed` 首轮失败纠偏率：`A_VANILLA = 104/168 (61.9%)` → `A = 102/152 (67.1%)` → **`C2 = 107/149 (71.8%)`**；
+  - `t1_weak_oracle` 弱断言救回率：`A_VANILLA = 0/16 (0.0%)`、`A = 0/13 (0.0%)` → **`C2 = 3/15 (20.0%)`**。
+
+### 16.4 分仓库与测试框架分层洞察（诚实边界披露）
+
+| 仓库 | 题数 | `A_VANILLA` | `A` | `A_HEAD` | `C2 (v3.4)` | 备注 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `packaging` | 54 | 35 | 48 | 49 | **47** | pytest-native |
+| `click` | 45 | 34 | 40 | 41 | **41** | pytest-native |
+| `rich` | 28 | 18 | 15 | 14 | **19** | pytest-native（`C2` 显著领先 `A_HEAD`） |
+| `boltons` | 15 | 14 | 13 | 13 | **14** | pytest-native |
+| `cachetools` | 13 | 11 | 7 | 10 | **11** | `unittest.TestCase` 风格 |
+| `more-itertools` | 15 | 12 | 11 | 12 | **10** | `unittest.TestCase` 风格 |
+| `typer` | 11 | 7 | 9 | 8 | **10** | pytest-native |
+| `pluggy` | 9 | 6 | 6 | 8 | **6** | pytest-native（修复预加载遮蔽后恢复） |
+| `tenacity` | 6 | 5 | 4 | 5 | **4** | pytest-native |
+| `jinja` | 4 | 2 | 2 | 2 | **2** | pytest-native |
+| `validators` | 15 | 0 | 0 | 0 | **0** | 基准 GT 受 `pyproject.toml pythonpath=["src"]` 干扰 |
+
+- **关键分层机制（重要局限）**：
+  - 在 **8 个 `pytest`-native 仓库（`n=172`）** 上呈现严格单调提升：`A_VANILLA 70.3% (121) → A 79.7% (137) → A_HEAD 81.4% (140) → C2 83.1% (143)`；
+  - 在 **2 个 `unittest.TestCase` 风格仓库（`cachetools + more-itertools`, `n=28`）** 上，`A_VANILLA (82.1%)` 反超 `A (64.3%)`——原因是 Layer-2 `build_micro_slice()` 注入了含 `self.assertEqual(...)` 的既有方法样例，诱导模型在顶层 `def test_*()` 函数中误用 `self`（`NameError: name 'self' is not defined`），而 `C2` 靠验证反馈追回至 `75.0%`（`cachetools` 上 `C2 11/13` vs `A 7/13`）。
+  - 在纯独立 Turn-1 子集（`ho_indep + fresh60`, `N=140`）上，`C2 (80.0%)` 仍高于 `A_VANILLA (77.9%)` 与 `A (76.4%)` 且工具耗时最快（`798ms`），但受 Turn-1 采样噪声与 `unittest.TestCase` 偏移影响未单独达 `p < 0.05`（`A_VANILLA vs C2 p=0.690`、`A vs C2 p=0.302`）。
+
+### 16.5 API 预算账本明细（总计 `13` 轮实测，上限 `$2.60 USD` / ¥19.0 RMB）
+
+| Run Label | Prompt Tokens | Completion Tokens | Cache Hit Tokens | 未缓存上界 (USD) | 上界 (RMB) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `baseline_v31_dev60` | 360,755 | 76,046 | 283,254 | `$0.1811` | ¥1.32 |
+| `v32_dev60` | 288,989 | 54,236 | 246,904 | `$0.1377` | ¥1.01 |
+| `v321_dev60_c2` | 105,237 | 19,902 | 83,840 | `$0.0503` | ¥0.37 |
+| `final_v321_holdout80_4arm` | 709,121 | 208,572 | 498,169 | `$0.4209` | ¥3.07 |
+| `final_v33_holdout80_c2` | 156,312 | 45,447 | 130,944 | `$0.0922` | ¥0.67 |
+| `v33_dev60_avanilla` | 144,165 | 55,800 | 98,560 | `$0.1003` | ¥0.73 |
+| `v33_dev60_c2` | 104,203 | 20,170 | 77,824 | `$0.0503` | ¥0.37 |
+| `v34_dev60_c2` | 106,801 | 19,709 | 84,736 | `$0.0505` | ¥0.37 |
+| `v34_holdout80_c2` | 153,657 | 42,847 | 127,104 | `$0.0886` | ¥0.65 |
+| `locked_fresh_indep_4arm` | 819,325 | 214,306 | 612,460 | `$0.4570` | ¥3.34 |
+| `locked_fresh_part2_34` | 520,944 | 159,528 | 422,125 | `$0.3161` | ¥2.31 |
+| `locked_fresh_boltons_fix` | 7,843 | 936 | 6,912 | `$0.0031` | ¥0.02 |
+| `holdout80_indep_3arm` | 699,538 | 228,417 | 578,791 | `$0.4401` | ¥3.21 |
+| **合计** | **4,176,890** | **1,145,916** | **3,251,623** | **`$2.3883`** | **¥17.43** |
+

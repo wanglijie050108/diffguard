@@ -16,10 +16,24 @@ from typing import Any
 
 from diffguard import _kernel_shared as _ks
 from diffguard.diff_ast import FilePatchPlan, RepoDiffAnalysis
-from diffguard.repair_context import build_repair_context
-from diffguard.utils import detect_repo_src_dir, kill_process_tree
+from diffguard.repair_context import build_repair_context, build_unreached_caller_hint
+from diffguard.utils import detect_repo_src_dir, is_src_layout_root, kill_process_tree
 
 _WORKER_SCRIPT = str(Path(__file__).resolve().with_name("hot_worker.py"))
+_DEFAULT_PRELOADED_PKGS = frozenset({"pluggy", "iniconfig", "py", "pygments", "pytest", "_pytest"})
+_PYTEST_HOST_RUNTIME_PKGS = frozenset({"pluggy", "pytest", "_pytest"})
+
+
+def _patch_top_packages(analysis: RepoDiffAnalysis) -> set[str]:
+    tops: set[str] = set()
+    for p in analysis.patches:
+        _import_root, rel_mod, _ = _map_import_rel(analysis.repo_path, p.src_file)
+        top = rel_mod.split("/", 1)[0]
+        if top.endswith(".py"):
+            top = top[:-3]
+        if top:
+            tops.add(top)
+    return tops
 
 
 def _spawn_popen_kwargs(cwd: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -85,7 +99,7 @@ def _git_ls_tree_exists(repo_path: Path, ref: str, repo_rel: str) -> bool:
 def _map_import_rel(repo_path: Path, src_file: str) -> tuple[Path, str, str]:
     norm = src_file.replace("\\", "/")
     src_dir = repo_path / "src"
-    if src_dir.is_dir() and not (src_dir / "__init__.py").is_file() and norm.startswith("src/"):
+    if norm.startswith("src/") and is_src_layout_root(repo_path):
         rel_mod = norm[4:]
         return src_dir, rel_mod, f"src/{rel_mod.split('/', 1)[0]}"
     return repo_path, norm, norm.split("/", 1)[0]
@@ -204,27 +218,51 @@ def _generate_whole_module_tier1_mutants(
 
 
 class _WorkerProc:
-    def __init__(self, python_exe: str, neutral_dir: Path) -> None:
+    def __init__(
+        self,
+        python_exe: str,
+        neutral_dir: Path,
+        *,
+        bind_cfg: dict[str, Any] | None = None,
+    ) -> None:
         self.python_exe = python_exe
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if bind_cfg is not None:
+            cwd = Path(bind_cfg["cwd"]).resolve()
+            py_paths: list[str] = []
+            if (cwd / "src").is_dir():
+                py_paths.append(str(cwd / "src"))
+            py_paths.append(str(cwd))
+            existing = env.get("PYTHONPATH", "")
+            prefix = os.pathsep.join(py_paths)
+            env["PYTHONPATH"] = f"{prefix}{os.pathsep}{existing}" if existing else prefix
+            spawn_cwd = cwd
+            init_msg: dict[str, Any] = {"mode": "bound", **bind_cfg}
+        else:
+            spawn_cwd = neutral_dir
+            init_msg = {"mode": "standby", "neutral_dir": str(neutral_dir)}
         self.proc: subprocess.Popen[str] = subprocess.Popen(
             [python_exe, "-u", _WORKER_SCRIPT],
-            **_spawn_popen_kwargs(neutral_dir, env),
+            **_spawn_popen_kwargs(spawn_cwd, env),
         )
         assert self.proc.stdin and self.proc.stdout
-        self.proc.stdin.write(
-            json.dumps({"mode": "standby", "neutral_dir": str(neutral_dir)}) + "\n"
-        )
+        self.proc.stdin.write(json.dumps(init_msg) + "\n")
         self.proc.stdin.flush()
         ready = self.proc.stdout.readline()
         if not ready:
             kill_process_tree(self.proc)
-            raise RuntimeError("Standby hot_worker failed to emit ready signal")
+            raise RuntimeError("hot_worker failed to emit ready signal")
         info = json.loads(ready)
+        if not info.get("ready"):
+            kill_process_tree(self.proc)
+            raise RuntimeError(str(info.get("error") or "hot_worker failed to initialize"))
         self.pid = int(info["pid"])
         self.boot_ms = float(info["boot_ms"])
-        self.bound = False
+        self.bound = bool(info.get("bound", bind_cfg is not None))
+        self.preloaded_pkgs: frozenset[str] = frozenset(
+            str(x) for x in (info.get("preloaded_pkgs") or ())
+        )
         self.env_key: tuple[str, str, str] | None = None
 
     def send_with_watchdog(
@@ -359,11 +397,33 @@ class DaemonPool:
         self._spawn_standby_async()
         return w
 
+    def _changed_symbol_names(self, analysis: RepoDiffAnalysis) -> list[str]:
+        syms: list[str] = []
+        for p in analysis.patches:
+            for fs in p.tier_a_funcs:
+                cn, fn = fs.get("cls"), str(fs.get("name") or "")
+                if fn:
+                    syms.append(f"{cn}.{fn}" if cn else fn)
+            for mt in p.mutant_targets:
+                cn, fn = mt.get("cls"), str(mt.get("name") or "")
+                if fn:
+                    syms.append(f"{cn}.{fn}" if cn else fn)
+        return list(dict.fromkeys(syms))
+
     def _attach_repair_context(self, analysis: RepoDiffAnalysis, res: dict[str, Any]) -> None:
-        if res.get("verdict") != "FAIL" or res.get("reason") not in (
-            "BASELINE_FAILED",
-            "COLLECTION_ERROR",
-        ):
+        verdict = str(res.get("verdict") or "")
+        reason = str(res.get("reason") or "")
+        src_dir = detect_repo_src_dir(analysis.repo_path)
+        if res.get("diff_hit_total") == 0 and verdict in ("FAIL", "WEAK_ORACLE"):
+            caller_hint = build_unreached_caller_hint(
+                analysis.repo_path,
+                analysis.changed_src_files,
+                self._changed_symbol_names(analysis),
+                src_dir=src_dir,
+            )
+            if caller_hint:
+                res["caller_hint"] = caller_hint
+        if verdict != "FAIL" or reason not in ("BASELINE_FAILED", "COLLECTION_ERROR"):
             return
         repair = build_repair_context(
             analysis.repo_path,
@@ -374,7 +434,8 @@ class DaemonPool:
             msg=str(res.get("msg") or ""),
             tb=str(res.get("tb") or ""),
             stmt=str(res.get("stmt") or ""),
-            src_dir=detect_repo_src_dir(analysis.repo_path),
+            src_dir=src_dir,
+            max_chars=480,
         )
         if repair:
             res["repair_context"] = repair
@@ -394,13 +455,18 @@ class DaemonPool:
         added_params: list[str] | None = None,
         added_modules: list[str] | None = None,
         ignore_fake_short_circuit: bool = False,
+        trace_patches: list[dict[str, Any]] | None = None,
+        force_trace: bool = False,
     ) -> tuple[dict[str, Any] | None, bool]:
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if shadow_dirs:
-            prefix = os.pathsep.join(str(sd) for sd in shadow_dirs)
-            existing = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{prefix}{os.pathsep}{existing}" if existing else prefix
+        py_paths = [str(sd) for sd in shadow_dirs]
+        if (cwd / "src").is_dir():
+            py_paths.append(str(cwd / "src"))
+        py_paths.append(str(cwd))
+        prefix = os.pathsep.join(py_paths)
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{prefix}{os.pathsep}{existing}" if existing else prefix
         proc = subprocess.Popen(
             [self.python_exe, "-u", _WORKER_SCRIPT],
             **_spawn_popen_kwargs(cwd, env),
@@ -418,6 +484,8 @@ class DaemonPool:
             "added_symbols": added_symbols or [],
             "added_params": added_params or [],
             "added_modules": added_modules or [],
+            "trace_patches": trace_patches or [],
+            "force_trace": force_trace,
         }
         try:
             assert proc.stdin is not None
@@ -463,6 +531,15 @@ class DaemonPool:
             }
 
         tmp_root = Path(tempfile.mkdtemp(prefix="dg_v3_cold_", dir=str(self.neutral_dir)))
+        trace_payload = [
+            {
+                "src_file": p.src_file,
+                "changed_lines": list(p.changed_lines),
+                "new_src": p.new_src,
+            }
+            for p in analysis.patches
+            if p.changed_lines
+        ]
         try:
             new_res, new_to = self._run_cold_once(
                 cwd=analysis.repo_path,
@@ -473,6 +550,7 @@ class DaemonPool:
                 short_circuit=False,
                 record_tb=True,
                 timeout_sec=timeout_sec,
+                trace_patches=trace_payload,
             )
             if new_to:
                 return _collect_err(f"Cold NEW run exceeded {timeout_sec:.2f}s watchdog", "TIMEOUT")
@@ -503,12 +581,28 @@ class DaemonPool:
                     "exc": new_res.get("exc", ""),
                     "msg": new_res.get("msg", ""),
                     "tb": new_res.get("tb", ""),
+                    "locals_hint": new_res.get("locals_hint", ""),
+                    "also_failed": new_res.get("also_failed", ""),
+                    "diff_cov": new_res.get("diff_cov", ""),
+                    "diff_hit_total": new_res.get("diff_hit_total", -1),
+                    "guard_trace": new_res.get("guard_trace", ""),
                     "phase": new_res.get("phase", ""),
                     "new_outcomes": new_res.get("outcomes", {}),
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 }
                 self._attach_repair_context(analysis, out)
                 return out
+            if new_res.get("all_skipped"):
+                return {
+                    "verdict": "FAIL",
+                    "scope": scope,
+                    "reason": "ALL_TESTS_SKIPPED",
+                    "nodeid": new_res.get("nodeid", ""),
+                    "exc": "Skipped",
+                    "msg": new_res.get("msg", "All tests were skipped"),
+                    "new_outcomes": new_res.get("outcomes", {}),
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
 
             old_res: dict[str, Any] = {"outcomes": {}, "timings_ms": {}}
             old_failed = False
@@ -589,7 +683,10 @@ class DaemonPool:
             total_mut = 0
             mut_details: list[dict[str, Any]] = []
             run_mutants = (not check_head and has_assert and not refactor) or (
-                not refactor and has_assert and not old_catch_valid and bool(old_invalid_reason)
+                not refactor
+                and has_assert
+                and not old_catch_valid
+                and (bool(old_invalid_reason) or not old_failed)
             )
             if run_mutants:
                 patch_cands: list[tuple[bool, str, list[tuple[FilePatchPlan, Any]]]] = []
@@ -643,7 +740,40 @@ class DaemonPool:
                 total_mut=total_mut,
             )
 
-            return {
+            diff_cov = ""
+            diff_hit_total = -1
+            guard_trace = ""
+            counterfactual_diff = ""
+            if verdict == "WEAK_ORACLE" and has_assert and check_head and not refactor:
+                if trace_payload:
+                    tr_res, tr_to = self._run_cold_once(
+                        cwd=analysis.repo_path,
+                        cache_dir=tmp_root / "cache_trace",
+                        test_file=eff_tf,
+                        nodeids=eff_nodeids,
+                        shadow_dirs=[],
+                        short_circuit=False,
+                        record_tb=False,
+                        timeout_sec=timeout_sec,
+                        trace_patches=trace_payload,
+                        force_trace=True,
+                    )
+                    if not tr_to and tr_res is not None and tr_res.get("ok"):
+                        diff_cov = str(tr_res.get("diff_cov") or "")
+                        diff_hit_total = int(tr_res.get("diff_hit_total", -1))
+                        guard_trace = str(tr_res.get("guard_trace") or "")
+                if any(not m["killed"] for m in mut_details):
+                    counterfactual_diff = (
+                        "COLD_WEAK_ORACLE: changed lines ran identically on NEW & HEAD; "
+                        "assert against the surviving mutant behavior(s) below"
+                    )
+                else:
+                    counterfactual_diff = (
+                        "COLD_WEAK_ORACLE: test passed identically on both NEW and HEAD; "
+                        "vary inputs/edge cases or assert exact changed output/state"
+                    )
+
+            cold_out: dict[str, Any] = {
                 "verdict": verdict,
                 "scope": scope,
                 "reason": reason,
@@ -654,6 +784,10 @@ class DaemonPool:
                 "killed_mutants": killed,
                 "total_mutants": total_mut,
                 "mutants": mut_details,
+                "diff_cov": diff_cov,
+                "diff_hit_total": diff_hit_total,
+                "guard_trace": guard_trace,
+                "counterfactual_diff": counterfactual_diff,
                 "new_outcomes": new_res.get("outcomes", {}),
                 "old_outcomes": old_res.get("outcomes", {}),
                 "reused_worker": False,
@@ -664,6 +798,8 @@ class DaemonPool:
                     "total": round((time.perf_counter() - t0) * 1000.0, 2),
                 },
             }
+            self._attach_repair_context(analysis, cold_out)
+            return cold_out
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -728,7 +864,8 @@ class DaemonPool:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
         eff_tf = test_file or eff_nodeids[0].split("::", 1)[0]
-        if analysis.tier == "C":
+        patched_tops = _patch_top_packages(analysis)
+        if analysis.tier == "C" or bool(patched_tops & _PYTEST_HOST_RUNTIME_PKGS):
             return self._verify_cold_isolated(
                 analysis,
                 eff_tf,
@@ -757,7 +894,28 @@ class DaemonPool:
                     threading.Thread(target=old.close, daemon=True).start()
 
         if worker is None:
-            worker = self._acquire_standby()
+            with self._lock:
+                standby_preloaded = (
+                    self._standby.preloaded_pkgs
+                    if self._standby is not None
+                    else _DEFAULT_PRELOADED_PKGS
+                )
+            if patched_tops & standby_preloaded:
+                cache_dir = (
+                    self.neutral_dir / f"cache_bound_{int(time.time() * 1000)}_{os.getpid()}"
+                )
+                worker = _WorkerProc(
+                    self.python_exe,
+                    self.neutral_dir,
+                    bind_cfg={
+                        "cwd": str(analysis.repo_path),
+                        "cache_dir": str(cache_dir),
+                        "preload_src": [],
+                        "preload_tests": [],
+                    },
+                )
+            else:
+                worker = self._acquire_standby()
             worker.env_key = env_key
             with self._lock:
                 self._active = worker
