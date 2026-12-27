@@ -1306,7 +1306,7 @@ def test_v35_host_runtime_cold_isolation_and_asyncio_reset(tmp_path: Path) -> No
 def test_v35_tier_c_weak_diag_multiline_guard_state_delta_and_repair(tmp_path: Path) -> None:
     from diffguard.repair_context import build_repair_context
 
-    # 1. Tier C WEAK_ORACLE runs mutants & emits COLD_WEAK_ORACLE diag
+    # 1a. Tier C WEAK_ORACLE UNREACHED skips noisy unreached mutants
     tc = _init_repo(tmp_path / "tc_weak")
     (tc / "pkg" / "decmod.py").write_text(
         "from functools import lru_cache\n\n"
@@ -1342,8 +1342,35 @@ def test_v35_tier_c_weak_diag_multiline_guard_state_delta_and_repair(tmp_path: P
         )
         assert r_tc["verdict"] == "WEAK_ORACLE"
         assert "COLD_WEAK_ORACLE" in r_tc["counterfactual_diff"]
-        assert r_tc["total_mutants"] >= 1
-        assert "survived=" in format_delta_dsl(r_tc)
+        assert "UNREACHED" in r_tc["diff_cov"]
+        assert r_tc["total_mutants"] == 0
+
+        # 1b. Tier C WEAK_ORACLE when changed line IS reached runs mutants & emits survived=
+        (tc / "pkg" / "decmod.py").write_text(
+            "from functools import lru_cache\n\n"
+            "@lru_cache(maxsize=8)\n"
+            "def calc(x: int) -> int:\n"
+            "    if x > 10:\n"
+            "        return x * 2\n"
+            "    if x > 0 or x == 0:\n"
+            "        return x + 1\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        (tc / "tests" / "test_decmod.py").write_text(
+            "from pkg.decmod import calc\n\ndef test_pos() -> None:\n    assert calc(1) == 2\n",
+            encoding="utf-8",
+        )
+        r_tc_hit = pool.verify(
+            analyze_repo_diff(tc),
+            test_file="tests/test_decmod.py",
+            nodeids=["tests/test_decmod.py::test_pos"],
+            timeout_sec=10.0,
+        )
+        assert r_tc_hit["verdict"] == "WEAK_ORACLE"
+        assert "COLD_WEAK_ORACLE" in r_tc_hit["counterfactual_diff"]
+        assert r_tc_hit["total_mutants"] >= 1
+        assert "survived=" in format_delta_dsl(r_tc_hit)
     finally:
         pool.close()
 
@@ -1483,3 +1510,323 @@ def test_v35_tier_c_weak_diag_multiline_guard_state_delta_and_repair(tmp_path: P
         stmt="with pytest.raises(ValueError):",
     )
     assert "canon(name: str, *, validate: bool=False)" in h_with
+
+
+def test_v36_closure_repr_no_false_diff_not_asserted(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    mod = repo / "pkg" / "fac.py"
+    mod.write_text(
+        "def make_getter(flag: bool):\n"
+        "    def __inner_getter(x: int) -> int:\n"
+        "        return x + 1\n"
+        "    return __inner_getter\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    mod.write_text(
+        "def make_getter(flag: bool):\n"
+        "    def __inner_getter(x: int) -> int:\n"
+        "        return x + (2 if flag else 1)\n"
+        "    return __inner_getter\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_fac.py").write_text(
+        "from pkg.fac import make_getter\n\n"
+        "def test_weak_closure() -> None:\n"
+        "    g = make_getter(False)\n"
+        "    assert callable(g)\n"
+        "    assert g(1) == 2\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral")
+    try:
+        res = pool.verify(analyze_repo_diff(repo))
+        assert res["verdict"] == "WEAK_ORACLE"
+        assert "DIFF_NOT_ASSERTED" not in res["counterfactual_diff"]
+        assert "SAME_OUTPUT" in res["counterfactual_diff"]
+        assert "0x" not in res["counterfactual_diff"]
+    finally:
+        pool.close()
+
+
+def test_v36_mixed_diff_blocks_false_pass_on_added_helper(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    mod = repo / "pkg" / "quote_mod.py"
+    mod.write_text(
+        "def quote(s: str) -> str:\n"
+        "    if '%' in s:\n"
+        "        return s.replace('%', '%25')\n"
+        "    return s\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    mod.write_text(
+        "def is_safe(s: str) -> bool:\n"
+        "    return '%' not in s\n\n"
+        "def quote(s: str) -> str:\n"
+        "    if is_safe(s):\n"
+        "        return s\n"
+        "    return s.replace('%', '%25')\n",
+        encoding="utf-8",
+    )
+    tf = repo / "tests" / "test_quote.py"
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral")
+    try:
+        tf.write_text(
+            "from pkg.quote_mod import quote\n\n"
+            "def test_quote_weak() -> None:\n"
+            "    from pkg.quote_mod import is_safe\n"
+            "    assert is_safe('abc') is True\n"
+            "    assert quote('abc') == 'abc'\n",
+            encoding="utf-8",
+        )
+        analysis = analyze_repo_diff(repo)
+        assert analysis.diff_kind == "MIXED"
+        r_weak = pool.verify(analysis)
+        assert r_weak["verdict"] == "WEAK_ORACLE"
+        assert "MIXED_DIFF_MODIFIED_NOT_CAUGHT" in r_weak["reason"]
+        assert "is_safe" in r_weak["reason"]
+        assert "is_safe" not in r_weak.get("counterfactual_diff", "")
+
+        mod.write_text(
+            "def is_safe(s: str) -> bool:\n"
+            "    return ' ' not in s\n\n"
+            "def quote(s: str) -> str:\n"
+            "    if is_safe(s):\n"
+            "        return s\n"
+            "    return s.replace(' ', '%20')\n",
+            encoding="utf-8",
+        )
+        tf.write_text(
+            "from pkg.quote_mod import quote\n\n"
+            "def test_quote_strong() -> None:\n"
+            "    assert quote('a b') == 'a%20b'\n"
+            "    assert quote('abc') == 'abc'\n",
+            encoding="utf-8",
+        )
+        r_pass = pool.verify(analyze_repo_diff(repo))
+        assert r_pass["old_catch_valid"] is True
+        assert r_pass["verdict"] in ("PASS", "WARN")
+        assert "CAUGHT_HEAD_DIFF" in r_pass["reason"]
+    finally:
+        pool.close()
+
+
+def test_v36_did_not_raise_returned_hint_hot_and_cold(tmp_path: Path) -> None:
+    # Hot Tier A
+    repo_a = _init_repo(tmp_path / "hot")
+    mod_a = repo_a / "pkg" / "val_a.py"
+    mod_a.write_text(
+        "class CustomError(Exception):\n    pass\n\ndef check(v: str):\n    return v\n",
+        encoding="utf-8",
+    )
+    _git(repo_a, "add", ".")
+    _git(repo_a, "commit", "-q", "-m", "base")
+    mod_a.write_text(
+        "class CustomError(Exception):\n    pass\n\n"
+        "def check(v: str):\n"
+        "    if v == 'bad':\n"
+        "        return CustomError('bad')\n"
+        "    return {'ok': v}\n",
+        encoding="utf-8",
+    )
+    tf_a = repo_a / "tests" / "test_val_a.py"
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral")
+    try:
+        tf_a.write_text(
+            "import pytest\nfrom pkg.val_a import CustomError, check\n\n"
+            "def test_exc() -> None:\n"
+            "    with pytest.raises(CustomError):\n"
+            "        check('bad')\n",
+            encoding="utf-8",
+        )
+        r_exc = pool.verify(analyze_repo_diff(repo_a))
+        assert r_exc["verdict"] == "FAIL"
+        assert "CustomError" in r_exc["returned_hint"]
+        assert "returned exception object instead of raising" in r_exc["returned_hint"]
+        assert "returned=" in format_delta_dsl(r_exc)
+
+        tf_a.write_text(
+            "import pytest\nfrom pkg.val_a import CustomError, check\n\n"
+            "def test_dict() -> None:\n"
+            "    with pytest.raises(CustomError):\n"
+            "        check('ok')\n",
+            encoding="utf-8",
+        )
+        r_dict = pool.verify(analyze_repo_diff(repo_a))
+        assert r_dict["verdict"] == "FAIL"
+        assert "-> dict:" in r_dict["returned_hint"]
+    finally:
+        pool.close()
+
+    # Cold Tier C
+    repo_c = _init_repo(tmp_path / "cold")
+    mod_c = repo_c / "pkg" / "val_c.py"
+    mod_c.write_text(
+        "def _wrap(fn):\n    return fn\n\n"
+        "class CustomError(Exception):\n    pass\n\n"
+        "def check_c(v: str):\n    return v\n",
+        encoding="utf-8",
+    )
+    _git(repo_c, "add", ".")
+    _git(repo_c, "commit", "-q", "-m", "base")
+    mod_c.write_text(
+        "def _wrap(fn):\n    return fn\n\n"
+        "class CustomError(Exception):\n    pass\n\n"
+        "@_wrap\n"
+        "def check_c(v: str):\n"
+        "    if v == 'bad':\n"
+        "        return CustomError('bad_c')\n"
+        "    return v\n",
+        encoding="utf-8",
+    )
+    (repo_c / "tests" / "test_val_c.py").write_text(
+        "import pytest\nfrom pkg.val_c import CustomError, check_c\n\n"
+        "def test_exc_c() -> None:\n"
+        "    with pytest.raises(CustomError):\n"
+        "        check_c('bad')\n",
+        encoding="utf-8",
+    )
+    pool_c = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral_c")
+    try:
+        a_c = analyze_repo_diff(repo_c)
+        assert a_c.tier == "C"
+        r_c = pool_c.verify(a_c)
+        assert r_c["verdict"] == "FAIL"
+        assert "CustomError" in r_c["returned_hint"]
+        assert "returned exception object instead of raising" in r_c["returned_hint"]
+    finally:
+        pool_c.close()
+
+
+def test_v36_tier_c_parallel_pass_fail_cancel_and_unreached(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    mod = repo / "pkg" / "tc.py"
+    mod.write_text(
+        "def _id(fn):\n    return fn\n\n"
+        "@_id\n"
+        "def compute(x: int) -> int:\n"
+        "    if x > 10:\n"
+        "        return x + 1\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    mod.write_text(
+        "def _id(fn):\n    return fn\n\n"
+        "@_id\n"
+        "def compute(x: int) -> int:\n"
+        "    if x > 10:\n"
+        "        return x + 2\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    tf = repo / "tests" / "test_tc.py"
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral")
+    try:
+        # 1. Tier C PASS (standby cold_once + parallel OLD)
+        tf.write_text(
+            "from pkg.tc import compute\n\ndef test_big() -> None:\n    assert compute(11) == 13\n",
+            encoding="utf-8",
+        )
+        a_pass = analyze_repo_diff(repo)
+        assert a_pass.tier == "C"
+        r_pass = pool.verify(a_pass)
+        assert r_pass["verdict"] == "PASS"
+        assert r_pass["reason"] == "CAUGHT_HEAD_DIFF"
+
+        # 2. Tier C FAIL cleanly cancels OLD
+        tf.write_text(
+            "from pkg.tc import compute\n\n"
+            "def test_fail() -> None:\n"
+            "    assert compute(11) == 999\n",
+            encoding="utf-8",
+        )
+        r_fail = pool.verify(analyze_repo_diff(repo))
+        assert r_fail["verdict"] == "FAIL"
+        assert r_fail["reason"] == "BASELINE_FAILED"
+
+        # 3. Tier C WEAK_ORACLE UNREACHED suppresses unreached mutants
+        tf.write_text(
+            "from pkg.tc import compute\n\ndef test_small() -> None:\n    assert compute(1) == 1\n",
+            encoding="utf-8",
+        )
+        r_unreached = pool.verify(analyze_repo_diff(repo))
+        assert r_unreached["verdict"] == "WEAK_ORACLE"
+        assert r_unreached["diff_hit_total"] == 0
+        assert r_unreached["total_mutants"] == 0
+        assert r_unreached["mutants"] == []
+        assert "UNREACHED" in r_unreached["diff_cov"]
+    finally:
+        pool.close()
+
+
+def test_v36_capsys_fixture_works_hot_and_cold(tmp_path: Path) -> None:
+    # Hot Tier A
+    repo_a = _init_repo(tmp_path / "hot")
+    mod_a = repo_a / "pkg" / "printer.py"
+    mod_a.write_text(
+        "def emit(msg: str) -> None:\n    print('old:' + msg)\n",
+        encoding="utf-8",
+    )
+    _git(repo_a, "add", ".")
+    _git(repo_a, "commit", "-q", "-m", "base")
+    mod_a.write_text(
+        "def emit(msg: str) -> None:\n    print('new:' + msg)\n",
+        encoding="utf-8",
+    )
+    (repo_a / "tests" / "test_printer.py").write_text(
+        "from pkg.printer import emit\n\n"
+        "def test_emit_capsys(capsys) -> None:\n"
+        "    emit('hi')\n"
+        "    assert capsys.readouterr().out == 'new:hi\\n'\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "n_hot")
+    try:
+        a_hot = analyze_repo_diff(repo_a)
+        assert a_hot.tier == "A"
+        r_hot = pool.verify(a_hot)
+        assert r_hot["verdict"] == "PASS"
+        assert r_hot["reason"] == "CAUGHT_HEAD_DIFF"
+    finally:
+        pool.close()
+
+    # Cold Tier C
+    repo_c = _init_repo(tmp_path / "cold")
+    mod_c = repo_c / "pkg" / "printer_c.py"
+    mod_c.write_text(
+        "def _id(fn):\n    return fn\n\n"
+        "@_id\n"
+        "def emit_c(msg: str) -> None:\n    print('old:' + msg)\n",
+        encoding="utf-8",
+    )
+    _git(repo_c, "add", ".")
+    _git(repo_c, "commit", "-q", "-m", "base")
+    mod_c.write_text(
+        "def _id(fn):\n    return fn\n\n"
+        "@_id\n"
+        "def emit_c(msg: str) -> None:\n    print('new:' + msg)\n",
+        encoding="utf-8",
+    )
+    (repo_c / "tests" / "test_printer_c.py").write_text(
+        "from pkg.printer_c import emit_c\n\n"
+        "def test_emit_capsys_c(capsys) -> None:\n"
+        "    emit_c('hi')\n"
+        "    assert capsys.readouterr().out == 'new:hi\\n'\n",
+        encoding="utf-8",
+    )
+    pool_c = DaemonPool(sys.executable, neutral_dir=tmp_path / "n_cold")
+    try:
+        a_cold = analyze_repo_diff(repo_c)
+        assert a_cold.tier == "C"
+        r_cold = pool_c.verify(a_cold)
+        assert r_cold["verdict"] == "PASS"
+        assert r_cold["reason"] == "CAUGHT_HEAD_DIFF"
+    finally:
+        pool_c.close()

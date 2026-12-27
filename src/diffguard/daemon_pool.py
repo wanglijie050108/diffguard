@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,9 @@ def _spawn_popen_kwargs(cwd: Path, env: dict[str, str]) -> dict[str, Any]:
 
 
 def _read_json_with_watchdog(
-    proc: subprocess.Popen[str], timeout_sec: float
+    proc: subprocess.Popen[str],
+    timeout_sec: float,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     assert proc.stdout is not None
     res_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
@@ -71,11 +74,21 @@ def _read_json_with_watchdog(
 
     th = threading.Thread(target=_reader, daemon=True)
     th.start()
-    try:
-        line = res_q.get(timeout=max(0.1, timeout_sec))
-    except queue.Empty:
-        kill_process_tree(proc)
-        return None, True
+    deadline = time.monotonic() + max(0.1, timeout_sec)
+    line: str | None = None
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            kill_process_tree(proc)
+            return None, False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            kill_process_tree(proc)
+            return None, True
+        try:
+            line = res_q.get(timeout=min(0.05, remaining))
+            break
+        except queue.Empty:
+            continue
     if not line:
         return None, False
     try:
@@ -440,6 +453,57 @@ class DaemonPool:
         if repair:
             res["repair_context"] = repair
 
+    def _try_take_ready_standby(self, patched_tops: set[str]) -> _WorkerProc | None:
+        with self._lock:
+            sb = self._standby
+            if sb is None or sb.proc.poll() is not None or (patched_tops & sb.preloaded_pkgs):
+                return None
+            self._standby = None
+        if not self._closed:
+            self._spawn_standby_async()
+        return sb
+
+    def _run_cold_via_standby(
+        self,
+        worker: _WorkerProc,
+        *,
+        cwd: Path,
+        cache_dir: Path,
+        test_file: str,
+        nodeids: list[str],
+        shadow_dirs: list[Path],
+        short_circuit: bool,
+        record_tb: bool,
+        timeout_sec: float,
+        added_symbols: list[str] | None = None,
+        added_params: list[str] | None = None,
+        added_modules: list[str] | None = None,
+        ignore_fake_short_circuit: bool = False,
+        trace_patches: list[dict[str, Any]] | None = None,
+        force_trace: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        payload: dict[str, Any] = {
+            "cmd": "cold_once",
+            "mode": "cold_once",
+            "cwd": str(cwd),
+            "cache_dir": str(cache_dir),
+            "shadow_dirs": [str(sd) for sd in shadow_dirs],
+            "test_file": test_file,
+            "nodeids": nodeids,
+            "short_circuit": short_circuit,
+            "record_tb": record_tb,
+            "ignore_fake_short_circuit": ignore_fake_short_circuit,
+            "added_symbols": added_symbols or [],
+            "added_params": added_params or [],
+            "added_modules": added_modules or [],
+            "trace_patches": trace_patches or [],
+            "force_trace": force_trace,
+        }
+        try:
+            return worker.send_with_watchdog(payload, timeout_sec=timeout_sec)
+        finally:
+            worker.close()
+
     def _run_cold_once(
         self,
         *,
@@ -457,7 +521,10 @@ class DaemonPool:
         ignore_fake_short_circuit: bool = False,
         trace_patches: list[dict[str, Any]] | None = None,
         force_trace: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
+        if cancel_event is not None and cancel_event.is_set():
+            return None, False
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         py_paths = [str(sd) for sd in shadow_dirs]
@@ -494,18 +561,21 @@ class DaemonPool:
         except OSError:
             kill_process_tree(proc)
             return None, False
-        parsed, timed_out = _read_json_with_watchdog(proc, timeout_sec)
-        if not timed_out:
+        parsed, timed_out = _read_json_with_watchdog(proc, timeout_sec, cancel_event=cancel_event)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc)
             try:
-                proc.wait(timeout=2)
+                proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                kill_process_tree(proc)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         return parsed, timed_out
 
     def _verify_cold_isolated(
@@ -521,6 +591,7 @@ class DaemonPool:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         scope = f"COLD_ISOLATED({len(eff_nodeids)})"
+        patched_tops = _patch_top_packages(analysis)
 
         def _collect_err(msg: str, verdict: str = "FAIL") -> dict[str, Any]:
             return {
@@ -529,6 +600,23 @@ class DaemonPool:
                 "reason": msg,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+
+        def _run_new_cold() -> tuple[dict[str, Any] | None, bool]:
+            sb = self._try_take_ready_standby(patched_tops)
+            kw: dict[str, Any] = {
+                "cwd": analysis.repo_path,
+                "cache_dir": tmp_root / "cache_new",
+                "test_file": eff_tf,
+                "nodeids": eff_nodeids,
+                "shadow_dirs": [],
+                "short_circuit": False,
+                "record_tb": True,
+                "timeout_sec": timeout_sec,
+                "trace_patches": trace_payload,
+            }
+            if sb is not None:
+                return self._run_cold_via_standby(sb, **kw)
+            return self._run_cold_once(**kw)
 
         tmp_root = Path(tempfile.mkdtemp(prefix="dg_v3_cold_", dir=str(self.neutral_dir)))
         trace_payload = [
@@ -540,23 +628,47 @@ class DaemonPool:
             for p in analysis.patches
             if p.changed_lines
         ]
+        cancel_old = threading.Event()
+        old_exec: ThreadPoolExecutor | None = None
+        old_fut: Future[tuple[dict[str, Any] | None, bool]] | None = None
         try:
-            new_res, new_to = self._run_cold_once(
-                cwd=analysis.repo_path,
-                cache_dir=tmp_root / "cache_new",
-                test_file=eff_tf,
-                nodeids=eff_nodeids,
-                shadow_dirs=[],
-                short_circuit=False,
-                record_tb=True,
-                timeout_sec=timeout_sec,
-                trace_patches=trace_payload,
-            )
+            if check_head:
+                shadow_old = tmp_root / "shadow_old"
+                _build_old_shadow_dir(
+                    analysis.repo_path, analysis.base_ref, analysis.patches, shadow_old
+                )
+                old_exec = ThreadPoolExecutor(max_workers=1)
+                old_fut = old_exec.submit(
+                    self._run_cold_once,
+                    cwd=analysis.repo_path,
+                    cache_dir=tmp_root / "cache_old",
+                    test_file=eff_tf,
+                    nodeids=eff_nodeids,
+                    shadow_dirs=[shadow_old],
+                    short_circuit=True,
+                    record_tb=False,
+                    timeout_sec=timeout_sec,
+                    added_symbols=analysis.added_symbols,
+                    added_params=analysis.added_params,
+                    added_modules=analysis.added_modules,
+                    ignore_fake_short_circuit=True,
+                    cancel_event=cancel_old,
+                )
+
+            def _cancel_old_and_wait() -> None:
+                if old_fut is not None:
+                    cancel_old.set()
+                    old_fut.result()
+
+            new_res, new_to = _run_new_cold()
             if new_to:
+                _cancel_old_and_wait()
                 return _collect_err(f"Cold NEW run exceeded {timeout_sec:.2f}s watchdog", "TIMEOUT")
             if new_res is None or not new_res.get("ok"):
+                _cancel_old_and_wait()
                 return _collect_err(str((new_res or {}).get("error", "Cold NEW worker crashed")))
             if new_res.get("collection_errors"):
+                _cancel_old_and_wait()
                 out: dict[str, Any] = {
                     "verdict": "FAIL",
                     "scope": scope,
@@ -571,6 +683,7 @@ class DaemonPool:
                 self._attach_repair_context(analysis, out)
                 return out
             if new_res.get("phase_failed"):
+                _cancel_old_and_wait()
                 out = {
                     "verdict": "FAIL",
                     "scope": scope,
@@ -578,6 +691,7 @@ class DaemonPool:
                     "nodeid": new_res.get("nodeid", ""),
                     "loc": new_res.get("loc", ""),
                     "stmt": new_res.get("stmt", ""),
+                    "returned_hint": new_res.get("returned_hint", ""),
                     "exc": new_res.get("exc", ""),
                     "msg": new_res.get("msg", ""),
                     "tb": new_res.get("tb", ""),
@@ -593,6 +707,7 @@ class DaemonPool:
                 self._attach_repair_context(analysis, out)
                 return out
             if new_res.get("all_skipped"):
+                _cancel_old_and_wait()
                 return {
                     "verdict": "FAIL",
                     "scope": scope,
@@ -609,25 +724,8 @@ class DaemonPool:
             old_catch_valid = False
             old_invalid_reason = ""
             head_collection_masked = False
-            if check_head:
-                shadow_old = tmp_root / "shadow_old"
-                _build_old_shadow_dir(
-                    analysis.repo_path, analysis.base_ref, analysis.patches, shadow_old
-                )
-                old_raw, old_to = self._run_cold_once(
-                    cwd=analysis.repo_path,
-                    cache_dir=tmp_root / "cache_old",
-                    test_file=eff_tf,
-                    nodeids=eff_nodeids,
-                    shadow_dirs=[shadow_old],
-                    short_circuit=True,
-                    record_tb=False,
-                    timeout_sec=timeout_sec,
-                    added_symbols=analysis.added_symbols,
-                    added_params=analysis.added_params,
-                    added_modules=analysis.added_modules,
-                    ignore_fake_short_circuit=True,
-                )
+            if check_head and old_fut is not None:
+                old_raw, old_to = old_fut.result()
                 if old_to:
                     return _collect_err(
                         f"Cold OLD run exceeded {timeout_sec:.2f}s watchdog", "TIMEOUT"
@@ -682,12 +780,38 @@ class DaemonPool:
             killed = 0
             total_mut = 0
             mut_details: list[dict[str, Any]] = []
+            diff_cov = ""
+            diff_hit_total = -1
+            guard_trace = ""
+            trace_ran = False
             run_mutants = (not check_head and has_assert and not refactor) or (
                 not refactor
                 and has_assert
                 and not old_catch_valid
                 and (bool(old_invalid_reason) or not old_failed)
             )
+            will_be_weak_no_invalid = bool(
+                check_head
+                and not refactor
+                and has_assert
+                and not old_catch_valid
+                and not head_collection_masked
+                and not old_invalid_reason
+                and not old_failed
+            )
+            will_be_mixed_weak = bool(
+                check_head
+                and not refactor
+                and has_assert
+                and not old_catch_valid
+                and analysis.diff_kind == "MIXED"
+                and _ks._is_missing_added_symbol_reason(old_invalid_reason)
+            )
+            want_parallel_trace = bool(
+                trace_payload
+                and (will_be_weak_no_invalid or will_be_mixed_weak or head_collection_masked)
+            )
+            selected_muts: list[tuple[FilePatchPlan, Any]] = []
             if run_mutants:
                 patch_cands: list[tuple[bool, str, list[tuple[FilePatchPlan, Any]]]] = []
                 for patch in analysis.patches:
@@ -696,36 +820,73 @@ class DaemonPool:
                         (patch.has_modified_existing, patch.src_file, [(patch, m) for m in cands])
                     )
                 selected_muts = _ks.select_round_robin_mutants(patch_cands, max_mutants)
-                for m_idx, (patch, (mut_src, ln, op, orig_s, mut_s)) in enumerate(
+                for m_idx, (patch, (mut_src, _ln, _op, _orig_s, _mut_s)) in enumerate(
                     selected_muts, start=1
                 ):
                     mut_shadow = tmp_root / f"shadow_mut_{m_idx}"
                     _build_mutant_shadow_dir(analysis.repo_path, patch, mut_src, mut_shadow)
-                    m_res, m_to = self._run_cold_once(
-                        cwd=analysis.repo_path,
-                        cache_dir=tmp_root / f"cache_mut_{m_idx}",
-                        test_file=eff_tf,
-                        nodeids=eff_nodeids,
-                        shadow_dirs=[mut_shadow],
-                        short_circuit=True,
-                        record_tb=False,
-                        timeout_sec=timeout_sec,
-                    )
-                    was_k = bool(
-                        m_to or m_res is None or not m_res.get("ok") or m_res.get("phase_failed")
-                    )
-                    killed += int(was_k)
-                    total_mut += 1
-                    mut_details.append(
-                        {
-                            "file": patch.src_file,
-                            "line": ln,
-                            "op": op,
-                            "killed": was_k,
-                            "orig": orig_s,
-                            "mut": mut_s,
-                        }
-                    )
+
+            if selected_muts or want_parallel_trace:
+                max_w = min(4, max(2, os.cpu_count() or 2))
+                mut_futs: dict[int, Future[tuple[dict[str, Any] | None, bool]]] = {}
+                tr_fut: Future[tuple[dict[str, Any] | None, bool]] | None = None
+                with ThreadPoolExecutor(max_workers=max_w) as batch_exec:
+                    for m_idx in range(1, len(selected_muts) + 1):
+                        mut_shadow = tmp_root / f"shadow_mut_{m_idx}"
+                        mut_futs[m_idx] = batch_exec.submit(
+                            self._run_cold_once,
+                            cwd=analysis.repo_path,
+                            cache_dir=tmp_root / f"cache_mut_{m_idx}",
+                            test_file=eff_tf,
+                            nodeids=eff_nodeids,
+                            shadow_dirs=[mut_shadow],
+                            short_circuit=True,
+                            record_tb=False,
+                            timeout_sec=timeout_sec,
+                        )
+                    if want_parallel_trace:
+                        trace_ran = True
+                        tr_fut = batch_exec.submit(
+                            self._run_cold_once,
+                            cwd=analysis.repo_path,
+                            cache_dir=tmp_root / "cache_trace",
+                            test_file=eff_tf,
+                            nodeids=eff_nodeids,
+                            shadow_dirs=[],
+                            short_circuit=False,
+                            record_tb=False,
+                            timeout_sec=timeout_sec,
+                            trace_patches=trace_payload,
+                            force_trace=True,
+                        )
+                    for m_idx, (patch, (_mut_src, ln, op, orig_s, mut_s)) in enumerate(
+                        selected_muts, start=1
+                    ):
+                        m_res, m_to = mut_futs[m_idx].result()
+                        was_k = bool(
+                            m_to
+                            or m_res is None
+                            or not m_res.get("ok")
+                            or m_res.get("phase_failed")
+                        )
+                        killed += int(was_k)
+                        total_mut += 1
+                        mut_details.append(
+                            {
+                                "file": patch.src_file,
+                                "line": ln,
+                                "op": op,
+                                "killed": was_k,
+                                "orig": orig_s,
+                                "mut": mut_s,
+                            }
+                        )
+                    if tr_fut is not None:
+                        tr_res, tr_to = tr_fut.result()
+                        if not tr_to and tr_res is not None and tr_res.get("ok"):
+                            diff_cov = str(tr_res.get("diff_cov") or "")
+                            diff_hit_total = int(tr_res.get("diff_hit_total", -1))
+                            guard_trace = str(tr_res.get("guard_trace") or "")
 
             verdict, reason = _ks.resolve_verdict(
                 has_assert=has_assert,
@@ -738,14 +899,12 @@ class DaemonPool:
                 old_invalid_reason=old_invalid_reason,
                 killed=killed,
                 total_mut=total_mut,
+                diff_kind=analysis.diff_kind,
             )
 
-            diff_cov = ""
-            diff_hit_total = -1
-            guard_trace = ""
             counterfactual_diff = ""
             if verdict == "WEAK_ORACLE" and has_assert and check_head and not refactor:
-                if trace_payload:
+                if trace_payload and not trace_ran:
                     tr_res, tr_to = self._run_cold_once(
                         cwd=analysis.repo_path,
                         cache_dir=tmp_root / "cache_trace",
@@ -762,6 +921,10 @@ class DaemonPool:
                         diff_cov = str(tr_res.get("diff_cov") or "")
                         diff_hit_total = int(tr_res.get("diff_hit_total", -1))
                         guard_trace = str(tr_res.get("guard_trace") or "")
+                if diff_hit_total == 0 and not old_invalid_reason and check_head:
+                    mut_details = []
+                    killed = 0
+                    total_mut = 0
                 if any(not m["killed"] for m in mut_details):
                     counterfactual_diff = (
                         "COLD_WEAK_ORACLE: changed lines ran identically on NEW & HEAD; "
@@ -801,6 +964,14 @@ class DaemonPool:
             self._attach_repair_context(analysis, cold_out)
             return cold_out
         finally:
+            if old_fut is not None and not old_fut.done():
+                cancel_old.set()
+                try:
+                    old_fut.result()
+                except Exception:
+                    pass
+            if old_exec is not None:
+                old_exec.shutdown(wait=True)
             shutil.rmtree(tmp_root, ignore_errors=True)
 
     def verify(

@@ -1,9 +1,9 @@
-# DiffGuard v3.5.0
+# DiffGuard v3.5.1
 
 > **Deterministic, Low-Token `HEAD` Counterfactual Test Verifier for Python Coding Agents**
 > 面向 Claude Code / Cursor / Antigravity 的极速、低 Token、纯确定性 Python Diff 验证内核（**0 内置 LLM、0 Docker 依赖、原生 Windows + Linux/macOS、仅 1 个运行时依赖 `mcp>=1.9.0`**）
 
-[![Release](https://img.shields.io/badge/Release-v3.5.0-0969DA)](pyproject.toml)
+[![Release](https://img.shields.io/badge/Release-v3.5.1-0969DA)](pyproject.toml)
 [![GitHub Actions](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Checked with mypy & ruff](https://img.shields.io/badge/Quality-ruff%20%2B%20mypy-46C175)](pyproject.toml)
@@ -30,9 +30,19 @@
 - **跨仓与 Tier 表现**：8 个仓库中 `C2` 在 **7** 个取得第一或并列第一（突出：`wtforms 90% vs 60%`、`python-dotenv 100% vs 75%`、`Tier C 77.4% vs 64.5%`）。
 - **诚实方法学边界**：`A vs C2 (p=0.0654)` 与 `A_HEAD vs C2 (p=0.1094)` 受限于 `N=80` 下仅 10–11 道分歧题的统计功效，未夸称为 `p < 0.05`；全部评测基于单模型 `deepseek-chat (temp=0.0)`。详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §17.4。
 
+### v3.5.1 更新亮点（缺陷修复 + Tier C 并行提速 + `capsys` 兼容）
+
+基于 `frozen80` 事后 0-LLM 复盘（[`docs/FAILURE_ANALYSIS_V35.md`](docs/FAILURE_ANALYSIS_V35.md)）完成 5 项高杠杆修复（完整数据见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §18）：
+
+- **修复 4 项内核/诊断缺陷**：`DG-OPEN-01` 剥离 `at 0x...>` 内存地址消除闭包 `DIFF_NOT_ASSERTED` 误报；`DG-OPEN-02` 堵住 `MIXED` diff 下缺失新增 helper 的假 `PASS`（`MIXED_DIFF_MODIFIED_NOT_CAUGHT`）；`DG-OPEN-03` 为 `Failed: DID NOT RAISE` 补充实际返回值 `returned=` 快照及局部 mock 的 `EXPECTED_ATTRS`；`DG-OPEN-05` 将 `-p no:capture` 改为 `-s`，恢复 `capsys` / `capfd` fixture 兼容。
+- **Tier C 并行提速（`DG-OPEN-04`）**：`NEW`+`OLD` 并行（提前失败取消 `OLD`）、Standby 热备支持单次 `cold_once` 复用、`mut_1..3` + `trace` 并行、`UNREACHED` 时剔除无意义变异体，并增加独立 `--basetemp`。空载 0-LLM 单轮复现提速 **`2.72×–5.13×`**。
+- **全新 4 仓独立盲测复验（`N=39`，与 `frozen80` 严格隔离）**：`pyjwt=12, sqlparse=12, tomlkit=12, idna=3`，`deepseek-chat (temp=0.0, --independent-turn1)`，`78/78` 干净运行：
+  - **速度**：工具 P50 **`1,435 ms` vs `3,374 ms`（`2.35×` 快于 `A_HEAD`）**、工具 P95 **`3,524 ms` vs `5,852 ms`（`1.66×`）**、墙钟 P50 快 **`2.03s`**（`11.49s` vs `13.52s`）。
+  - **准确率（诚实口径）**：`C2 32/39 (82.05%)` vs `A_HEAD 31/39 (79.49%)`（`+2.56pp`，`3:2`，双侧精确 McNemar `p = 1.0000`，样本量小未达显著）；Turn 2–3 综合救回率 `23/30 (76.7%)` vs `18/26 (69.2%)`。
+
 ---
 
-## 核心架构（v3.5.0）
+## 核心架构（v3.5.1）
 
 DiffGuard 采用 **JiTTest / Catching Tests（`HEAD` 反事实差分对拍）** 路线：用工作区新增测试同时运行当前代码（`NEW`）与 `HEAD` 旧版代码（`OLD`），确认测试在 `NEW` 通过且在 `OLD` 的 `call` 阶段真实失败，并叠加伪失败护栏与 Tier-1 边界变异兜底。
 
@@ -50,15 +60,15 @@ DiffGuard 采用 **JiTTest / Catching Tests（`HEAD` 反事实差分对拍）** 
 
 ---
 
-## 关键工程指标（v3.5.0）
+## 关键工程指标（v3.5.1）
 
-| 指标 | v3.0.0 | v3.1.0 | **v3.5.0** |
-| :--- | :---: | :---: | :---: |
-| 运行时依赖（`pyproject.toml`） | `1` 个 | `1` 个 | **`1` 个**（仅 `mcp>=1.9.0`） |
-| 默认 MCP Tool Schema | `256c` | `256c` | **`256c`**（`< 300c`，单工具 `diffguard_verify`） |
-| 跨平台支持 / `os.fork()` | 原生 Win + POSIX / 无 | 原生 Win + POSIX / 无 | **原生 Win + POSIX / 无** |
-| 单测与集成测试 | `25 passed` | `48 passed` | **`80 passed`**（`ruff` + `mypy --strict` 零错误） |
-| `src/diffguard/` 源码行数 | `4,669` LOC | `4,999` LOC | `6,742` LOC（14 模块） |
+| 指标 | v3.0.0 | v3.1.0 | v3.5.0 | **v3.5.1** |
+| :--- | :---: | :---: | :---: | :---: |
+| 运行时依赖（`pyproject.toml`） | `1` 个 | `1` 个 | `1` 个 | **`1` 个**（仅 `mcp>=1.9.0`） |
+| 默认 MCP Tool Schema | `256c` | `256c` | `256c` | **`256c`**（`< 300c`，单工具 `diffguard_verify`） |
+| 跨平台支持 / `os.fork()` | 原生 Win + POSIX / 无 | 原生 Win + POSIX / 无 | 原生 Win + POSIX / 无 | **原生 Win + POSIX / 无** |
+| 单测与集成测试 | `25 passed` | `48 passed` | `80 passed` | **`89 passed`**（`ruff` + `mypy --strict` 零错误） |
+| `src/diffguard/` 源码行数 | `4,669` LOC | `4,999` LOC | `6,742` LOC | `7,129` LOC（14 模块） |
 
 ---
 
@@ -124,6 +134,7 @@ jobs:
 
 ## 文档索引
 
-- **独立盲测 `frozen80` 报告、Limitations 与历史归档（v1–v3.4）**：[`docs/BENCHMARK.md`](docs/BENCHMARK.md)
+- **独立盲测 `frozen80` 报告、`v3.5.1` 复验、Limitations 与历史归档（v1–v3.4）**：[`docs/BENCHMARK.md`](docs/BENCHMARK.md)
+- **`v3.5.0` `frozen80` 事后失败归因与跨版本缺陷档案**：[`docs/FAILURE_ANALYSIS_V35.md`](docs/FAILURE_ANALYSIS_V35.md)
 - **v2.0 历史架构规格书**：[`docs/V2_RFC.md`](docs/V2_RFC.md)
 - **架构决策记录（移除内置 LLM 自愈框架）**：[`docs/adr/001-remove-internal-healer.md`](docs/adr/001-remove-internal-healer.md)

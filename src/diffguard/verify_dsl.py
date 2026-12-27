@@ -109,6 +109,7 @@ def format_delta_dsl(result: dict[str, Any]) -> str:
         msg_raw = raw_msg if raw_msg.strip() else ("" if exc else str(result.get("reason") or ""))
         msg_lines = [ln.rstrip() for ln in msg_raw.splitlines() if ln.strip()][:6]
         stmt = _one_line(result.get("stmt"), 140)
+        returned_h = _one_line(result.get("returned_hint"), 220)
         tb = _one_line(result.get("tb"), 180)
         locals_h = _one_line(result.get("locals_hint"), 280)
         diff_cov = _one_line(result.get("diff_cov"), 220)
@@ -131,6 +132,7 @@ def format_delta_dsl(result: dict[str, Any]) -> str:
             lines.extend(f"  {ln}" for ln in msg_lines[1:])
         for key, val in (
             ("line", stmt),
+            ("returned", returned_h),
             ("locals", locals_h),
             ("diff_cov", diff_cov),
             ("guard", guard_tr),

@@ -298,6 +298,56 @@ def _class_members(
     return []
 
 
+def _expected_attrs_on_param(repo_root: Path, loc: str, stmt: str, missing_attr: str) -> list[str]:
+    if not loc or ":" not in loc or not stmt or not missing_attr:
+        return []
+    f_part, ln_part = loc.rsplit(":", 1)
+    if not ln_part.isdigit():
+        return []
+    src_p = (repo_root / f_part).resolve()
+    if not src_p.is_file() or not src_p.is_relative_to(repo_root):
+        return []
+    if _is_test_path(src_p.relative_to(repo_root).as_posix()):
+        return []
+    m_var = re.search(rf"\b([A-Za-z_]\w*)\.{re.escape(missing_attr)}\b", stmt)
+    if not m_var:
+        return []
+    var_name = m_var.group(1)
+    if (tree := _parse_ast(src_p)) is None:
+        return []
+    fail_ln = int(ln_part)
+    enclosing: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    best_span = 10**9
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            end_ln = int(node.end_lineno or node.lineno)
+            if node.lineno <= fail_ln <= end_ln:
+                span = end_ln - node.lineno
+                if span < best_span:
+                    best_span = span
+                    enclosing = node
+    if enclosing is None:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for node in ast.walk(enclosing):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == var_name
+            and not (node.attr.startswith("__") and node.attr.endswith("__"))
+            and node.attr not in seen
+        ):
+            seen.add(node.attr)
+            found.append(node.attr)
+    if len(found) < 2:
+        return []
+    ordered = [missing_attr, *sorted(a for a in found if a != missing_attr)]
+    if missing_attr not in seen:
+        ordered = sorted(found)
+    return [f"EXPECTED_ATTRS({var_name}): {', '.join(ordered[:10])}"]
+
+
 def _stmt_callees(stmt: str) -> list[str]:
     cleaned = stmt.strip()
     if not cleaned:
@@ -501,17 +551,21 @@ def build_repair_context(
                 entries.append(exp)
     if exc == "AttributeError" or "AttributeError" in text:
         already_dym = "Did you mean" in msg
+        matched_src_cls = False
         for m in _CLS_ATTR_RE.finditer(text):
             if m.group(1) not in ("module", "NoneType"):
-                entries.extend(
-                    _class_members(
-                        repo_root,
-                        m.group(1),
-                        cands,
-                        missing_attr=m.group(2),
-                        has_did_you_mean=already_dym,
-                    )
+                found_cls = _class_members(
+                    repo_root,
+                    m.group(1),
+                    cands,
+                    missing_attr=m.group(2),
+                    has_did_you_mean=already_dym,
                 )
+                if found_cls:
+                    matched_src_cls = True
+                    entries.extend(found_cls)
+                elif not matched_src_cls:
+                    entries.extend(_expected_attrs_on_param(repo_root, loc, stmt, m.group(2)))
 
     if not entries and stmt:
         changed_cands = [

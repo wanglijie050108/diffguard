@@ -8,6 +8,7 @@ import pytest
 
 from diffguard import _kernel_shared as ks
 from diffguard import hot_worker as hw
+from diffguard.verify_dsl import format_delta_dsl
 
 
 def test_is_absent_symbol_or_sig_error_variants() -> None:
@@ -525,3 +526,152 @@ def test_capture_buf_exposes_bytes_buffer() -> None:
     buf.buffer.write(b"raw")
     assert buf.getvalue() == "text"
     assert buf.buffer.getvalue() == b"raw"
+
+
+def test_probe_repr_normalizes_memory_addresses_before_truncation() -> None:
+    def _mk() -> object:
+        def very_long_inner_closure_name_for_truncation_test() -> int:
+            return 1
+
+        return very_long_inner_closure_name_for_truncation_test
+
+    r1 = hw._probe_repr(_mk(), 80)
+    r2 = hw._probe_repr(_mk(), 80)
+    assert r1 == r2
+    assert "0x" not in r1
+
+    class _Box:
+        pass
+
+    assert hw._probe_repr(_Box(), 80) == hw._probe_repr(_Box(), 80)
+
+    def _alpha() -> None:
+        pass
+
+    def _beta() -> None:
+        pass
+
+    assert hw._probe_repr(_alpha, 120) != hw._probe_repr(_beta, 120)
+
+
+def test_resolve_verdict_mixed_diff_blocks_missing_added_symbol_pass() -> None:
+    v_mixed, r_mixed = ks.resolve_verdict(
+        has_assert=True,
+        assert_map={"t::a": 1},
+        check_head=True,
+        refactor=False,
+        old_failed=True,
+        old_catch_valid=False,
+        head_collection_masked=False,
+        old_invalid_reason=(
+            "SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:NameError missing added symbol `is_safe` on HEAD"
+        ),
+        killed=3,
+        total_mut=3,
+        diff_kind="MIXED",
+    )
+    assert v_mixed == "WEAK_ORACLE"
+    assert "MIXED_DIFF_MODIFIED_NOT_CAUGHT" in r_mixed
+    assert "is_safe" in r_mixed
+
+    v_add, r_add = ks.resolve_verdict(
+        has_assert=True,
+        assert_map={"t::a": 1},
+        check_head=True,
+        refactor=False,
+        old_failed=True,
+        old_catch_valid=False,
+        head_collection_masked=False,
+        old_invalid_reason=(
+            "SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:NameError missing added symbol `is_safe` on HEAD"
+        ),
+        killed=3,
+        total_mut=3,
+        diff_kind="PURELY_ADDITIVE",
+    )
+    assert v_add == "PASS"
+    assert "NEW_SYMBOL_MUTANTS_KILLED" in r_add
+
+    v_kw, r_kw = ks.resolve_verdict(
+        has_assert=True,
+        assert_map={"t::a": 1},
+        check_head=True,
+        refactor=False,
+        old_failed=True,
+        old_catch_valid=False,
+        head_collection_masked=False,
+        old_invalid_reason=(
+            "SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:TypeError unexpected added kwarg `strict` on HEAD"
+        ),
+        killed=3,
+        total_mut=3,
+        diff_kind="MIXED",
+    )
+    assert v_kw == "PASS"
+    assert "NEW_SYMBOL_MUTANTS_KILLED" in r_kw
+
+
+def test_format_delta_dsl_emits_returned_on_fail_and_single_line_pass() -> None:
+    dsl_fail = format_delta_dsl(
+        {
+            "verdict": "FAIL",
+            "scope": "COLD_ISOLATED(1)",
+            "elapsed_ms": 120.0,
+            "nodeid": "tests/test_v.py::test_err",
+            "loc": "tests/test_v.py:5",
+            "exc": "Failed",
+            "msg": "DID NOT RAISE ValidationError",
+            "stmt": "with pytest.raises(ValidationError):",
+            "returned_hint": "iban('bad') -> ValidationError: ValidationError(func=iban) "
+            "(returned exception object instead of raising)",
+        }
+    )
+    lines = dsl_fail.splitlines()
+    assert any(ln.startswith("line=") for ln in lines)
+    assert any(ln.startswith("returned=") for ln in lines)
+    line_idx = next(i for i, ln in enumerate(lines) if ln.startswith("line="))
+    ret_idx = next(i for i, ln in enumerate(lines) if ln.startswith("returned="))
+    assert ret_idx == line_idx + 1
+
+    dsl_pass = format_delta_dsl(
+        {
+            "verdict": "PASS",
+            "scope": "FAST_ADDED_NODEIDS(1)",
+            "elapsed_ms": 50.0,
+            "reason": "CAUGHT_HEAD_DIFF",
+            "killed_mutants": 1,
+            "total_mutants": 1,
+        }
+    )
+    assert "\n" not in dsl_pass
+
+
+def test_repair_context_expected_attrs_for_local_mock(tmp_path: object) -> None:
+    from pathlib import Path
+
+    from diffguard.repair_context import build_repair_context
+
+    repo = (Path(str(tmp_path)) / "wt").resolve()
+    (repo / "src" / "wt").mkdir(parents=True)
+    (repo / "src" / "wt" / "widgets.py").write_text(
+        "class Input:\n"
+        "    def __call__(self, field, **kwargs):\n"
+        "        kwargs.setdefault('id', field.id)\n"
+        "        kwargs.setdefault('name', field.name)\n"
+        "        kwargs['value'] = field._value()\n"
+        "        return kwargs\n",
+        encoding="utf-8",
+    )
+    hint = build_repair_context(
+        repo,
+        changed_src_files=["src/wt/widgets.py"],
+        loc="src/wt/widgets.py:3",
+        exc="AttributeError",
+        msg="'FakeField' object has no attribute 'id'",
+        stmt="kwargs.setdefault('id', field.id)",
+        src_dir="src",
+    )
+    assert "EXPECTED_ATTRS(field):" in hint
+    assert "id" in hint
+    assert "_value" in hint
+    assert "name" in hint

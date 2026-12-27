@@ -51,6 +51,7 @@ def _get_pytest() -> Any:
 
 
 _MISSING = object()
+_MEM_ADDR_RE = re.compile(r" at 0x[0-9a-fA-F]+>")
 _COL_ERR_LOC_RE = re.compile(r"([^\s:]+\.py):(\d+)")
 _INTERNAL_MARKERS = ("/pluggy/", "/_pytest/")
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
@@ -143,6 +144,48 @@ def _safe_repr(val: Any, limit: int = 90) -> str:
     if len(text) > limit:
         return text[: limit - 3].rstrip() + "..."
     return text
+
+
+def _probe_repr(val: Any, limit: int = 80) -> str:
+    """Normalize memory addresses before truncation for stable NEW vs OLD comparison."""
+    try:
+        text = repr(val)
+    except Exception as exc:
+        text = f"<unreprable {type(exc).__name__}>"
+    text = _MEM_ADDR_RE.sub(">", " ".join(text.splitlines()).strip())
+    if len(text) > limit:
+        return text[: limit - 3].rstrip() + "..."
+    return text
+
+
+def _find_raises_with_body_range(file_path: Path, fail_ln: int) -> tuple[int, int, str] | None:
+    """Return `(body_start, body_end, call_label)` for innermost `with` spanning `fail_ln`."""
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return None
+    best: ast.With | ast.AsyncWith | None = None
+    best_span = 10**9
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)) and node.body:
+            end_ln = int(node.end_lineno or node.lineno)
+            if node.lineno <= fail_ln <= end_ln:
+                span = end_ln - node.lineno
+                if span < best_span:
+                    best_span = span
+                    best = node
+    if best is None:
+        return None
+    body_start = int(best.body[0].lineno)
+    body_end = max(int(getattr(s, "end_lineno", s.lineno) or s.lineno) for s in best.body)
+    call_label = ""
+    if (
+        len(best.body) == 1
+        and isinstance(best.body[0], ast.Expr)
+        and isinstance(best.body[0].value, ast.Call)
+    ):
+        call_label = _one_line(ast.unparse(best.body[0].value), 60)
+    return body_start, body_end, call_label
 
 
 def _reset_asyncio_event_loop_if_loaded() -> None:
@@ -656,18 +699,18 @@ def _snapshot_mutable_state(args: tuple[Any, ...], _kwargs: dict[str, Any]) -> d
         if isinstance(d, dict):
             for k, v in list(d.items())[:8]:
                 if not str(k).startswith("__") and len(snap) < 6:
-                    snap[f"self.{k}"] = _safe_repr(v, 70)
+                    snap[f"self.{k}"] = _probe_repr(v, 70)
     for idx, arg in enumerate(args):
         if (idx == 0 and snap) or len(snap) >= 6:
             continue
         if isinstance(arg, (list, dict, set)):
-            snap[f"arg{idx}"] = _safe_repr(arg, 70)
+            snap[f"arg{idx}"] = _probe_repr(arg, 70)
         elif (
             not isinstance(arg, primitives)
             and isinstance(d := getattr(arg, "__dict__", None), dict)
             and d
         ):
-            snap[f"arg{idx}"] = _safe_repr(d, 70)
+            snap[f"arg{idx}"] = _probe_repr(d, 70)
     return snap
 
 
@@ -1134,10 +1177,11 @@ class HotPytestSession:
         _pin_shadow_dirs(self.shadow_dirs)
 
         args = [
-            "-p",
-            "no:capture",
+            "-s",
             "-o",
             f"cache_dir={cache_dir}",
+            "--basetemp",
+            str(Path(cache_dir) / "_bt"),
             "-W",
             "ignore::DeprecationWarning",
             "-W",
@@ -1349,6 +1393,66 @@ class HotPytestSession:
             )
         return f"{hit_total}/{total_lines} ALL_HIT", hit_total, ""
 
+    def _probe_did_not_raise_return(
+        self,
+        items: list[pytest.Item],
+        fail_nodeid: str | None,
+        fail_loc: str,
+    ) -> str:
+        """Re-run only the failing item under setprofile to capture `pytest.raises` return value."""
+        if not fail_nodeid or ":" not in fail_loc:
+            return ""
+        f_part, ln_part = fail_loc.rsplit(":", 1)
+        if not ln_part.isdigit():
+            return ""
+        src_path = (self.cwd / f_part).resolve()
+        if not src_path.is_file() or not src_path.is_relative_to(self.cwd):
+            return ""
+        body_info = _find_raises_with_body_range(src_path, int(ln_part))
+        if body_info is None:
+            return ""
+        body_start, body_end, call_label = body_info
+        targets = [it for it in items if it.nodeid == fail_nodeid]
+        if not targets:
+            return ""
+        target_norm = _norm(str(src_path))
+        captured: tuple[str, str, str, bool] | None = None
+
+        def _profiler(frame: types.FrameType, event: str, arg: Any) -> None:
+            nonlocal captured
+            if event != "return":
+                return
+            caller = frame.f_back
+            if caller is None:
+                return
+            if (
+                _norm(caller.f_code.co_filename) == target_norm
+                and body_start <= caller.f_lineno <= body_end
+                and frame.f_code.co_name != "<module>"
+                and not _is_internal_frame(frame.f_code.co_filename, self.cwd)
+            ):
+                captured = (
+                    frame.f_code.co_name,
+                    type(arg).__name__,
+                    _safe_repr(arg, 120),
+                    isinstance(arg, BaseException),
+                )
+
+        prev_prof = sys.getprofile()
+        try:
+            sys.setprofile(_profiler)
+            self._run_items(targets, short_circuit=False, record_tb=False)
+        except Exception:
+            return ""
+        finally:
+            sys.setprofile(prev_prof)
+        if captured is None:
+            return ""
+        fn_name, type_name, val_repr, is_exc = captured
+        label = call_label or fn_name
+        suffix = " (returned exception object instead of raising)" if is_exc else ""
+        return _one_line(f"{label} -> {type_name}: {val_repr}{suffix}", 220)
+
     def _probe_counterfactual_diff(
         self,
         items: list[pytest.Item],
@@ -1357,11 +1461,19 @@ class HotPytestSession:
         patches_b: list[Any],
         *,
         all_hit: bool = False,
+        added_syms: set[str] | None = None,
     ) -> str:
         """Record NEW vs OLD outputs/exceptions/streams on patched funcs for WEAK_ORACLE."""
         try:
+            eff_targets = (
+                [t for t in probe_targets if t[1] not in added_syms]
+                if added_syms
+                else probe_targets
+            )
+            if not eff_targets:
+                eff_targets = probe_targets
             target_norm_files: set[str] = set()
-            for owner, _attr, _qual in probe_targets:
+            for owner, _attr, _qual in eff_targets:
                 mf = getattr(owner, "__file__", None)
                 if not mf:
                     mod_obj = sys.modules.get(getattr(owner, "__module__", ""))
@@ -1394,7 +1506,7 @@ class HotPytestSession:
 
                     undo_alias: list[tuple[dict[str, Any], str, Any]] = []
                     seen_tgt: set[tuple[int, str]] = set()
-                    for owner, attr, qual in probe_targets:
+                    for owner, attr, qual in eff_targets:
                         key_t = (id(owner), attr)
                         if key_t in seen_tgt:
                             continue
@@ -1440,7 +1552,7 @@ class HotPytestSession:
                                     if changed:
                                         state_deltas.append((qn, dict(list(changed.items())[:4])))
                                 if len(calls) < 6:
-                                    calls.append((qn, _safe_repr(rv, 80)))
+                                    calls.append((qn, _probe_repr(rv, 80)))
                                 return rv
 
                             return _wrapped  # type: ignore[return-value]
@@ -1527,7 +1639,7 @@ class HotPytestSession:
                         f"OLD={od.get(diff_k, '<unchanged>')} (assert NEW's mutated state!)"
                     )
             if not new_calls and not old_calls:
-                names = list(dict.fromkeys(q for _o, _a, q in probe_targets))
+                names = list(dict.fromkeys(q for _o, _a, q in eff_targets))
                 if names:
                     return (
                         f"NEVER_CALLED({','.join(names[:3])}): "
@@ -1596,6 +1708,7 @@ class HotPytestSession:
         added_syms = {str(s) for s in (req.get("added_symbols") or ())}
         added_params = {str(p) for p in (req.get("added_params") or ())}
         added_mods = {str(m) for m in (req.get("added_modules") or ())}
+        diff_kind = str(req.get("diff_kind") or "")
         max_mutants = int(req.get("max_mutants", 3))
         refactor = bool(req.get("refactor", False))
         check_head = bool(req.get("check_head", True))
@@ -1791,6 +1904,9 @@ class HotPytestSession:
             fail_locals = self.plugin.first_fail_locals
             fail_also = self.plugin.also_failed_summary()
             fail_phase = self.plugin.first_fail_phase
+            returned_hint = ""
+            if fail_exc == "Failed" and "DID NOT RAISE" in fail_msg:
+                returned_hint = self._probe_did_not_raise_return(items, fail_node, fail_loc)
             diff_cov, diff_hit_total, guard_trace = self._trace_diff_coverage(items, patches)
             return {
                 "verdict": "FAIL",
@@ -1798,6 +1914,7 @@ class HotPytestSession:
                 "nodeid": fail_node,
                 "loc": fail_loc,
                 "stmt": fail_stmt,
+                "returned_hint": returned_hint,
                 "exc": fail_exc,
                 "msg": fail_msg,
                 "tb": fail_tb,
@@ -1940,6 +2057,7 @@ class HotPytestSession:
             killed=killed,
             total_mut=total_mut,
             warn_on_survived=True,
+            diff_kind=diff_kind,
         )
 
         diff_cov = ""
@@ -1954,6 +2072,7 @@ class HotPytestSession:
                 swaps_a,
                 patches_b,
                 all_hit=diff_cov.endswith("ALL_HIT"),
+                added_syms=added_syms,
             )
 
         return {
@@ -2040,7 +2159,7 @@ def _run_cold_once(init: dict[str, Any], real_out: Any) -> None:
             first_fail_node = None
             first_fail_loc = first_fail_stmt = first_fail_msg = first_fail_tb = ""
             first_fail_exc = first_fail_phase = None
-            first_fail_locals = also_failed = ""
+            first_fail_locals = also_failed = returned_hint = ""
             failures_copy: list[dict[str, str]] = []
             all_skipped = False
         else:
@@ -2069,6 +2188,16 @@ def _run_cold_once(init: dict[str, Any], real_out: Any) -> None:
             diff_cov = ""
             diff_hit_total = -1
             guard_trace = ""
+            returned_hint = ""
+            if (
+                record_tb
+                and phase_failed
+                and first_fail_exc == "Failed"
+                and ("DID NOT RAISE" in first_fail_msg)
+            ):
+                returned_hint = sess._probe_did_not_raise_return(
+                    items, first_fail_node, first_fail_loc
+                )
             if trace_patches and record_tb and phase_failed:
                 diff_cov, diff_hit_total, guard_trace = sess._trace_diff_coverage(
                     items, trace_patches
@@ -2082,6 +2211,7 @@ def _run_cold_once(init: dict[str, Any], real_out: Any) -> None:
             "nodeid": first_fail_node or (items[0].nodeid if all_skipped else ""),
             "loc": first_fail_loc,
             "stmt": first_fail_stmt,
+            "returned_hint": returned_hint,
             "exc": first_fail_exc or ("Skipped" if all_skipped else ""),
             "msg": (
                 first_fail_msg
@@ -2184,6 +2314,22 @@ def _main() -> None:
         req = json.loads(line)
         cmd = req.get("cmd", "verify")
         if cmd == "exit":
+            break
+        if cmd == "cold_once":
+            try:
+                _run_cold_once(req, real_out)
+            except Exception as exc:
+                real_out.write(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "pid": os.getpid(),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    + "\n"
+                )
+                real_out.flush()
             break
         try:
             bind_ms = 0.0

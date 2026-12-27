@@ -1,6 +1,6 @@
 # DiffGuard Benchmark & Ablation Report
 
-> **最新独立盲测主结果（DiffGuard v3.5.0，`frozen80`，`N=80`，8 仓，无 CRN）见文末 [§17](#17-diffguard-v350-独立冻结盲测frozen80n808-仓--independent-turn1)。** 第 1–16 节保留为历史版本（v1 / v2 / v3.0 / v3.1 / v3.4）迭代诊断归档，**不与 `frozen80` 混算**。
+> **最新独立盲测主结果（DiffGuard v3.5.0，`frozen80`，`N=80`，8 仓，无 CRN）见 [§17](#17-diffguard-v350-独立冻结盲测frozen80n808-仓--independent-turn1)；`v3.5.1` 缺陷修复、Tier C 并行提速与全新 4 仓复验（`N=39`）见文末 [§18](#18-diffguard-v351-缺陷修复tier-c-并行提速与独立复验n394-个全新仓)。** 第 1–16 节保留为历史版本迭代诊断归档，各数据集彼此严格独立、**不混算**。
 
 本文档记录 `DiffGuard` 在真实开源靶场仓库 **`pallets/click`** 上的实测基准数据（所有数据均直接由 [run_ablation.py](../benchmarks/run_ablation.py) 与 [verify_llm_live.py](../scripts/verify_llm_live.py) 实测采集，落盘于 `benchmarks/results/rts_click.json` 与 `benchmarks/results/ablation_click.json`，无任何人工编造或外推数值）。
 
@@ -944,4 +944,51 @@ Step 0 打点确认该阶段主瓶颈在 SQLite 写入（Turn 1 占 `71.45%`、T
 | **`v3.3`** | `holdout80` 暴露 `pluggy` 预加载遮蔽（`4/9`） | 延迟 `_get_pytest()` 并按 `preloaded_pkgs` 绑定新进程；收敛 `_executable_lines()` 与 `_INTERNAL_MARKERS`；保留 Python 3.12 `Did you mean:` |
 | **`v3.4`** | 诊断集 `N=200`：`C2` `164/200 (82.0%)` vs `A_HEAD 81.0%` | 新增 `guard_trace`、`io.StringIO` 流差分探测、`@lru_cache` 追踪前清理、测试帧优先定位、`owner.__dict__.get(fn)` 与 `self`/`pytest` `NameError` 提示 |
 | **`v3.5.0`** | Stage 1 归因（`A_HEAD=1 & C2=0` `n=8` + 未救回 `t1_weak_oracle` `n=12` 次） | 修复 `pluggy` 宿主 `SetupState` 污染（路由 `COLD_ISOLATED`）、`asyncio.run()` policy 假阳性、Py3.12 多行 `if`/`while` `settrace` 漏首行、`src/__init__.py` 布局隔离（修复 `validators`）、`unittest.TestCase` 孤立 `self.` 切片冲突、Tier C `WEAK_ORACLE` 变异体与诊断、自适应多行反馈信封、浅层可变状态差分及 `_CaptureBuf.buffer` |
+
+---
+
+## 18. DiffGuard v3.5.1 缺陷修复、Tier C 并行提速与独立复验（`N=39`，4 个全新仓）
+
+> **统计口径声明**：本节复验数据集 `tasks_v36_fresh_blind.json`（`N=39`，4 个全新纯 Python 仓）与 §17 的 `frozen80`（`N=80`）及 §16 的历史诊断集彼此严格隔离，**不混算**。
+
+### 18.1 变更摘要（净增 `+387` LOC：`src/diffguard/` `6,742 → 7,129` LOC，`89 passed`）
+
+基于 [`docs/FAILURE_ANALYSIS_V35.md`](FAILURE_ANALYSIS_V35.md) 的事后 0-LLM 归因及 Gate 2 预检，落地 5 项最小修复（运行时依赖仍仅 `mcp>=1.9.0`、默认 MCP Schema 仍为 `256c`、无 `os.fork()`）：
+
+| 编号 | 改动文件 | 修复要点 |
+| :--- | :--- | :--- |
+| `DG-OPEN-01` | `hot_worker.py` | 新增 `_probe_repr()`，在截断前剥离 `at 0x[0-9a-fA-F]+>` 内存地址，消除闭包/函数对象假阳性 `DIFF_NOT_ASSERTED`（复现 `attrs_88e2896c` 恢复为 `SAME_OUTPUT`） |
+| `DG-OPEN-02` | `_kernel_shared.py`, `hot_worker.py`, `daemon_pool.py` | `diff_kind == "MIXED"` 时禁止仅因调用新增辅助符号缺失于 `HEAD` 就经 `NEW_SYMBOL_MUTANTS_KILLED` 假 `PASS`，改为 `WEAK_ORACLE \| MIXED_DIFF_MODIFIED_NOT_CAUGHT`（复现 `httpx_9ae170a9` 命中） |
+| `DG-OPEN-03` | `hot_worker.py`, `verify_dsl.py`, `repair_context.py` | `Failed: DID NOT RAISE` 仅重跑失败用例捕获 `with pytest.raises(...)` 体内实际返回值并输出 `returned=...`（`PASS` 仍严格单行）；局部 mock `AttributeError` 补充 `EXPECTED_ATTRS(<var>): ...` |
+| `DG-OPEN-04` | `daemon_pool.py`, `hot_worker.py` | Tier C `NEW`+`OLD` 并行（`NEW` 提前失败时经 `cancel_event` 取消 `OLD`）、Standby 热备支持单次 `cold_once` 复用、`mut_1..3` + `force_trace` 并行、`UNREACHED` 时清零无意义变异体、增加 `--basetemp <cache_dir>/_bt` |
+| `DG-OPEN-05` | `hot_worker.py` | `-p no:capture` → `-s`，保留 pytest `capture` 插件加载，修复 `capsys`/`capfd` 测试的 `FixtureLookupError`（`sqlparse` Gate 2 从 `1/3` 升至 **`3/3 PASS`**） |
+
+### 18.2 0-LLM Tier C 单轮耗时复现（空载 3 次中位数 vs `v3.5.0` 落盘记录）
+
+> 说明：本表仅为 0-LLM 诊断与速度回归复现，**不作为盲测准确率结论**。
+
+| 样本 | 类型 | `v3.5.0` 记录 | `v3.5.1` 中位数 | 提速比 |
+| :--- | :---: | ---: | ---: | :---: |
+| `attrs_5d6d21aa` | `PASS` | `6,457 ms` | **`1,726.2 ms`** | **`3.74×`** |
+| `werkzeug_795f4eaf` | `PASS` | `4,527 ms` | **`1,362.7 ms`** | **`3.32×`** |
+| `validators_e01166b0` | `PASS` | `3,027 ms` | **`963.8 ms`** | **`3.14×`** |
+| `validators_f8c4a0f0` | `WEAK_ORACLE` (`ALL_HIT`) | `7,083 ms` | **`2,025.2 ms`** | **`3.50×`** |
+| `python-dotenv_c68e78fe` | `WEAK_ORACLE` (`PARTIAL`) | `9,374 ms` | **`1,828.1 ms`** | **`5.13×`** |
+| `marshmallow_f07eadc8` | `WEAK_ORACLE` (`UNREACHED`) | `5,653 ms` | **`2,079.8 ms`** | **`2.72×`** |
+
+### 18.3 全新 4 仓独立双臂盲测（`v36_fresh_blind_2arm`，`N=39`）
+
+- **数据集**：`tasks_v36_fresh_blind.json`（`N=39`：`pyjwt=12, sqlparse=12, tomlkit=12, idna=3`；Tier `A=26 / B=5 / C=8`；`MIXED=7 / MODIFIED_ONLY=32`；日期 `2024-07-15..2026-12-26`；与全部 23 个历史仓库及 SHA **`0` 重叠**）。
+- **配置与费用**：`deepseek-chat (temp=0.0, max_turns=3)`、`--independent-turn1`、`workers=4`，`78/78` 干净运行 `0` 异常，耗时 `273.8s`，消耗 **`$0.18257 USD`**（全局账本 `$3.201583 / $3.400000 USD`，剩余 `$0.198417 USD`）。
+
+| 臂 | Caught / N | 捕获率 (Wilson 95% CI) | 均轮次 | 均 Token | 工具 P50 / P95 (ms) | 门禁 P50 (ms) | 墙钟 P50 (ms) | Turn 2–3 综合救回 | `t1_caught` | `t1_new_failed` | `t1_weak_oracle` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `A_HEAD` | `31 / 39` | `79.49%` `[64.47%, 89.22%]` | `2.077` | `4,715.6` | `3,373.7 / 5,851.6` | `1,326.6` | `13,523.2` | `18/26 (69.2%)` | `13/13` | `18/23 (78.3%)` | `0/3 (0.0%)` |
+| **`C2` (v3.5.1)** | **`32 / 39`** | **`82.05%` `[67.33%, 91.02%]`** | `2.308` | `5,792.9` | **`1,434.7 / 3,524.2`** | **`723.3`** | **`11,492.4`** | **`23/30 (76.7%)`** | `9/9` | **`23/29 (79.3%)`** | `0/1 (0.0%)` |
+
+- **双侧精确 McNemar**：`A_HEAD vs C2` **`+2.56pp`（`3:2`, `p = 1.0000`）**。
+- **效率对比（`C2` vs `A_HEAD`）**：工具 P50 快 **`2.35×`**（`1,434.7 vs 3,373.7 ms`）、工具 P95 快 **`1.66×`**（`3,524.2 vs 5,851.6 ms`）、门禁 P50 快 **`1.83×`**（`723.3 vs 1,326.6 ms`）、墙钟 P50 快 **`2.03s`**（`11.49s vs 13.52s`）。
+- **分仓捕获率（`A_HEAD` vs `C2`）**：`idna` `3/3 vs 3/3`、`pyjwt` `11/12 vs 9/12`、`sqlparse` `10/12 vs 11/12`、`tomlkit` `7/12 vs 9/12`。
+- **分 Tier 工具累计耗时 P50（`workers=4` 并发下）**：Tier A（`n=26`）`1,183.3 vs 3,239.6 ms`（**`2.74×`**）；Tier B（`n=5`）`1,251.5 vs 3,551.7 ms`（**`2.84×`**）；Tier C（`n=8`）`2,962.3 vs 3,313.2 ms`（**`1.12×`**）。
+- **诚实边界**：`N=39` 仅产生 `5` 道分歧题（`3:2`, `p = 1.0000`），**不构成准确率统计显著提升**；且 `--independent-turn1` 下 `C2` 首轮方差偏弱（`t1_caught 9/39` vs `13/39`），导致均轮次与均 Token 高于 `A_HEAD`。本版定位为**确定性缺陷修复 + `capsys` 兼容 + 速度优化版本**。
 

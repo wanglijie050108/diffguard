@@ -211,6 +211,12 @@ def _generate_mut_walk(
     return out
 
 
+def _is_missing_added_symbol_reason(reason: str) -> bool:
+    return reason.startswith("SIGNATURE_OR_SYMBOL_ABSENT_ON_HEAD:") and (
+        "missing added symbol" in reason or "missing added module" in reason
+    )
+
+
 def resolve_verdict(
     *,
     has_assert: bool,
@@ -224,6 +230,7 @@ def resolve_verdict(
     killed: int,
     total_mut: int,
     warn_on_survived: bool = False,
+    diff_kind: str = "",
 ) -> tuple[str, str]:
     if not has_assert:
         return "WEAK_ORACLE", f"NO_ASSERTION:{assert_map}"
@@ -246,6 +253,13 @@ def resolve_verdict(
     if head_collection_masked:
         return "WEAK_ORACLE", old_invalid_reason
     if old_invalid_reason:
+        if diff_kind == "MIXED" and _is_missing_added_symbol_reason(old_invalid_reason):
+            sym = extract_backtick_name(old_invalid_reason)
+            return (
+                "WEAK_ORACLE",
+                f"MIXED_DIFF_MODIFIED_NOT_CAUGHT ({old_invalid_reason}); "
+                f"test modified existing function(s) directly without relying only on `{sym}`",
+            )
         if total_mut > 0 and killed == total_mut:
             return "PASS", f"NEW_SYMBOL_MUTANTS_KILLED ({old_invalid_reason})"
         return "WEAK_ORACLE", old_invalid_reason
