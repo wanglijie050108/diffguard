@@ -125,3 +125,17 @@ def test_slice_init_and_mcp_dispatch(
     )
     assert _run_app(["init", "--repo", str(tmp_path)]) == 0
     assert ".mcp.json" in capsys.readouterr().out
+
+
+def test_verify_invalid_base_ref_prints_error_and_exits_1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _boom(repo: Path, base_ref: str = "HEAD", staged: bool = False) -> Any:
+        raise ValueError(f"Invalid base_ref: {base_ref!r}")
+
+    monkeypatch.setattr("diffguard.diff_ast.analyze_repo_diff", _boom)
+    assert _run_app(["verify", "--repo", str(tmp_path), "--base", "bad-ref"]) == 1
+    captured = capsys.readouterr()
+    assert "Invalid base_ref: 'bad-ref'" in captured.err

@@ -163,3 +163,103 @@ def test_detect_test_style_and_unittest_no_orphan_self(tmp_path: Path) -> None:
     assert "import mypkg as mp" in text
     assert re.search(r"\bself\.", text) is None
     assert "do NOT reference `self`" in text
+
+
+def test_slicer_preserves_decorators_separates_fixtures_and_valid_raises_skeleton(
+    tmp_path: Path,
+) -> None:
+    import ast
+
+    from diffguard.slicer import _extract_test_helpers_and_header
+
+    tf_src = (
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def jwt_token() -> str:\n"
+        "    return 'tok'\n\n"
+        "@pytest.fixture()\n"
+        "def payload() -> dict[str, str]:\n"
+        "    return {'sub': 'u'}\n\n"
+        "@staticmethod\n"
+        "def make_header(val: str) -> dict[str, str]:\n"
+        "    return {'alg': val}\n\n"
+        "def test_bad(jwt_token: str) -> None:\n"
+        "    with pytest.raises(\n"
+        "        ValueError,\n"
+        "        match='bad',\n"
+        "    ):\n"
+        "        int(jwt_token)\n"
+    )
+    header, skeleton, style = _extract_test_helpers_and_header(
+        tf_src,
+        {"jwt_token"},
+        target_packages=(),
+    )
+    assert style == "pytest"
+    assert "# Fixtures (inject as test parameters, do NOT call directly):" in header
+    assert "@pytest.fixture\ndef jwt_token()" in header
+    assert "# Helpers:\n@staticmethod\ndef make_header(" in header
+    helper_sec = header.split("# Helpers:\n", 1)[1]
+    assert "def jwt_token" not in helper_sec
+    assert "def payload" not in helper_sec
+    assert "int(jwt_token)" not in skeleton
+    assert "match='bad'" not in skeleton
+    ast.parse(skeleton)
+
+
+def test_slicer_relative_import_level2_and_subpackage_site_packages_lookup(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "pkg" / "sub").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "helpers.py").write_text(
+        "def shared_calc(val: int) -> int:\n    return val * 2\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "sub" / "worker.py").write_text(
+        "from ..helpers import shared_calc\n\ndef run(x: int) -> int:\n    return shared_calc(x)\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_worker.py").write_text(
+        "from pkg.sub.worker import run\n\ndef test_r() -> None:\n    assert run(1) == 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@dg.local")
+    _git(repo, "config", "user.name", "DG")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    (repo / "pkg" / "sub" / "worker.py").write_text(
+        "from ..helpers import shared_calc\n\n"
+        "def run(x: int) -> int:\n"
+        "    return shared_calc(x + 1)\n",
+        encoding="utf-8",
+    )
+    sliced = build_micro_slice(repo, ["pkg/sub/worker.py"], "tests/test_worker.py")
+    assert any("shared_calc" in s for s in sliced["repo_sigs"])  # type: ignore[operator]
+
+    # Subpackage lookup in site-packages (skipping __pycache__ and tests)
+    sp = tmp_path / "site-packages"
+    deep = sp / "extlib" / "inner"
+    ignored = sp / "extlib" / "tests"
+    deep.mkdir(parents=True)
+    ignored.mkdir(parents=True)
+    (sp / "extlib" / "__init__.py").write_text("", encoding="utf-8")
+    (deep / "__init__.py").write_text("", encoding="utf-8")
+    (deep / "codec.py").write_text(
+        "def deep_encode(data: bytes) -> str:\n    return data.hex()\n",
+        encoding="utf-8",
+    )
+    (ignored / "test_ignored.py").write_text(
+        "def only_in_tests() -> None:\n    pass\n",
+        encoding="utf-8",
+    )
+    sigs = static_site_packages_1hop_lookup(
+        sp, ["deep_encode", "only_in_tests"], package_hints=("extlib",)
+    )
+    assert any("[ext-ast:extlib.inner.codec]" in s and "deep_encode" in s for s in sigs)
+    assert not any("only_in_tests" in s for s in sigs)

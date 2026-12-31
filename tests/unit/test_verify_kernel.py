@@ -1830,3 +1830,135 @@ def test_v36_capsys_fixture_works_hot_and_cold(tmp_path: Path) -> None:
         assert r_cold["reason"] == "CAUGHT_HEAD_DIFF"
     finally:
         pool_c.close()
+
+
+def test_nested_git_repo_hot_session_isolates_rootdir_and_conftest_fixtures(
+    tmp_path: Path,
+) -> None:
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (outer / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+        encoding="utf-8",
+    )
+    _git(outer, "init", "-q")
+    _git(outer, "config", "user.email", "t@dg.local")
+    _git(outer, "config", "user.name", "DG")
+    _git(outer, "add", ".")
+    _git(outer, "commit", "-q", "-m", "outer")
+
+    inner = _init_repo(outer / "inner")
+    (inner / "pkg" / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (inner / "tests" / "conftest.py").write_text(
+        "import pytest\n\n@pytest.fixture\ndef base_num() -> int:\n    return 5\n",
+        encoding="utf-8",
+    )
+    _git(inner, "add", ".")
+    _git(inner, "commit", "-q", "-m", "inner")
+
+    (inner / "pkg" / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 1\n",
+        encoding="utf-8",
+    )
+    (inner / "tests" / "test_calc.py").write_text(
+        "from pkg.calc import add\n\n"
+        "def test_missing_fix(no_such_fix: int) -> None:\n"
+        "    assert add(no_such_fix, 1) == 2\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        res = pool.verify(analyze_repo_diff(inner), timeout_sec=10.0)
+        assert res["verdict"] == "FAIL"
+        assert res["nodeid"] == "tests/test_calc.py::test_missing_fix"
+        dsl = format_delta_dsl(res)
+        assert "FIXTURES(tests/conftest.py): base_num(function)" in dsl
+    finally:
+        pool.close()
+
+
+def test_tier_b_old_added_imports_isolation_and_non_pep563_annotations(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    mod = repo / "pkg" / "ann.py"
+    mod.write_text(
+        "from math import floor\n\ndef compute(x: int) -> int:\n    return floor(x) + 1\n",
+        encoding="utf-8",
+    )
+    tf = repo / "tests" / "test_ann.py"
+    tf.write_text(
+        "import pkg.ann as ann\n\ndef test_base() -> None:\n    assert ann.compute(2) == 3\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    # Tier B change: remove `from math import floor`, add param `step: int = 2` (no PEP 563)
+    mod.write_text(
+        "def compute(x: int, step: int = 2) -> int:\n    return x + step\n",
+        encoding="utf-8",
+    )
+    tf.write_text(
+        "import pkg.ann as ann\n\n"
+        "def test_new_isolated() -> None:\n"
+        "    assert not hasattr(ann, 'floor')\n"
+        "    assert ann.compute.__annotations__['x'] is int\n"
+        "    assert ann.compute(2) == 4\n",
+        encoding="utf-8",
+    )
+    pool = DaemonPool(sys.executable, neutral_dir=tmp_path / "neutral", idle_timeout_sec=None)
+    try:
+        a = analyze_repo_diff(repo)
+        assert a.tier == "B"
+        res = pool.verify(a, timeout_sec=10.0)
+        assert res["verdict"] == "PASS", format_delta_dsl(res)
+    finally:
+        pool.close()
+
+
+def test_daemon_pool_concurrent_io_lock_devnull_stderr_and_cache_cleanup(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from diffguard.daemon_pool import _spawn_popen_kwargs
+
+    assert _spawn_popen_kwargs(tmp_path, {})["stderr"] == subprocess.DEVNULL
+
+    repo = _init_repo(tmp_path)
+    (repo / "pkg" / "conc.py").write_text(
+        "def inc(x: int) -> int:\n    return x + 1\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_conc.py").write_text(
+        "from pkg.conc import inc\n\ndef test_ok() -> None:\n    assert inc(1) == 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    (repo / "pkg" / "conc.py").write_text(
+        "def inc(x: int) -> int:\n    return x + 2\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_conc.py").write_text(
+        "from pkg.conc import inc\n\n"
+        "def test_ok() -> None:\n    assert inc(1) == 3\n\n"
+        "def test_two() -> None:\n    assert inc(4) == 6\n",
+        encoding="utf-8",
+    )
+    neutral = tmp_path / "neutral"
+    pool = DaemonPool(sys.executable, neutral_dir=neutral, idle_timeout_sec=None)
+    try:
+        analysis = analyze_repo_diff(repo)
+        # Warm active worker first so concurrent threads contend on the same _WorkerProc._io_lock
+        first = pool.verify(analysis, timeout_sec=10.0)
+        assert first["verdict"] == "PASS"
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(lambda _: pool.verify(analysis, timeout_sec=10.0), range(4)))
+        assert all(r["verdict"] == "PASS" for r in results)
+    finally:
+        pool.close()
+    assert list(neutral.glob("cache_*")) == []

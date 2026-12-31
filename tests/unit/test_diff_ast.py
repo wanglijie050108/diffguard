@@ -393,3 +393,126 @@ def test_diff_kind_classification(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert analyze_repo_diff(repo).diff_kind == "MODIFIED_ONLY"
+
+
+def test_property_setter_and_overload_classification(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    mod = repo / "pkg" / "desc.py"
+    mod.write_text(
+        "from typing import overload\n\n"
+        "@overload\n"
+        "def echo(x: int) -> int: ...\n"
+        "@overload\n"
+        "def echo(x: str) -> str: ...\n"
+        "def echo(x: int | str) -> int | str:\n"
+        "    return x\n\n"
+        "class Box:\n"
+        "    def __init__(self, v: int) -> None:\n"
+        "        self._v = v\n"
+        "    @property\n"
+        "    def val(self) -> int:\n"
+        "        return self._v\n"
+        "    @val.setter\n"
+        "    def val(self, n: int) -> None:\n"
+        "        self._v = n\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    # Editing @property getter (with unchanged @val.setter) must be caught as Tier C
+    mod.write_text(
+        "from typing import overload\n\n"
+        "@overload\n"
+        "def echo(x: int) -> int: ...\n"
+        "@overload\n"
+        "def echo(x: str) -> str: ...\n"
+        "def echo(x: int | str) -> int | str:\n"
+        "    return x\n\n"
+        "class Box:\n"
+        "    def __init__(self, v: int) -> None:\n"
+        "        self._v = v\n"
+        "    @property\n"
+        "    def val(self) -> int:\n"
+        "        return self._v + 1\n"
+        "    @val.setter\n"
+        "    def val(self, n: int) -> None:\n"
+        "        self._v = n\n",
+        encoding="utf-8",
+    )
+    a_prop = analyze_repo_diff(repo)
+    assert a_prop.tier == "C"
+    assert a_prop.diff_kind == "MODIFIED_ONLY"
+    assert any("DUPLICATE_OR_DESCRIPTOR_FN(Box.val)" in r for r in a_prop.reasons)
+    assert a_prop.patches[0].changed_lines
+
+    # Editing only the real implementation of an @overload function stays Tier A
+    mod.write_text(
+        "from typing import overload\n\n"
+        "@overload\n"
+        "def echo(x: int) -> int: ...\n"
+        "@overload\n"
+        "def echo(x: str) -> str: ...\n"
+        "def echo(x: int | str) -> int | str:\n"
+        "    return x if isinstance(x, str) else x + 1\n\n"
+        "class Box:\n"
+        "    def __init__(self, v: int) -> None:\n"
+        "        self._v = v\n"
+        "    @property\n"
+        "    def val(self) -> int:\n"
+        "        return self._v\n"
+        "    @val.setter\n"
+        "    def val(self, n: int) -> None:\n"
+        "        self._v = n\n",
+        encoding="utf-8",
+    )
+    a_ov = analyze_repo_diff(repo)
+    assert a_ov.tier == "A"
+    assert a_ov.patches[0].tier_a_funcs == [{"cls": None, "name": "echo"}]
+
+
+def test_invalid_base_ref_and_non_git_dir_raise_value_error(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import pytest
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    valid_dir = tmp_path / "valid_repo"
+    valid_dir.mkdir()
+    repo = _init_repo(valid_dir)
+    (repo / "pkg" / "a.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    with pytest.raises(ValueError, match="Invalid base_ref"):
+        analyze_repo_diff(repo, base_ref="nonexistent-ref-xyz")
+
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    with pytest.raises(ValueError, match="Not a valid Git repository"):
+        analyze_repo_diff(non_git)
+
+
+def test_is_src_module_excludes_non_source_dirs_and_top_scripts() -> None:
+    from diffguard.diff_ast import _is_src_module
+
+    assert _is_src_module("pkg/core.py") is True
+    assert _is_src_module("src/pkg/core.py") is True
+    assert _is_src_module("app.py") is True
+
+    for excluded in (
+        "tests/helper.py",
+        "test/helper.py",
+        "testing/util.py",
+        "benchmarks/run.py",
+        "scripts/gen.py",
+        "docs/conf.py",
+        "examples/demo.py",
+        "setup.py",
+        "noxfile.py",
+        "conftest.py",
+        "pkg/conftest.py",
+        "pkg/test_unit.py",
+    ):
+        assert _is_src_module(excluded) is False, f"Expected excluded: {excluded}"

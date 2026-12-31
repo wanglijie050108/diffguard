@@ -114,3 +114,37 @@ def test_non_git_dir_skips_hook(tmp_path: Path) -> None:
     plain.mkdir()
     items = initialize_repository(plain, enable_pre_push=True)
     assert not any("pre-push" in i for i in items)
+
+
+def test_nested_subdir_and_child_repo_hook_isolation(tmp_path: Path) -> None:
+    parent = _init_git(tmp_path / "parent")
+    parent_hook = parent / ".git" / "hooks" / "pre-push"
+    assert not parent_hook.exists()
+
+    # Non-git subdir inside a parent git repo must NOT install hook into parent .git/hooks
+    nested_plain = parent / "subdir_not_git"
+    nested_plain.mkdir()
+    items_plain = initialize_repository(
+        nested_plain,
+        enable_claude_mcp=False,
+        enable_cursor=False,
+        enable_antigravity=False,
+        enable_pre_push=True,
+    )
+    assert not any("pre-push" in i for i in items_plain)
+    assert not parent_hook.exists()
+
+    # Independent child git repo installs hook ONLY in child .git/hooks
+    child_repo = _init_git(parent / "child_repo")
+    child_hook = child_repo / ".git" / "hooks" / "pre-push"
+    items_child = initialize_repository(
+        child_repo,
+        enable_claude_mcp=False,
+        enable_cursor=False,
+        enable_antigravity=False,
+        enable_pre_push=True,
+    )
+    assert any("pre-push" in i for i in items_child)
+    assert child_hook.is_file()
+    assert _PRE_PUSH_HOOK_MARKER in child_hook.read_text(encoding="utf-8")
+    assert not parent_hook.exists()

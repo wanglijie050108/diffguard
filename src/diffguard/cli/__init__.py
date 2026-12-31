@@ -1,4 +1,4 @@
-"""Lazy-loading Typer CLI package (avoids RuntimeWarning on `python -m diffguard.cli.main`)."""
+"""Lazy-loading CLI package (avoids RuntimeWarning on `python -m diffguard.cli.main`)."""
 
 from typing import Any
 

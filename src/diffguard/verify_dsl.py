@@ -133,13 +133,13 @@ def format_delta_dsl(result: dict[str, Any]) -> str:
         for key, val in (
             ("line", stmt),
             ("returned", returned_h),
-            ("locals", locals_h),
+            ("repair", repair),
             ("diff_cov", diff_cov),
             ("guard", guard_tr),
-            ("also_failed", also_failed),
-            ("tb", tb),
             ("caller", caller_h),
-            ("repair", repair),
+            ("tb", tb),
+            ("locals", locals_h),
+            ("also_failed", also_failed),
         ):
             if val:
                 lines.append(f"{key}={val}")

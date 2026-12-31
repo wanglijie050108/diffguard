@@ -1,4 +1,4 @@
-"""Ultra-fast stdlib argparse CLI for DiffGuard v3.1 (verify, slice, mcp, init)."""
+"""Ultra-fast stdlib argparse CLI for DiffGuard (verify, slice, mcp, init)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="diffguard",
-        description="DiffGuard v3.1: Ultra-fast deterministic diff-verification kernel (CLI + MCP)",
+        description="DiffGuard: Ultra-fast deterministic diff-verification kernel (CLI + MCP)",
     )
     parser.add_argument(
         "-V",
@@ -96,7 +96,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     from diffguard.verify_dsl import format_delta_dsl
 
     repo = Path(args.repo).resolve()
-    analysis = analyze_repo_diff(repo, base_ref=str(args.base), staged=bool(args.staged))
+    try:
+        analysis = analyze_repo_diff(repo, base_ref=str(args.base), staged=bool(args.staged))
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     py_exe = resolve_target_python(repo, str(args.target_python))
     pool = DaemonPool(py_exe, idle_timeout_sec=None)
     try:
@@ -183,7 +187,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
         enable_antigravity=not bool(args.no_antigravity),
         enable_pre_push=bool(args.pre_push),
     )
-    print(f"DiffGuard v3.1 initialized in: {resolved}")
+    from diffguard import get_diffguard_version
+
+    print(f"DiffGuard v{get_diffguard_version()} initialized in: {resolved}")
     for item in items:
         print(f"  - {item}")
     return 0

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,7 @@ def _spawn_popen_kwargs(cwd: Path, env: dict[str, str]) -> dict[str, Any]:
         "env": env,
         "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
@@ -239,6 +240,9 @@ class _WorkerProc:
         bind_cfg: dict[str, Any] | None = None,
     ) -> None:
         self.python_exe = python_exe
+        self._io_lock = threading.Lock()
+        raw_cd = bind_cfg.get("cache_dir") if bind_cfg is not None else None
+        self.cache_dir: Path | None = Path(str(raw_cd)) if raw_cd else None
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if bind_cfg is not None:
@@ -265,10 +269,14 @@ class _WorkerProc:
         ready = self.proc.stdout.readline()
         if not ready:
             kill_process_tree(self.proc)
+            if self.cache_dir is not None:
+                shutil.rmtree(self.cache_dir, ignore_errors=True)
             raise RuntimeError("hot_worker failed to emit ready signal")
         info = json.loads(ready)
         if not info.get("ready"):
             kill_process_tree(self.proc)
+            if self.cache_dir is not None:
+                shutil.rmtree(self.cache_dir, ignore_errors=True)
             raise RuntimeError(str(info.get("error") or "hot_worker failed to initialize"))
         self.pid = int(info["pid"])
         self.boot_ms = float(info["boot_ms"])
@@ -279,38 +287,53 @@ class _WorkerProc:
         self.env_key: tuple[str, str, str] | None = None
 
     def send_with_watchdog(
-        self, payload: dict[str, Any], timeout_sec: float
+        self,
+        payload: dict[str, Any],
+        timeout_sec: float,
+        *,
+        bind_factory: Callable[[], dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
-        assert self.proc.stdin is not None
-        try:
-            self.proc.stdin.write(json.dumps(payload) + "\n")
-            self.proc.stdin.flush()
-        except OSError:
-            return None, False
-        parsed, timed_out = _read_json_with_watchdog(self.proc, timeout_sec)
-        if not timed_out and parsed is not None and "bind" in payload:
-            self.bound = True
-        return parsed, timed_out
+        with self._io_lock:
+            assert self.proc.stdin is not None
+            req = payload
+            if not self.bound and bind_factory is not None and "bind" not in payload:
+                req = {**payload, "bind": bind_factory()}
+            if "bind" in req and isinstance(req["bind"], dict) and self.cache_dir is None:
+                b_cd = req["bind"].get("cache_dir")
+                if b_cd:
+                    self.cache_dir = Path(str(b_cd))
+            try:
+                self.proc.stdin.write(json.dumps(req) + "\n")
+                self.proc.stdin.flush()
+            except OSError:
+                return None, False
+            parsed, timed_out = _read_json_with_watchdog(self.proc, timeout_sec)
+            if not timed_out and parsed is not None and "bind" in req:
+                self.bound = True
+            return parsed, timed_out
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            try:
-                assert self.proc.stdin is not None
-                self.proc.stdin.write('{"cmd":"exit"}\n')
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=0.5)
-            except Exception:
-                kill_process_tree(self.proc)
+        with self._io_lock:
+            if self.proc.poll() is None:
                 try:
-                    self.proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+                    assert self.proc.stdin is not None
+                    self.proc.stdin.write('{"cmd":"exit"}\n')
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=0.5)
+                except Exception:
+                    kill_process_tree(self.proc)
+                    try:
+                        self.proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if self.cache_dir is not None:
+                shutil.rmtree(self.cache_dir, ignore_errors=True)
 
 
 class DaemonPool:
@@ -1088,8 +1111,21 @@ class DaemonPool:
             else:
                 worker = self._acquire_standby()
             worker.env_key = env_key
+            to_close: _WorkerProc | None = None
             with self._lock:
-                self._active = worker
+                cur_act = self._active
+                if cur_act is not None and cur_act.proc.poll() is None:
+                    if cur_act.env_key == env_key:
+                        to_close = worker
+                        worker = cur_act
+                        reused = True
+                    else:
+                        to_close = cur_act
+                        self._active = worker
+                else:
+                    self._active = worker
+            if to_close is not None:
+                threading.Thread(target=to_close.close, daemon=True).start()
 
         payload: dict[str, Any] = {
             "cmd": "verify",
@@ -1104,21 +1140,24 @@ class DaemonPool:
             "refactor": refactor,
             "check_head": check_head,
         }
-        if not worker.bound:
-            cache_dir = self.neutral_dir / f"cache_{worker.pid}"
-            payload["bind"] = {
+
+        def _make_bind() -> dict[str, Any]:
+            return {
                 "cwd": str(analysis.repo_path),
-                "cache_dir": str(cache_dir),
+                "cache_dir": str(self.neutral_dir / f"cache_{worker.pid}"),
                 "preload_src": [],
                 "preload_tests": [],
             }
 
-        raw, timed_out = worker.send_with_watchdog(payload, timeout_sec=timeout_sec)
+        raw, timed_out = worker.send_with_watchdog(
+            payload, timeout_sec=timeout_sec, bind_factory=_make_bind
+        )
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if timed_out:
             with self._lock:
                 if self._active is worker:
                     self._active = None
+            worker.close()
             self._spawn_standby_async()
             return {
                 "verdict": "TIMEOUT",

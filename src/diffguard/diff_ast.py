@@ -148,13 +148,23 @@ def _is_leaf_test_module(rel_path: str) -> bool:
     )
 
 
+_NON_SRC_DIRS = frozenset({"tests", "test", "testing", "benchmarks", "scripts", "docs", "examples"})
+_NON_SRC_TOP_FILES = frozenset({"setup.py", "noxfile.py", "conftest.py"})
+
+
 def _is_src_module(rel_path: str) -> bool:
-    return (
-        rel_path.endswith(".py")
-        and not _is_leaf_test_module(rel_path)
-        and not rel_path.endswith("conftest.py")
-        and "/tests/" not in f"/{rel_path}"
-    )
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not norm.endswith(".py") or _is_leaf_test_module(norm):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name == "conftest.py":
+        return False
+    if len(parts) == 1 and name in _NON_SRC_TOP_FILES:
+        return False
+    return not any(p in _NON_SRC_DIRS for p in parts[:-1])
 
 
 def _read_disk_bytes(repo_path: Path, rel_path: str) -> bytes | None:
@@ -180,6 +190,9 @@ def _runtime_pyproject_digest(text: str) -> str:
 
 def _collect_git_snapshot(repo_path: Path, base_ref: str, staged: bool) -> _GitSnapshot:
     proc = _git(repo_path, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or "not a git repository"
+        raise ValueError(f"Not a valid Git repository ({repo_path}): {detail}")
     tokens, head_sha, i = proc.stdout.split("\x00"), "", 0
     dirty: dict[str, _StatusEntry] = {}
     changed: set[str] = set()
@@ -233,6 +246,8 @@ def _collect_git_snapshot(repo_path: Path, base_ref: str, staged: bool) -> _GitS
         return _GitSnapshot(head_sha, head_sha, dirty, changed, absent)
     bp = _git(repo_path, "rev-parse", "--verify", "--quiet", base_ref)
     base_sha = bp.stdout.strip() if bp.returncode == 0 else ""
+    if bp.returncode != 0 or not base_sha:
+        raise ValueError(f"Invalid base_ref: {base_ref!r}")
     d_args = [
         "diff",
         "--no-renames",
@@ -422,29 +437,40 @@ def _is_doc(stmt: ast.stmt) -> bool:
     )
 
 
+def _is_overload_func(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        if (isinstance(dec, ast.Name) and dec.id == "overload") or (
+            isinstance(dec, ast.Attribute) and dec.attr == "overload"
+        ):
+            return True
+    return False
+
+
 def _parse_module_parts(
     src: str, filename: str
 ) -> tuple[
     list[tuple[str, str]],
     dict[str, tuple[list[str], list[str], list[str], list[str]]],
-    dict[tuple[str | None, str], ast.FunctionDef | ast.AsyncFunctionDef],
+    dict[tuple[str | None, str], list[ast.FunctionDef | ast.AsyncFunctionDef]],
 ]:
     tree = ast.parse(src, filename=filename)
     top_stmts: list[tuple[str, str]] = []
     classes: dict[str, tuple[list[str], list[str], list[str], list[str]]] = {}
-    funcs: dict[tuple[str | None, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    funcs: dict[tuple[str | None, str], list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     for stmt in tree.body:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             top_stmts.append(("import", ast.unparse(stmt)))
         elif _is_dunder_all_stmt(stmt):
             top_stmts.append(("dunder_all", ast.unparse(stmt)))
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            funcs[(None, stmt.name)] = stmt
+            if not _is_overload_func(stmt):
+                funcs.setdefault((None, stmt.name), []).append(stmt)
         elif isinstance(stmt, ast.ClassDef):
             non_m: list[str] = []
             for sub in stmt.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    funcs[(stmt.name, sub.name)] = sub
+                    if not _is_overload_func(sub):
+                        funcs.setdefault((stmt.name, sub.name), []).append(sub)
                 elif not _is_doc(sub):
                     non_m.append(ast.unparse(sub))
             classes[stmt.name] = (
@@ -692,9 +718,36 @@ def _analyze_source_patches(
         for fk in sorted(set(fn_o) | set(fn_n), key=lambda x: (x[0] or "", x[1])):
             cls_name, fn_name = fk
             label = f"{cls_name}.{fn_name}" if cls_name else fn_name
-            if fk not in fn_o:
+            old_defs = fn_o.get(fk, [])
+            new_defs = fn_n.get(fk, [])
+            if len(old_defs) > 1 or len(new_defs) > 1:
+                if [ast.unparse(d) for d in old_defs] != [ast.unparse(d) for d in new_defs]:
+                    file_tier = "C"
+                    file_reasons.append(f"DUPLICATE_OR_DESCRIPTOR_FN({label})")
+                    if not old_defs:
+                        f_added = True
+                        added_symbols.add(fn_name)
+                    else:
+                        f_mod = True
+                    if new_defs:
+                        mut_targets.append({"cls": cls_name, "name": fn_name})
+                    if old_defs and new_defs:
+                        old_p_u = {
+                            a.arg
+                            for d in old_defs
+                            for a in (*d.args.posonlyargs, *d.args.args, *d.args.kwonlyargs)
+                        }
+                        new_p_u = {
+                            a.arg
+                            for d in new_defs
+                            for a in (*d.args.posonlyargs, *d.args.args, *d.args.kwonlyargs)
+                        }
+                        added_params.update(new_p_u - old_p_u)
+                continue
+            if not old_defs:
                 f_added = True
-                decs_n = [ast.unparse(d) for d in fn_n[fk].decorator_list]
+                nn = new_defs[0]
+                decs_n = [ast.unparse(d) for d in nn.decorator_list]
                 added_symbols.add(fn_name)
                 mut_targets.append({"cls": cls_name, "name": fn_name})
                 if cls_name is None and decs_n:
@@ -710,15 +763,15 @@ def _analyze_source_patches(
                         file_tier = "B"
                     items_b.append({"cls": cls_name, "name": fn_name, "action": "del"})
                     file_reasons.append(f"ADD_FN({label})")
-            elif fk not in fn_n:
+            elif not new_defs:
                 f_mod = True
                 if file_tier == "A":
                     file_tier = "B"
                 items_b.append({"cls": cls_name, "name": fn_name, "action": "set"})
                 file_reasons.append(f"DEL_FN({label})")
-            elif ast.unparse(fn_o[fk]) != ast.unparse(fn_n[fk]):
+            elif ast.unparse(old_defs[0]) != ast.unparse(new_defs[0]):
                 f_mod = True
-                no, nn = fn_o[fk], fn_n[fk]
+                no, nn = old_defs[0], new_defs[0]
                 decs_o = [ast.unparse(d) for d in no.decorator_list]
                 decs_n = [ast.unparse(d) for d in nn.decorator_list]
                 fv_o, fl_o = _compile_fn_code_info(no, cls_name, sf)

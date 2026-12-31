@@ -13,7 +13,7 @@ from typing import Any
 
 _CURSOR_RULE_CONTENT = """\
 ---
-description: Verify Python changes with DiffGuard v3.1
+description: Verify Python changes with DiffGuard
 globs: "**/*.py"
 alwaysApply: false
 ---
@@ -88,6 +88,21 @@ def _ensure_gitignore_entry(repo_root: Path) -> bool:
 
 
 def _install_pre_push_hook(repo_root: Path) -> Path | None:
+    top_proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+    )
+    if (
+        top_proc.returncode != 0
+        or not top_proc.stdout.strip()
+        or Path(top_proc.stdout.strip()).resolve() != repo_root.resolve()
+    ):
+        return None
     proc = subprocess.run(
         ["git", "rev-parse", "--git-path", "hooks"],
         cwd=str(repo_root),

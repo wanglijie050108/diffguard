@@ -1,6 +1,7 @@
 """Persistent hot pytest worker with neutral standby, --tb=no, and cold_once shadow mode."""
 
 from __future__ import annotations
+import __future__
 
 import ast
 import contextlib
@@ -87,6 +88,10 @@ class _CaptureBuf(io.StringIO):
     @property
     def buffer(self) -> io.BytesIO:
         return self._raw_buffer
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return "utf-8"
 
 
 class _DontReadFromInput:
@@ -330,10 +335,24 @@ def _executable_lines(src_text: str) -> set[int]:
     return exec_lns
 
 
+def _local_repr_and_noise(val: Any, limit: int = 90) -> tuple[str, bool]:
+    is_long_bytes = isinstance(val, (bytes, bytearray)) and len(val) > 40
+    try:
+        raw = repr(val)
+    except Exception as exc:
+        raw = f"<unreprable {type(exc).__name__}>"
+    collapsed = " ".join(raw.splitlines()).strip()
+    is_opaque = bool(_MEM_ADDR_RE.search(collapsed))
+    cleaned = _MEM_ADDR_RE.sub(">", collapsed)
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3].rstrip() + "..."
+    return cleaned, (is_long_bytes or is_opaque)
+
+
 def _collect_frame_locals(
     frame: types.FrameType, stmt_names: set[str], seen_keys: set[str], max_items: int = 8
-) -> list[tuple[int, str, Any]]:
-    items: list[tuple[int, str, Any]] = []
+) -> list[tuple[int, int, str, str]]:
+    items: list[tuple[int, int, str, str]] = []
     for k, v in frame.f_locals.items():
         if not k or k.startswith(("_", "@")) or k in seen_keys:
             continue
@@ -342,8 +361,9 @@ def _collect_frame_locals(
         if type(v).__name__ in _LOCAL_SKIP_TYPE_NAMES:
             continue
         prio = 0 if k in stmt_names else (1 if k in _COMMON_LOCAL_NAMES else 2)
-        items.append((prio, k, v))
-    items.sort(key=lambda x: (x[0], x[1]))
+        rep, is_noisy = _local_repr_and_noise(v, 90)
+        items.append((1 if is_noisy else 0, prio, k, rep))
+    items.sort(key=lambda x: (x[0], x[1], x[2]))
     return items[:max_items]
 
 
@@ -391,15 +411,15 @@ def _extract_locals_hint(
     stmt_names = set(_IDENT_RE.findall(stmt))
     seen_keys: set[str] = set()
     cand_items = _collect_frame_locals(primary, stmt_names, seen_keys)
-    seen_keys.update(k for _, k, _ in cand_items)
+    seen_keys.update(k for _, _, k, _ in cand_items)
     if secondary is not None:
         sec_items = _collect_frame_locals(secondary, stmt_names, seen_keys, max_items=4)
         cand_items.extend(sec_items)
 
     parts: list[str] = []
     used = 0
-    for _prio, k, v in cand_items[:8]:
-        entry = f"{k}={_safe_repr(v, 90)}"
+    for _noise, _prio, k, rep in cand_items[:8]:
+        entry = f"{k}={rep}"
         sep = 2 if parts else 0
         if used + sep + len(entry) <= max_chars:
             parts.append(entry)
@@ -753,27 +773,26 @@ class _FastReportPlugin:
             return ""
         first_base = self.first_fail_node.split("[", 1)[0]
         first_exc = self.first_fail_exc or ""
-        cands = [f for f in self.failures if str(f.get("nodeid") or "") != self.first_fail_node]
-        # Prefer distinct base test name or exception type over parametrized duplicates
+        cands = [
+            f
+            for f in self.failures
+            if (nid := str(f.get("nodeid") or "")) != self.first_fail_node
+            and (nid.split("[", 1)[0] != first_base or str(f.get("exc") or "") != first_exc)
+        ]
+        # Prefer distinct base test name over same-base different-exception failures
         cands.sort(
-            key=lambda f: (
-                0
-                if (
-                    str(f.get("nodeid") or "").split("[", 1)[0] != first_base
-                    or str(f.get("exc") or "") != first_exc
-                )
-                else 1
-            )
+            key=lambda f: 0 if str(f.get("nodeid") or "").split("[", 1)[0] != first_base else 1
         )
         extras: list[str] = []
-        seen = {self.first_fail_node}
+        seen_keys: set[tuple[str, str]] = {(first_base, first_exc)}
         for f in cands:
             nid = str(f.get("nodeid") or "")
-            if not nid or nid in seen:
-                continue
-            seen.add(nid)
-            short_n = nid.split("::")[-1]
             exc_s = str(f.get("exc") or "Error")
+            key = (nid.split("[", 1)[0], exc_s)
+            if not nid or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            short_n = nid.split("::")[-1]
             loc_s = str(f.get("loc") or "")
             brief_m = _one_line(str(f.get("msg") or ""), 60)
             head = f"{short_n} @ {loc_s}" if loc_s else short_n
@@ -894,6 +913,95 @@ def _timings(
     }
 
 
+def _is_overload_func(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        if (isinstance(dec, ast.Name) and dec.id == "overload") or (
+            isinstance(dec, ast.Attribute) and dec.attr == "overload"
+        ):
+            return True
+    return False
+
+
+def _has_future_annotations(src_text: str) -> bool:
+    if "annotations" not in src_text or "__future__" not in src_text:
+        return False
+    try:
+        tree = ast.parse(src_text)
+    except SyntaxError:
+        return False
+    body = tree.body
+    idx = 0
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        idx = 1
+    for stmt in body[idx:]:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            if any(alias.name == "annotations" for alias in stmt.names):
+                return True
+        else:
+            break
+    return False
+
+
+def _compile_flags_for_source(src_text: str) -> int:
+    return __future__.annotations.compiler_flag if _has_future_annotations(src_text) else 0
+
+
+def _clone_fn_with_globals(
+    fn: types.FunctionType, target_globals: dict[str, Any]
+) -> types.FunctionType:
+    cloned = types.FunctionType(
+        fn.__code__,
+        target_globals,
+        name=fn.__name__,
+        argdefs=fn.__defaults__,
+        closure=fn.__closure__,
+    )
+    cloned.__kwdefaults__ = fn.__kwdefaults__
+    cloned.__annotations__ = dict(fn.__annotations__)
+    cloned.__doc__ = fn.__doc__
+    cloned.__qualname__ = fn.__qualname__
+    cloned.__module__ = fn.__module__
+    return cloned
+
+
+def _rebind_descriptor_globals(raw: Any, target_globals: dict[str, Any]) -> Any:
+    if isinstance(raw, types.FunctionType):
+        return _clone_fn_with_globals(raw, target_globals)
+    if isinstance(raw, classmethod) and isinstance(raw.__func__, types.FunctionType):
+        return classmethod(_clone_fn_with_globals(raw.__func__, target_globals))
+    if isinstance(raw, staticmethod) and isinstance(raw.__func__, types.FunctionType):
+        return staticmethod(_clone_fn_with_globals(raw.__func__, target_globals))
+    if isinstance(raw, property):
+        fget = (
+            _clone_fn_with_globals(raw.fget, target_globals)
+            if isinstance(raw.fget, types.FunctionType)
+            else raw.fget
+        )
+        fset = (
+            _clone_fn_with_globals(raw.fset, target_globals)
+            if isinstance(raw.fset, types.FunctionType)
+            else raw.fset
+        )
+        fdel = (
+            _clone_fn_with_globals(raw.fdel, target_globals)
+            if isinstance(raw.fdel, types.FunctionType)
+            else raw.fdel
+        )
+        return property(fget, fset, fdel, raw.__doc__)
+    func = getattr(raw, "func", None)
+    if isinstance(func, types.FunctionType):
+        try:
+            raw.func = _clone_fn_with_globals(func, target_globals)
+        except Exception:
+            pass
+    return raw
+
+
 def _extract_func_node(
     source: str, cls_name: str | None, fn_name: str, filename: str
 ) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
@@ -911,7 +1019,9 @@ def _extract_func_node(
         (
             s
             for s in body
-            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == fn_name
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and s.name == fn_name
+            and not _is_overload_func(s)
         ),
         None,
     )
@@ -947,6 +1057,7 @@ def _compile_slice_raw(
     node = _extract_func_node(src_text, cls_name, fn_name, filename)
     if node is None:
         return None
+    flags = _compile_flags_for_source(src_text)
     start_ln = min((d.lineno for d in node.decorator_list), default=node.lineno)
     end_ln = int(node.end_lineno or node.lineno)
     lines = src_text.splitlines(keepends=True)
@@ -955,11 +1066,11 @@ def _compile_slice_raw(
     if cls_name is not None:
         mod_ast = ast.parse(f"class {cls_name}:\n" + seg, filename=filename)
         ast.increment_lineno(mod_ast, start_ln - 2)
-        exec(compile(mod_ast, filename, "exec"), mod_globals, ns)
+        exec(compile(mod_ast, filename, "exec", flags=flags, dont_inherit=True), mod_globals, ns)
         return ns[cls_name].__dict__[fn_name]
     mod_ast = ast.parse(seg, filename=filename)
     ast.increment_lineno(mod_ast, start_ln - 1)
-    exec(compile(mod_ast, filename, "exec"), mod_globals, ns)
+    exec(compile(mod_ast, filename, "exec", flags=flags, dont_inherit=True), mod_globals, ns)
     return ns[fn_name]
 
 
@@ -971,8 +1082,15 @@ def _apply_tier_b(
     old_added_imports: list[str],
 ) -> list[tuple[Any, ...]]:
     undo: list[tuple[Any, ...]] = []
-    for imp_stmt in old_added_imports:
-        exec(compile(imp_stmt, filename, "exec"), mod.__dict__)
+    if old_added_imports:
+        before_dict = dict(mod.__dict__)
+        try:
+            for imp_stmt in old_added_imports:
+                exec(compile(imp_stmt, filename, "exec", flags=0, dont_inherit=True), mod.__dict__)
+        finally:
+            for k in list(mod.__dict__.keys()):
+                if k not in before_dict or mod.__dict__[k] is not before_dict[k]:
+                    undo.append(("dict_key", mod.__dict__, k, before_dict.get(k, _MISSING)))
 
     for it in items:
         cls_name = it.get("cls")
@@ -1054,6 +1172,12 @@ def _restore_undo(undo: list[tuple[Any, ...]]) -> None:
             live_fn.__code__ = orig_code
             live_fn.__defaults__ = orig_defaults
             live_fn.__kwdefaults__ = orig_kwdefaults
+        elif entry[0] == "dict_key":
+            _, target_dict, key_name, prev = entry
+            if prev is _MISSING:
+                target_dict.pop(key_name, None)
+            else:
+                target_dict[key_name] = prev
         else:
             _, owner, attr_name, prev = entry
             if prev is _MISSING:
@@ -1177,6 +1301,8 @@ class HotPytestSession:
         _pin_shadow_dirs(self.shadow_dirs)
 
         args = [
+            "--rootdir",
+            str(self.cwd),
             "-s",
             "-o",
             f"cache_dir={cache_dir}",
@@ -1189,6 +1315,12 @@ class HotPytestSession:
             "--tb=no",
             "-q",
         ]
+        has_local_cfg = any(
+            (self.cwd / cfg).is_file()
+            for cfg in ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+        )
+        if not has_local_cfg:
+            args.extend(["-c", os.devnull])
         if importlib.util.find_spec("pytest_cov"):
             args.append("--no-cov")
         if importlib.util.find_spec("pytest_randomly"):
@@ -1781,6 +1913,7 @@ class HotPytestSession:
             lb: list[Any] = []
             lm: list[dict[str, Any]] = []
 
+            new_flags = _compile_flags_for_source(new_src)
             if ps["tier"] == "A":
                 for fs in ps.get("funcs") or ():
                     cn, fn = fs.get("cls"), str(fs["name"])
@@ -1802,7 +1935,11 @@ class HotPytestSession:
                         budget - len(lm),
                     ):
                         ns: dict[str, Any] = {}
-                        exec(compile(mw, abs_src, "exec"), mod.__dict__, ns)
+                        exec(
+                            compile(mw, abs_src, "exec", flags=new_flags, dont_inherit=True),
+                            mod.__dict__,
+                            ns,
+                        )
                         m_raw = ns[cn].__dict__.get(fn) if (cn and cn in ns) else ns.get(fn)
                         if m_raw is None:
                             continue
@@ -1822,16 +1959,25 @@ class HotPytestSession:
                             )
             elif ps["tier"] == "B":
                 old_imps = list(ps.get("old_added_imports") or ())
-                for imp_stmt in old_imps:
-                    exec(compile(imp_stmt, abs_src, "exec"), mod.__dict__)
+                compile_globals: dict[str, Any] = mod.__dict__
+                if old_imps:
+                    compile_globals = dict(mod.__dict__)
+                    for imp_stmt in old_imps:
+                        exec(
+                            compile(imp_stmt, abs_src, "exec", flags=0, dont_inherit=True),
+                            compile_globals,
+                        )
                 pre_old: dict[tuple[str | None, str], Any] = {}
                 tb_items = list(ps.get("tier_b_items") or ())
                 for it in tb_items:
                     if it.get("action", "set") == "set":
                         c_n, a_n = it.get("cls"), str(it["name"])
-                        pre_old[(c_n, a_n)] = _compile_slice_raw(
-                            old_src, c_n, a_n, abs_src, mod.__dict__
+                        compiled_raw = _compile_slice_raw(
+                            old_src, c_n, a_n, abs_src, compile_globals
                         )
+                        if old_imps and compiled_raw is not None:
+                            compiled_raw = _rebind_descriptor_globals(compiled_raw, mod.__dict__)
+                        pre_old[(c_n, a_n)] = compiled_raw
                 lb.append((mod, abs_src, tb_items, old_imps, pre_old))
                 for mt in ps.get("mutant_targets") or ():
                     cn, fn = mt.get("cls"), str(mt["name"])
@@ -1844,7 +1990,11 @@ class HotPytestSession:
                         budget - len(lm),
                     ):
                         ns = {}
-                        exec(compile(mw, abs_src, "exec"), mod.__dict__, ns)
+                        exec(
+                            compile(mw, abs_src, "exec", flags=new_flags, dont_inherit=True),
+                            mod.__dict__,
+                            ns,
+                        )
                         m_raw = ns[cn].__dict__.get(fn) if (cn and cn in ns) else ns.get(fn)
                         if m_raw is None:
                             continue

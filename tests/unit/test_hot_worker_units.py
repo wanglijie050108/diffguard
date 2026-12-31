@@ -485,11 +485,31 @@ def test_also_failed_summary_prefers_distinct_test_and_includes_loc() -> None:
             "msg": "m1",
             "loc": "t:1",
         },
-        {"nodeid": "tests/test_a.py::test_y", "exc": "ValueError", "msg": "bad val", "loc": "t:9"},
+        {
+            "nodeid": "tests/test_a.py::test_x[2]",
+            "exc": "TypeError",
+            "msg": "bad type",
+            "loc": "t:2",
+        },
+        {
+            "nodeid": "tests/test_a.py::test_y[0]",
+            "exc": "ValueError",
+            "msg": "bad val",
+            "loc": "t:9",
+        },
+        {
+            "nodeid": "tests/test_a.py::test_y[1]",
+            "exc": "ValueError",
+            "msg": "dup val",
+            "loc": "t:9",
+        },
     ]
     summary = plugin.also_failed_summary()
-    assert "test_y @ t:9: ValueError: bad val" in summary
-    assert summary.index("test_y") < summary.index("test_x[1]")
+    assert "test_y[0] @ t:9: ValueError: bad val" in summary
+    assert "test_x[1]" not in summary
+    assert "test_x[2] @ t:2: TypeError: bad type" in summary
+    assert "test_y[1]" not in summary
+    assert summary.index("test_y[0]") < summary.index("test_x[2]")
 
 
 def test_extract_exc_details_strips_leading_runner_frames(tmp_path: object) -> None:
@@ -675,3 +695,112 @@ def test_repair_context_expected_attrs_for_local_mock(tmp_path: object) -> None:
     assert "id" in hint
     assert "_value" in hint
     assert "name" in hint
+
+
+def test_fail_envelope_prioritizes_repair_over_locals_and_also_failed() -> None:
+    dsl = format_delta_dsl(
+        {
+            "verdict": "FAIL",
+            "scope": "FAST_ADDED_NODEIDS(4)",
+            "elapsed_ms": 42.0,
+            "nodeid": "tests/test_jwt.py::test_decode[alg0]",
+            "loc": "tests/test_jwt.py:25",
+            "exc": "TypeError",
+            "msg": "decode() got an unexpected keyword argument 'bad_opt'",
+            "stmt": "jwt.decode(token, bad_opt=True)",
+            "returned_hint": "decode() -> None: None",
+            "repair_context": "SIG(jwt/api_jwt.py:100): def decode(jwt, key='', algorithms=None)",
+            "diff_cov": "1/2 PARTIAL; unreached: jwt/api_jwt.py:150 (return None)",
+            "guard_trace": "jwt/api_jwt.py:140 (if verify:) [verify=True]",
+            "caller_hint": "CALLED_BY: decode_complete(jwt) -> _verify",
+            "tb": "tests/test_jwt.py:25 -> " + "a/b/c.py:10 -> " * 10,
+            "locals_hint": "x=" + ("v" * 260),
+            "also_failed": "test_other @ tests/test_jwt.py:99: ValueError: " + ("z" * 180),
+        }
+    )
+    assert len(dsl) <= 900
+    assert len(dsl.splitlines()) <= 15
+    assert "returned=decode() -> None: None" in dsl
+    assert "repair=SIG(jwt/api_jwt.py:100):" in dsl
+    assert dsl.index("returned=") < dsl.index("repair=") < dsl.index("diff_cov=")
+
+
+def test_extract_locals_hint_demotes_long_bytes_and_opaque_objects() -> None:
+    class _Opaque:
+        pass
+
+    opaque = _Opaque()
+    blob = b"A" * 64
+    fake_frame = types.SimpleNamespace(
+        f_code=types.SimpleNamespace(co_filename="tests/test_sample.py"),
+        f_locals={
+            "blob": blob,
+            "obj": opaque,
+            "expected": "ok",
+            "actual": 42,
+        },
+    )
+    fake_tb = types.SimpleNamespace(tb_frame=fake_frame, tb_next=None)
+    fake_info = types.SimpleNamespace(typename="AssertionError", tb=fake_tb)
+    hint = hw._extract_locals_hint(
+        fake_info,  # type: ignore[arg-type]
+        "assert blob and obj and actual == expected",
+        None,
+        max_chars=280,
+    )
+    assert "0x" not in hint
+    assert hint.index("actual=42") < hint.index("blob=")
+    assert hint.index("expected='ok'") < hint.index("obj=")
+
+
+def test_extract_func_node_skips_typing_overload() -> None:
+    src = (
+        "from typing import overload\n\n"
+        "@overload\n"
+        "def parse(x: int) -> int: ...\n\n"
+        "@overload\n"
+        "def parse(x: str) -> str: ...\n\n"
+        "def parse(x: int | str) -> int | str:\n"
+        "    return x\n"
+    )
+    node = hw._extract_func_node(src, None, "parse", "m.py")
+    assert node is not None
+    assert not hw._is_overload_func(node)
+    assert node.lineno == 9
+
+
+def test_capture_buf_exposes_utf8_encoding() -> None:
+    buf = hw._CaptureBuf()
+    assert buf.encoding == "utf-8"
+
+
+def test_compile_slice_isolates_future_annotations_flag() -> None:
+    plain_src = "def fn(x: int) -> str:\n    return str(x)\n"
+    ns_plain: dict[str, object] = {}
+    fn_plain = hw._compile_slice_raw(plain_src, None, "fn", "plain.py", ns_plain)
+    assert fn_plain.__annotations__["x"] is int
+    assert fn_plain.__annotations__["return"] is str
+
+    future_src = "from __future__ import annotations\n\ndef fn(x: int) -> str:\n    return str(x)\n"
+    ns_fut: dict[str, object] = {}
+    fn_fut = hw._compile_slice_raw(future_src, None, "fn", "fut.py", ns_fut)
+    assert fn_fut.__annotations__["x"] == "int"
+    assert fn_fut.__annotations__["return"] == "str"
+
+
+def test_apply_tier_b_restores_old_added_imports_without_polluting_new() -> None:
+    mod = types.ModuleType("_dg_tmp_tierb_mod")
+    mod.__dict__["os"] = "ORIGINAL_OS"
+    assert "math" not in mod.__dict__
+    undo = hw._apply_tier_b(
+        mod,
+        [],
+        {},
+        "tmp.py",
+        ["import math", "os = 'SHADOWED_OS'"],
+    )
+    assert "math" in mod.__dict__
+    assert mod.__dict__["os"] == "SHADOWED_OS"
+    hw._restore_undo(undo)
+    assert "math" not in mod.__dict__
+    assert mod.__dict__["os"] == "ORIGINAL_OS"

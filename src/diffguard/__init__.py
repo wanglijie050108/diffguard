@@ -33,7 +33,7 @@ def hello(target: str = "DiffGuard") -> str:
 
 
 def main() -> None:
-    """Delegate package entrypoint to the Typer CLI application."""
+    """Delegate package entrypoint to the CLI application."""
     from diffguard.cli.main import app
 
     app()

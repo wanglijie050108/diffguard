@@ -207,6 +207,8 @@ def static_site_packages_1hop_lookup(
     *,
     package_hints: tuple[str, ...] = ("click", "rich", "packaging"),
     max_sigs: int = 4,
+    max_depth: int = 3,
+    max_files_per_pkg: int = 80,
 ) -> list[str]:
     """Pure-static AST lookup in target virtualenv site-packages (ZERO imports!)."""
     remaining = set(callee_names)
@@ -214,11 +216,29 @@ def static_site_packages_1hop_lookup(
     if not remaining or not site_packages.is_dir():
         return found
 
+    skip_dirs = frozenset({"__pycache__", "tests", "test", "testing"})
     for pkg in package_hints:
         pkg_dir = site_packages / pkg
         if not pkg_dir.is_dir():
             continue
-        for py_file in sorted(pkg_dir.glob("*.py")):
+        candidates: list[tuple[int, str, Path]] = []
+        for cur_root, dirnames, filenames in os.walk(pkg_dir):
+            cur_path = Path(cur_root)
+            rel_parts = cur_path.relative_to(pkg_dir).parts
+            depth = len(rel_parts)
+            if depth >= max_depth:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in skip_dirs and not d.startswith(".")
+                )
+            for fname in filenames:
+                if fname.endswith(".py"):
+                    fp = cur_path / fname
+                    rel_posix = fp.relative_to(pkg_dir).as_posix()
+                    candidates.append((depth, rel_posix, fp))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _depth, _rel_posix, py_file in candidates[:max_files_per_pkg]:
             if not remaining or len(found) >= max_sigs:
                 return found
             try:
@@ -231,6 +251,7 @@ def static_site_packages_1hop_lookup(
                 tree = ast.parse(text, filename=str(py_file))
             except SyntaxError:
                 continue
+            mod_tag = ".".join((pkg, *py_file.relative_to(pkg_dir).with_suffix("").parts))
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
                     for sub in node.body:
@@ -238,9 +259,7 @@ def static_site_packages_1hop_lookup(
                             isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
                             and sub.name in remaining
                         ):
-                            found.append(
-                                f"# [ext-ast:{pkg}.{py_file.stem}] {_format_sig(sub, node.name)}"
-                            )
+                            found.append(f"# [ext-ast:{mod_tag}] {_format_sig(sub, node.name)}")
                             remaining.discard(sub.name)
                             if len(found) >= max_sigs:
                                 return found
@@ -248,7 +267,7 @@ def static_site_packages_1hop_lookup(
                     isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     and node.name in remaining
                 ):
-                    found.append(f"# [ext-ast:{pkg}.{py_file.stem}] {_format_sig(node)}")
+                    found.append(f"# [ext-ast:{mod_tag}] {_format_sig(node)}")
                     remaining.discard(node.name)
                     if len(found) >= max_sigs:
                         return found
@@ -326,6 +345,16 @@ def _is_priority_import(stmt: ast.Import | ast.ImportFrom, target_pkgs: set[str]
     return stmt.level > 0 or bool(stmt.module and stmt.module.split(".", 1)[0] in keep)
 
 
+def _is_pytest_fixture(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in fn.decorator_list:
+        tgt = dec.func if isinstance(dec, ast.Call) else dec
+        if (isinstance(tgt, ast.Name) and tgt.id == "fixture") or (
+            isinstance(tgt, ast.Attribute) and tgt.attr == "fixture"
+        ):
+            return True
+    return False
+
+
 def _extract_test_helpers_and_header(
     tf_src: str,
     changed_syms: set[str],
@@ -334,15 +363,17 @@ def _extract_test_helpers_and_header(
     max_header_chars: int = 750,
     max_helper_lines: int = 25,
 ) -> tuple[str, str, Literal["pytest", "unittest", "mixed"]]:
-    """Extract prioritized imports/globals + safe helpers + top-level skeleton."""
+    """Extract prioritized imports/globals + safe fixtures/helpers + top-level skeleton."""
     tree = ast.parse(tf_src)
     style = _detect_test_style(tree)
     lines = tf_src.splitlines()
     priority_imports: list[str] = []
     other_imports: list[str] = []
     top_assigns: list[str] = []
+    fixtures: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     helper_calls: dict[str, int] = {}
+    fixture_refs: dict[str, int] = {}
     target_pkgs = set(target_packages)
 
     for stmt in tree.body:
@@ -365,7 +396,10 @@ def _extract_test_helpers_and_header(
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not stmt.name.startswith(
             "test_"
         ):
-            helpers[stmt.name] = stmt
+            if _is_pytest_fixture(stmt):
+                fixtures[stmt.name] = stmt
+            else:
+                helpers[stmt.name] = stmt
 
     for node in ast.walk(tree):
         if (
@@ -375,7 +409,50 @@ def _extract_test_helpers_and_header(
         ):
             helper_calls[node.func.id] = helper_calls.get(node.func.id, 0) + 1
 
+    if fixtures:
+        for stmt in tree.body:
+            fn_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_nodes.append(stmt)
+            elif isinstance(stmt, ast.ClassDef):
+                fn_nodes.extend(
+                    sub
+                    for sub in stmt.body
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+            for fn_n in fn_nodes:
+                for arg in (*fn_n.args.posonlyargs, *fn_n.args.args, *fn_n.args.kwonlyargs):
+                    if arg.arg in fixtures:
+                        fixture_refs[arg.arg] = fixture_refs.get(arg.arg, 0) + 1
+
     sym_leaves = {s.split(".")[-1].lower() for s in changed_syms if len(s.split(".")[-1]) >= 3}
+
+    def _pack_snippets(
+        ranked: list[ast.FunctionDef | ast.AsyncFunctionDef],
+    ) -> list[str]:
+        snippets: list[str] = []
+        for fn in ranked:
+            start_l = min((d.lineno for d in fn.decorator_list), default=fn.lineno)
+            end_l = int(fn.end_lineno or fn.lineno)
+            body_end = min(end_l, start_l + max_helper_lines - 1)
+            snippet = "\n".join(lines[start_l - 1 : body_end])
+            if _contains_orphan_self(snippet):
+                continue
+            if body_end < end_l:
+                snippet += "\n    # ..."
+            snippets.append(snippet)
+            if len(snippets) >= 2:
+                break
+        return snippets
+
+    ranked_fixtures = sorted(
+        fixtures.values(),
+        key=lambda fn: (
+            -sum(5 for leaf in sym_leaves if leaf in fn.name.lower()),
+            -fixture_refs.get(fn.name, 0),
+            fn.lineno,
+        ),
+    )
     ranked_helpers = sorted(
         helpers.values(),
         key=lambda fn: (
@@ -384,18 +461,8 @@ def _extract_test_helpers_and_header(
             fn.lineno,
         ),
     )
-    helper_snippets: list[str] = []
-    for fn in ranked_helpers:
-        end_l = int(fn.end_lineno or fn.lineno)
-        body_end = min(end_l, fn.lineno + max_helper_lines - 1)
-        snippet = "\n".join(lines[fn.lineno - 1 : body_end])
-        if _contains_orphan_self(snippet):
-            continue
-        if body_end < end_l:
-            snippet += "\n    # ..."
-        helper_snippets.append(snippet)
-        if len(helper_snippets) >= 2:
-            break
+    fixture_snippets = _pack_snippets(ranked_fixtures)
+    helper_snippets = _pack_snippets(ranked_helpers)
 
     # Pack priority imports first so target-package imports never get truncated out
     packed_parts: list[str] = []
@@ -411,6 +478,12 @@ def _extract_test_helpers_and_header(
     header = "\n".join(packed_parts)
     if len(packed_parts) < len(priority_imports) + len(other_imports) + len(top_assigns):
         header += "\n# ..."
+    if fixture_snippets:
+        header = (
+            header
+            + "\n\n# Fixtures (inject as test parameters, do NOT call directly):\n"
+            + "\n\n".join(fixture_snippets)
+        ).strip()
     if helper_snippets:
         header = (header + "\n\n# Helpers:\n" + "\n\n".join(helper_snippets)).strip()
 
@@ -434,20 +507,39 @@ def _extract_test_helpers_and_header(
             if score > best_score:
                 best_score = score
                 kept: list[str] = []
-                skip_paren = False
+                paren_depth = 0
+                skip_block_indent: int | None = None
                 for ln in lines[start_l - 1 : end_l]:
                     st = ln.strip()
-                    if st.startswith(("assert ", "with pytest.raises")):
-                        indent = ln[: len(ln) - len(ln.lstrip())]
-                        kept.append(f"{indent}# TODO: assert new diff behavior")
-                        skip_paren = "(" in st and st.count("(") > st.count(")")
+                    cur_indent = len(ln) - len(ln.lstrip())
+                    if paren_depth > 0:
+                        paren_depth = max(0, paren_depth + st.count("(") - st.count(")"))
                         continue
-                    if skip_paren:
-                        if ")" in st:
-                            skip_paren = False
+                    if skip_block_indent is not None:
+                        if not st or cur_indent > skip_block_indent:
+                            continue
+                        skip_block_indent = None
+                    if st.startswith(("assert ", "with pytest.raises")):
+                        indent = ln[:cur_indent]
+                        kept.append(f"{indent}# TODO: assert new diff behavior")
+                        paren_depth = max(0, st.count("(") - st.count(")"))
+                        if st.startswith("with pytest.raises"):
+                            skip_block_indent = cur_indent
                         continue
                     kept.append(ln)
                 cand_code = "\n".join(kept)
+                try:
+                    ast.parse(cand_code)
+                except SyntaxError:
+                    todo_indent = next(
+                        (
+                            k[: len(k) - len(k.lstrip())]
+                            for k in kept
+                            if k.lstrip().startswith("# TODO:")
+                        ),
+                        "    ",
+                    )
+                    cand_code = "\n".join([*kept, f"{todo_indent}pass"])
                 if not _contains_orphan_self(cand_code):
                     best_code = cand_code
     if len(best_code) > 550:
@@ -557,21 +649,41 @@ def build_micro_slice(
 
         _scan(tree, Path(sf).name)
         for stmt in tree.body:
-            if isinstance(stmt, ast.ImportFrom) and stmt.module:
-                pkg_dir = Path(sf).parent
+            if isinstance(stmt, ast.ImportFrom):
                 cands: list[str] = []
-                if stmt.level:
-                    cands.append((pkg_dir / (stmt.module.replace(".", "/") + ".py")).as_posix())
-                mp = "/".join(stmt.module.split(".")) + ".py"
-                cands.extend([mp, f"src/{mp}"])
+                if stmt.level >= 1:
+                    cur_dir = (resolved / sf).resolve().parent
+                    valid_base = cur_dir.is_relative_to(resolved)
+                    if valid_base:
+                        for _ in range(stmt.level - 1):
+                            parent_dir = cur_dir.parent
+                            if parent_dir == cur_dir or not parent_dir.is_relative_to(resolved):
+                                valid_base = False
+                                break
+                            cur_dir = parent_dir
+                    if valid_base:
+                        rel_base = cur_dir.relative_to(resolved)
+                        if stmt.module:
+                            mod_rel = stmt.module.replace(".", "/")
+                            cands.append((rel_base / f"{mod_rel}.py").as_posix())
+                            cands.append((rel_base / mod_rel / "__init__.py").as_posix())
+                        else:
+                            for alias in stmt.names:
+                                if alias.name and alias.name != "*":
+                                    cands.append((rel_base / f"{alias.name}.py").as_posix())
+                                    cands.append((rel_base / alias.name / "__init__.py").as_posix())
+                elif stmt.module:
+                    mp = "/".join(stmt.module.split(".")) + ".py"
+                    cands.extend([mp, f"src/{mp}"])
                 for c in cands:
                     if c not in pkg_cache:
+                        disk_path = (resolved / c).resolve()
                         txt = (
                             _git_show(resolved, target_ref, c)
                             if target_ref is not None
                             else (
-                                (resolved / c).read_text(encoding="utf-8", errors="replace")
-                                if (resolved / c).is_file()
+                                disk_path.read_text(encoding="utf-8", errors="replace")
+                                if disk_path.is_relative_to(resolved) and disk_path.is_file()
                                 else None
                             )
                         )
